@@ -73,6 +73,10 @@ const LIFI_REQUOTE_MIN_BPS = 9900n;
 // Re-reads of the allowance after the last approval confirmed, 1.5 s apart, before "Approve & Swap"
 // stops waiting for it.
 const MAX_ALLOWANCE_RECHECKS = 4;
+// How long the swap button waits for Uniswap and LI.FI once Aether's full scan is in. LI.FI gives
+// up on its own after 12 s per attempt; this keeps a venue that never answers from holding the
+// swap forever.
+const VENUE_WAIT_MS = 15_000;
 
 function isUserRejection(error: unknown): boolean {
   const e = error as { name?: string; shortMessage?: string; message?: string };
@@ -136,6 +140,8 @@ export function SwapCard() {
   const [swapAfterApproval, setSwapAfterApproval] = useState(false);
   // Re-reads of the allowance after the last grant confirmed, while the node still shows the old one.
   const [allowanceRechecks, setAllowanceRechecks] = useState(0);
+  // The quote run whose wait for the outside venues ran out (VENUE_WAIT_MS).
+  const [venueWaitOverRun, setVenueWaitOverRun] = useState<number | null>(null);
   const [preflightError, setPreflightError] = useState<string | null>(null);
   const [autoSlipNote, setAutoSlipNote] = useState<string | null>(null);
   // Set when a swap click discovers the displayed quote is a stale pool snapshot (price moved
@@ -175,11 +181,30 @@ export function SwapCard() {
     blockedRouteKeys,
   });
 
-  const { sendTransaction, sendTransactionAsync, data: txHash, error: swapSendError } = useSendTransaction();
+  const {
+    sendTransactionAsync,
+    data: txHash,
+    error: swapSendError,
+    isPending: swapAwaitingWallet,
+  } = useSendTransaction();
   // A second sender for LI.FI's side steps (wrap / approve / unwrap), so the notice and the
   // post-swap refresh keep tracking only the swap itself.
   const { sendTransactionAsync: sendStepTransaction } = useSendTransaction();
   const { status: receiptStatus } = useWaitForTransactionReceipt({ hash: txHash });
+  // A swap click is being handled: checks, gas estimate and wallet prompt. The ref stops a second
+  // click in the same instant; the state keeps the button busy until the wallet hands back a hash.
+  const swapLock = useRef(false);
+  const [swapStarting, setSwapStarting] = useState(false);
+  // The swap the wallet sent last, followed to its receipt. Set in the same update that ends
+  // `swapStarting`, so the button never shows "Swap" between the two.
+  const [sentSwapHash, setSentSwapHash] = useState<`0x${string}`>();
+  const { status: sentSwapStatus } = useWaitForTransactionReceipt({ hash: sentSwapHash });
+  // From the click until the receipt the swap button is busy, so the same swap can't go out twice.
+  const swapInFlight =
+    swapStarting ||
+    swapAwaitingWallet ||
+    (Boolean(sentSwapHash) && sentSwapStatus === "pending") ||
+    (Boolean(txHash) && receiptStatus === "pending");
 
   const { writeContract, data: pendingTxHash, error: approveSendError } = useWriteContract();
   const { status: pendingStatus } = useWaitForTransactionReceipt({ hash: pendingTxHash });
@@ -234,6 +259,25 @@ export function SwapCard() {
   const activeVenue: Venue = pinnedVenue && venueOuts[pinnedVenue] !== undefined ? pinnedVenue : bestVenue;
   // Fast first paint is on screen and the full scan is still running.
   const refining = Boolean(quote && !quote.final && !quote.provisional && !isWrapMode);
+  // Aether's full scan is in, but Uniswap or LI.FI hasn't answered yet, so the best venue may still
+  // change. A venue the user picked by hand needs no wait.
+  const pinnedReady = pinnedVenue !== null && venueOuts[pinnedVenue] !== undefined;
+  const venuesAnswering = Boolean(
+    quote?.final &&
+      !quote.provisional &&
+      !isWrapMode &&
+      !pinnedReady &&
+      ((!apiExecBroken && !quote.apiQuote?.amountOut && !quote.apiUnavailable) || (!lifiExecBroken && quote.lifiQuote == null)),
+  );
+  const quoteRun = quote?.runId ?? -1;
+  useEffect(() => {
+    if (!venuesAnswering) return;
+    const timer = setTimeout(() => setVenueWaitOverRun(quoteRun), VENUE_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [venuesAnswering, quoteRun]);
+  // The route the button would send is not settled yet: the swap waits for the final answer
+  // instead of going out on a number that is about to change venue or amount.
+  const settling = refining || (venuesAnswering && venueWaitOverRun !== quoteRun);
   const lifiActive = activeVenue === "lifi";
   const apiWins = activeVenue === "api";
   const useUrApprovals = usesUniversalRouter || apiWins;
@@ -547,6 +591,29 @@ export function SwapCard() {
     }
   };
 
+  // Hands one swap to the wallet and keeps its hash; a rejection or failure is reported by the
+  // swapSendError effect.
+  const sendSwapTx = async (request: Parameters<typeof sendTransactionAsync>[0]) => {
+    try {
+      setSentSwapHash(await sendTransactionAsync(request));
+    } catch {
+      // Shown through swapSendError.
+    }
+  };
+
+  // Runs a swap click to its end (sent, rejected or stopped by a check), one at a time.
+  const startSwap = async (run: () => Promise<void>) => {
+    if (swapLock.current) return;
+    swapLock.current = true;
+    setSwapStarting(true);
+    try {
+      await run();
+    } finally {
+      swapLock.current = false;
+      setSwapStarting(false);
+    }
+  };
+
   const handleSwap = async () => {
     if (!quote || !address) return;
     setPreflightError(null);
@@ -575,7 +642,7 @@ export function SwapCard() {
       } finally {
         setIsPreflighting(false);
       }
-      sendTransaction({ to: WETH_ADDRESS, value: isWrap ? totalAmountIn : 0n, data });
+      await sendSwapTx({ to: WETH_ADDRESS, value: isWrap ? totalAmountIn : 0n, data });
       return;
     }
 
@@ -654,7 +721,7 @@ export function SwapCard() {
       if (apiTx) {
         const gas = await estimateSwapGas(apiTx);
         if (gas) {
-          sendTransaction({ to: apiTx.to, value: apiTx.value, data: apiTx.data, gas });
+          await sendSwapTx({ to: apiTx.to, value: apiTx.value, data: apiTx.data, gas });
           return;
         }
         // The API's calldata simulated but can't be estimated within a transaction's gas limit —
@@ -848,7 +915,7 @@ export function SwapCard() {
         setPreflightError("The route changed just before sending (gas estimation failed). The quote was updated — press Swap again.");
         return;
       }
-      sendTransaction({ to: AETHER_AGGREGATOR, value, data, gas });
+      await sendSwapTx({ to: AETHER_AGGREGATOR, value, data, gas });
       return;
     }
 
@@ -910,7 +977,7 @@ export function SwapCard() {
       setPreflightError("The route changed just before sending (gas estimation failed). The quote was updated — press Swap again.");
       return;
     }
-    sendTransaction({ to: UNIVERSAL_ROUTER, value: built!.value, data, gas });
+    await sendSwapTx({ to: UNIVERSAL_ROUTER, value: built!.value, data, gas });
   };
 
   /**
@@ -1091,13 +1158,13 @@ export function SwapCard() {
   };
 
   const handleSwapOrApprove = () => {
-    if (!address || !quote) return;
-    if (lifiActive) handleLifiSwap();
+    if (!address || !quote || swapLock.current) return;
+    if (lifiActive) void startSwap(handleLifiSwap);
     else if (needsApproval) {
       setSwapAfterApproval(true);
       setAllowanceRechecks(0);
       handleApprove();
-    } else handleSwap();
+    } else void startSwap(handleSwap);
   };
 
   const isApproving = approvalStep !== "idle";
@@ -1176,8 +1243,9 @@ export function SwapCard() {
       const index = (execSteps ?? []).findIndex((step) => step.status === "active");
       if (index >= 0 && execSteps) return `Step ${index + 1}/${execSteps.length}: ${execSteps[index].label}…`;
     }
-    if (quoteLoading) return "Fetching best price…";
     if (isPreflighting) return "Checking route…";
+    if (swapInFlight) return isWrapMode ? (isETH ? "Wrapping…" : "Unwrapping…") : "Swapping…";
+    if (quoteLoading || settling) return "Fetching best price…";
     if (needsImpactConsent && !impactAccepted) return "Confirm the price impact first";
     if (isApproving) return `Step ${approvalIndex}/${approvalTotal}: Approving…`;
     if (startingSwap) return `Step ${approvalTotal + 1}/${approvalTotal + 1}: Swapping…`;
@@ -1204,6 +1272,10 @@ export function SwapCard() {
       wrongNetwork ||
       isApproving ||
       startingSwap ||
+      swapInFlight ||
+      // A new quote is on its way; the one still on screen is about to be replaced.
+      quoteLoading ||
+      settling ||
       allowanceUnknown ||
       isPreflighting ||
       isExecutingLifi ||
@@ -1220,8 +1292,7 @@ export function SwapCard() {
     setAllowanceRechecks((count) => count + 1);
   });
   const sendSwapAfterApproval = useEffectEvent(() => {
-    if (lifiActive) handleLifiSwap();
-    else handleSwap();
+    void startSwap(lifiActive ? handleLifiSwap : handleSwap);
   });
   useEffect(() => {
     if (!swapAfterApproval || isApproving) return;
@@ -1239,7 +1310,7 @@ export function SwapCard() {
       const timer = setTimeout(recheckAllowances, 1500);
       return () => clearTimeout(timer);
     }
-    if (!quote || quote.provisional || quoteLoading || isPreflighting || isExecutingLifi) return;
+    if (!quote || quote.provisional || quoteLoading || settling || isPreflighting || isExecutingLifi) return;
     setSwapAfterApproval(false);
     sendSwapAfterApproval();
   }, [
@@ -1254,6 +1325,7 @@ export function SwapCard() {
     allowanceRechecks,
     quote,
     quoteLoading,
+    settling,
     isPreflighting,
     isExecutingLifi,
   ]);
