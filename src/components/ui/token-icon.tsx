@@ -10,7 +10,7 @@ export type TokenLike = {
   color: string;
 };
 
-const SIZES = { sm: 20, md: 26, lg: 34 } as const;
+const SIZES = { xs: 16, sm: 20, md: 26, lg: 34 } as const;
 
 /**
  * Real artwork for the listed tokens; a coloured monogram stands in for anything

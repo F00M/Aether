@@ -25,7 +25,7 @@ export function TxNotice({ state }: { state: TxState }) {
   if (state.kind === "idle") return null;
   if (state.kind === "working") {
     return (
-      <p role="status" className="flex items-center gap-2.5 rounded-field border border-warn/25 bg-warn/8 px-3 py-2.5 text-[12.5px] font-medium text-warn">
+      <p role="status" className="flex items-center gap-2.5 rounded-field border border-warn/25 bg-warn/8 px-3 py-2.5 text-[13px] font-medium text-warn">
         <span className="size-2 shrink-0 animate-pulse rounded-full bg-warn" />
         {state.label}
       </p>
@@ -33,13 +33,13 @@ export function TxNotice({ state }: { state: TxState }) {
   }
   if (state.kind === "error") {
     return (
-      <p role="alert" className="rounded-field border border-neg/22 bg-neg/8 px-3 py-2.5 text-[12.5px] leading-relaxed text-neg">
+      <p role="alert" className="rounded-field border border-neg/22 bg-neg/8 px-3 py-2.5 text-[13px] leading-relaxed text-neg">
         {state.message}
       </p>
     );
   }
   return (
-    <p role="status" className="flex items-center gap-2.5 rounded-field border border-accent/25 bg-accent-wash px-3 py-2.5 text-[12.5px] font-medium text-accent">
+    <p role="status" className="flex items-center gap-2.5 rounded-field border border-accent/25 bg-accent-wash px-3 py-2.5 text-[13px] font-medium text-accent">
       <span className="size-2 shrink-0 rounded-full bg-accent" />
       <span className="flex-1">{state.label}</span>
       <a

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export type ColumnDatum = {
   key: string | number;
@@ -17,6 +17,8 @@ const PLOT_HEIGHT = 176;
 // Room above the tallest column for its cap label.
 const HEADROOM = 18;
 const MAX_TICK_LABELS = 5;
+// Room one date label needs on the axis ("Dec 16" plus a gap), so a phone shows fewer of them.
+const LABEL_ROOM_PX = 64;
 
 /** Next 1/2/5 × 10ⁿ at or above the value, so the axis tops out on a clean number. */
 function niceCeiling(value: number): number {
@@ -53,11 +55,20 @@ export function ColumnChart({
   const ticks = integer && !Number.isInteger(middle) ? [0, top] : [0, middle, top];
   const peakIndex = peak > 0 ? data.findIndex((datum) => datum.value === peak) : -1;
 
-  const step = Math.max(1, Math.ceil(data.length / MAX_TICK_LABELS));
+  const axisRef = useRef<HTMLDivElement>(null);
+  const [axisWidth, setAxisWidth] = useState(0);
+  useEffect(() => {
+    const axis = axisRef.current;
+    if (!axis) return;
+    const observer = new ResizeObserver(() => setAxisWidth(axis.clientWidth));
+    observer.observe(axis);
+    return () => observer.disconnect();
+  }, []);
+  const fits = axisWidth ? Math.max(2, Math.floor(axisWidth / LABEL_ROOM_PX)) : MAX_TICK_LABELS;
+  const step = Math.max(1, Math.ceil(data.length / Math.min(MAX_TICK_LABELS, fits)));
   const lastIndex = data.length - 1;
   // Every `step`-th column is labelled, plus the last one — unless that lands on top of its neighbour.
-  const labelled = (index: number) =>
-    index === lastIndex || (index % step === 0 && lastIndex - index >= Math.ceil(step / 2));
+  const labelled = (index: number) => index === lastIndex || (index % step === 0 && lastIndex - index >= step);
 
   const shown = active != null ? data[active] : null;
   const share = (index: number) => ((index + 0.5) / data.length) * 100;
@@ -72,7 +83,7 @@ export function ColumnChart({
           {ticks.map((tick) => (
             <span
               key={tick}
-              className="nums absolute right-2 translate-y-1/2 text-[11px] leading-none text-ink-3"
+              className="nums absolute right-2 translate-y-1/2 text-[12px] leading-none text-ink-3"
               style={{ bottom: (tick / top) * (PLOT_HEIGHT - HEADROOM) }}
             >
               {formatTick(tick)}
@@ -116,7 +127,7 @@ export function ColumnChart({
           {peakIndex >= 0 && active == null ? (
             <span
               aria-hidden="true"
-              className={`nums pointer-events-none absolute whitespace-nowrap text-[11px] font-medium leading-none text-ink-2 ${anchor(peakIndex)}`}
+              className={`nums pointer-events-none absolute whitespace-nowrap text-[12px] font-medium leading-none text-ink-2 ${anchor(peakIndex)}`}
               style={{ left: `${share(peakIndex)}%`, bottom: (peak / top) * (PLOT_HEIGHT - HEADROOM) + 5 }}
             >
               {data[peakIndex].display}
@@ -133,17 +144,17 @@ export function ColumnChart({
               }}
             >
               <span className="block text-[13px] font-semibold leading-tight text-ink">{shown.display}</span>
-              <span className="block text-[11.5px] leading-tight text-ink-2">{shown.name}</span>
+              <span className="block text-[12px] leading-tight text-ink-2">{shown.name}</span>
             </div>
           ) : null}
         </div>
       </div>
 
-      <div className="mt-1.5 flex pl-11" aria-hidden="true">
+      <div ref={axisRef} className="mt-1.5 flex pl-11" aria-hidden="true">
         {data.map((datum, index) => (
           <span
             key={datum.key}
-            className={`flex min-w-0 flex-1 text-[11px] leading-none text-ink-3 ${
+            className={`flex min-w-0 flex-1 text-[12px] leading-none text-ink-3 ${
               index === 0 ? "justify-start" : index === lastIndex ? "justify-end" : "justify-center"
             }`}
           >
@@ -159,8 +170,8 @@ export function ColumnChart({
 export function ColumnTable({ data, columns }: { data: ColumnDatum[]; columns: [string, string] }) {
   return (
     <div className="overflow-y-auto" style={{ maxHeight: PLOT_HEIGHT + 18 }}>
-      <table className="w-full text-[12.5px]">
-        <thead className="sticky top-0 bg-surface text-left text-[11.5px] font-medium uppercase tracking-[0.06em] text-ink-3">
+      <table className="w-full text-[13px]">
+        <thead className="sticky top-0 bg-surface text-left text-[12px] font-medium uppercase tracking-[0.06em] text-ink-3">
           <tr>
             <th scope="col" className="py-1.5 font-medium">
               {columns[0]}

@@ -296,8 +296,17 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
   const runRef = useRef(null)
   const runSeqRef = useRef(0)
   const blockedRouteSignature = blockedRouteKeys.join('|')
+  const pairRef = useRef(null)
 
   useEffect(() => {
+    // A new amount keeps the previous quote on screen until the new one lands; a new pair (a flip,
+    // another token) must not: its numbers would sit under the other pair's symbols.
+    const pair = tokenIn && tokenOut ? pairKey(tokenIn, tokenOut) : null
+    if (pair !== pairRef.current) {
+      pairRef.current = pair
+      setQuote(null)
+    }
+
     // "0", "0.", "0.00" while typing are all zero: quoting them fired a full scan plus LI.FI and
     // Uniswap requests for nothing and surfaced "No liquidity pool found".
     if (!tokenIn || !tokenOut || !amountIn || !(Number.parseFloat(amountIn) > 0)) {
@@ -343,20 +352,32 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         // re-fetched once; the winner check (and the execute-via-API path) reads a fresh number.
         let latestApiQuote = null
         let apiInFlight = false
+        // Set once the API has answered with no quote (or failed), so the panel can say so.
+        let apiUnavailable = false
         let displayedQuote = null
         const requestApiQuote = () => {
           apiInFlight = true
           fetchUniswapApiQuote({ tokenIn, tokenOut, amountRaw, slippage, swapper })
             .then(apiQuote => {
               apiInFlight = false
-              if (!isCurrentRun() || !apiQuote) return
+              if (!isCurrentRun()) return
+              if (!apiQuote) {
+                apiUnavailable = true
+                setQuote(current => (current?.runId === runSeq && !current.apiQuote ? { ...current, apiUnavailable: true } : current))
+                return
+              }
               latestApiQuote = apiQuote
               setQuote(current => {
                 if (!current || current.totalAmountOut !== displayedQuote?.totalAmountOut) return current
                 return attachApiQuote(current, apiQuote, tokenOut)
               })
             })
-            .catch(() => { apiInFlight = false })
+            .catch(() => {
+              apiInFlight = false
+              if (!isCurrentRun()) return
+              apiUnavailable = true
+              setQuote(current => (current?.runId === runSeq && !current.apiQuote ? { ...current, apiUnavailable: true } : current))
+            })
         }
         requestApiQuote()
 
@@ -386,6 +407,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
             ...buildRouteQuote({
               split, apiQuote: latestApiQuote, lifiQuote: latestLifiQuote, tokenIn, tokenOut, amountIn, slippage,
             }),
+            ...(apiUnavailable && !latestApiQuote ? { apiUnavailable: true } : {}),
             final,
             runId: runSeq,
           }

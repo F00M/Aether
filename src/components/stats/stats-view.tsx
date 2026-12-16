@@ -75,7 +75,7 @@ export function StatsView() {
           type="button"
           onClick={() => history.refetch()}
           disabled={history.isFetching}
-          className="ml-auto h-8 rounded-lg px-3 text-[12.5px] font-medium text-ink-2 transition-colors hover:bg-inset hover:text-ink disabled:opacity-60"
+          className="ml-auto h-9 rounded-lg px-3 text-[13px] font-medium text-ink-2 transition-colors hover:bg-inset hover:text-ink disabled:opacity-60"
         >
           {history.isFetching ? "Refreshing…" : "Refresh"}
         </button>
@@ -97,9 +97,8 @@ export function StatsView() {
       ) : (
         <div className="animate-rise space-y-4">
           {history.data && !history.data.complete ? (
-            <p className="rounded-field border border-warn/25 bg-warn/8 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-warn">
-              Part of the history could not be read from the RPC, so these totals may be low. It is
-              retried automatically.
+            <p className="rounded-field border border-warn/25 bg-warn/8 px-3.5 py-2.5 text-[13px] leading-relaxed text-warn">
+              Part of the history could not be read, so these totals may be low.
             </p>
           ) : null}
           <Totals stats={stats} tokenOf={tokenOf} />
@@ -108,9 +107,7 @@ export function StatsView() {
             <FeesTable stats={stats} tokenOf={tokenOf} />
             <PairsTable stats={stats} tokenOf={tokenOf} />
           </div>
-          <p className="max-w-3xl text-[12.5px] leading-relaxed text-ink-3">
-            Swaps routed through the Uniswap API or LI.FI are not counted here.
-          </p>
+          <p className="text-[13px] text-ink-2">Only swaps executed by Aether are counted.</p>
         </div>
       )}
     </div>
@@ -124,42 +121,35 @@ function Totals({ stats, tokenOf }: { stats: Stats; tokenOf: (address: string) =
 
   return (
     <dl className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-      <Tile label="Swaps" value={formatCount(stats.swaps)} note="through the router" />
-      <Tile label="Wallets" value={formatCount(stats.wallets)} note="distinct senders" />
+      <Tile label="Swaps" value={formatCount(stats.swaps)} />
+      <Tile label="Wallets" value={formatCount(stats.wallets)} />
       <Tile
         label="Volume"
         value={ethVolume >= 1e6 ? compact(ethVolume) : formatAmount(ethVolume)}
         unit="ETH"
-        note="ETH side only"
       />
       <Tile
         label="Fees"
         value={leadFee ? (leadToken ? formatToken(leadFee.amount, leadToken.decimals) : "…") : "—"}
         unit={leadFee ? leadToken?.symbol : undefined}
-        note={
-          !leadFee
-            ? "none in this range"
-            : stats.fees.length > 1
-              ? `plus ${stats.fees.length - 1} more ${stats.fees.length === 2 ? "token" : "tokens"}`
-              : `from ${formatCount(leadFee.swaps)} ${leadFee.swaps === 1 ? "swap" : "swaps"}`
-        }
+        note={stats.fees.length > 1 ? `+${stats.fees.length - 1} more ${stats.fees.length === 2 ? "token" : "tokens"}` : undefined}
       />
     </dl>
   );
 }
 
-function Tile({ label, value, unit, note }: { label: string; value: string; unit?: string; note: string }) {
+function Tile({ label, value, unit, note }: { label: string; value: string; unit?: string; note?: string }) {
   return (
     <div className="min-w-0 rounded-card border border-line bg-surface px-4 py-3.5 shadow-card">
       {/* The unit rides on the label's line: beside the figure it wrapped mid-word on a phone
           ("ET / H"), and the two tiles that have one stopped lining up with the two that don't. */}
-      <dt className="flex items-baseline justify-between gap-2 whitespace-nowrap text-[12.5px] text-ink-2">
+      <dt className="flex items-baseline justify-between gap-2 whitespace-nowrap text-[13px] text-ink-2">
         {label}
         {unit ? <span className="truncate text-[12px] font-medium text-ink-3">{unit}</span> : null}
       </dt>
       {/* Proportional figures: tabular digits look loose at this size. */}
-      <dd className="mt-1 truncate text-[24px] font-semibold leading-tight tracking-[-0.02em] text-ink sm:text-[26px]">{value}</dd>
-      <dd className="mt-1 text-[12px] leading-snug text-ink-3">{note}</dd>
+      <dd className="mt-1 truncate text-[26px] font-semibold leading-tight tracking-[-0.02em] text-ink">{value}</dd>
+      {note ? <dd className="mt-1 text-[12px] leading-snug text-ink-2">{note}</dd> : null}
     </div>
   );
 }
@@ -231,7 +221,7 @@ function ChartCard({
           type="button"
           aria-pressed={asTable}
           onClick={() => setAsTable((value) => !value)}
-          className="h-7 rounded-lg px-2.5 text-[12px] font-medium text-ink-2 transition-colors hover:bg-inset hover:text-ink"
+          className="-my-1 h-9 rounded-lg px-2.5 text-[13px] font-medium text-ink-2 sm:my-0 sm:h-7 transition-colors hover:bg-inset hover:text-ink"
         >
           {asTable ? "Show chart" : "Show table"}
         </button>
@@ -242,7 +232,7 @@ function ChartCard({
         <div className="relative">
           <ColumnChart data={data} integer={integer} formatTick={formatTick} label={title} />
           {empty ? (
-            <p className="pointer-events-none absolute inset-x-11 top-1/3 text-center text-[12.5px] text-ink-3">
+            <p className="pointer-events-none absolute inset-x-11 top-1/3 text-center text-[13px] text-ink-3">
               Nothing in this range
             </p>
           ) : null}
@@ -255,13 +245,10 @@ function ChartCard({
 function FeesTable({ stats, tokenOf }: { stats: Stats; tokenOf: (address: string) => Token | undefined }) {
   return (
     <section className="rounded-card border border-line bg-surface px-4 pb-3 pt-3.5 shadow-card sm:px-5">
-      <h2 className="text-[14px] font-medium text-ink">Protocol fees collected</h2>
-      <p className="mt-1 text-[12.5px] leading-relaxed text-ink-3">
-        Taken in the output token; an ETH payout is charged in WETH.
-      </p>
+      <h2 className="text-[14px] font-medium text-ink">Fees collected</h2>
       {stats.fees.length ? (
         <table className="mt-3 w-full text-[13px]">
-          <thead className="text-left text-[11.5px] font-medium uppercase tracking-[0.06em] text-ink-3">
+          <thead className="text-left text-[12px] font-medium uppercase tracking-[0.06em] text-ink-3">
             <tr>
               <th scope="col" className="pb-1.5 font-medium">
                 Token
@@ -301,14 +288,11 @@ function PairsTable({ stats, tokenOf }: { stats: Stats; tokenOf: (address: strin
   return (
     <section className="rounded-card border border-line bg-surface px-4 pb-3 pt-3.5 shadow-card sm:px-5">
       <h2 className="text-[14px] font-medium text-ink">Most traded pairs</h2>
-      <p className="mt-1 text-[12.5px] leading-relaxed text-ink-3">
-        Either direction; ETH counts as WETH.
-      </p>
       {top.length ? (
         // Fixed layout: the pair column takes what the other two leave and cuts a long name short,
         // instead of every row wrapping differently on a phone.
         <table className="mt-3 w-full table-fixed text-[13px]">
-          <thead className="text-left text-[11.5px] font-medium uppercase tracking-[0.06em] text-ink-3">
+          <thead className="text-left text-[12px] font-medium uppercase tracking-[0.06em] text-ink-3">
             <tr>
               <th scope="col" className="pb-1.5 font-medium">
                 Pair

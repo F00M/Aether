@@ -1,6 +1,7 @@
 "use client";
 
-import { RouteDisplay } from "@/components/swap/route-display";
+import { RouteDisplay, pathRows } from "@/components/swap/route-display";
+import { formatAmount } from "@/lib/format";
 import { lifiExtraTxs } from "@/lib/venue";
 import type { LifiQuote, Quote, Token, Venue } from "@/swap/types";
 
@@ -21,11 +22,12 @@ const LIFI_STEP_NAMES = (lifi: Extract<LifiQuote, { amountOut: string }>) => {
     "Swap",
     lifi.unwrapOutput ? "Unwrap" : null,
   ].filter(Boolean);
-  return `${steps.length} tx · ${steps.join(" → ")}`;
+  return steps.length === 1 ? "1 transaction" : `${steps.length} transactions: ${steps.join(", ").toLowerCase()}`;
 };
 
 function buildCards(quote: Quote): Card[] {
   const cards: Card[] = [];
+  const paths = pathRows(quote.routes).length;
   const shares = new Set(
     quote.routes.flatMap((route) => {
       if (route.type?.startsWith("mixed") || route.type === "path") return route.legs?.map((leg) => leg.protocol?.toUpperCase()) ?? [];
@@ -34,29 +36,28 @@ function buildCards(quote: Quote): Card[] {
       return ["V3"];
     }),
   );
-  const protocols = ["V2", "V3", "V4"].filter((p) => shares.has(p)).join(" + ") || "Uniswap";
+  const protocols = ["V2", "V3", "V4"].filter((p) => shares.has(p)).join(", ");
+  const pools = protocols ? `Uniswap ${protocols}` : "Uniswap";
 
   cards.push({
     venue: "aether",
     name: "Aether",
-    detail: quote.routes.length > 1 ? `Split across ${quote.routes.length} routes · ${protocols}` : `Single route · ${protocols}`,
+    detail: `${paths === 1 ? "1 path" : `${paths} paths`} · ${pools}`,
     amountOut: BigInt(quote.totalAmountOut),
     amountOutFormatted: quote.amountOutFormatted,
-    fee: quote.aetherFeeBps
-      ? `${(quote.aetherFeeBps / 100).toFixed(2)}% Aether fee (already deducted)`
-      : "Pool fees only",
-    steps: "1 tx",
+    fee: quote.aetherFeeBps ? `Fee ${(quote.aetherFeeBps / 100).toFixed(2)}%` : "No fee",
+    steps: "1 transaction",
   });
 
   if (quote.apiQuote?.amountOut) {
     cards.push({
       venue: "api",
-      name: "Uniswap API",
-      detail: "Trading API · Universal Router",
+      name: "Uniswap",
+      detail: "Uniswap routing",
       amountOut: BigInt(quote.apiQuote.amountOut),
       amountOutFormatted: quote.apiQuote.amountOutFormatted,
-      fee: "Pool fees only",
-      steps: "1 tx",
+      fee: "No fee",
+      steps: "1 transaction",
     });
   }
 
@@ -68,7 +69,7 @@ function buildCards(quote: Quote): Card[] {
       detail: `via ${lifi.tool}`,
       amountOut: BigInt(lifi.amountOut),
       amountOutFormatted: lifi.amountOutFormatted,
-      fee: `${(lifi.feePct * 100).toFixed(2)}% LI.FI fee (already deducted)`,
+      fee: `Fee ${(lifi.feePct * 100).toFixed(2)}%`,
       steps: LIFI_STEP_NAMES(lifi),
     });
   }
@@ -90,7 +91,8 @@ function pctBehind(amount: bigint, best: bigint): string {
 /**
  * Right-hand route list, LI.FI-widget style: every venue that can execute this trade as its own
  * card, best return first. Clicking a card selects where the swap executes; by default the best
- * one is selected and the selection follows it as quotes refresh.
+ * one is selected and the selection follows it as quotes refresh. A venue with no quote gets one
+ * line saying so, so the list always names the same three.
  */
 export function RoutesPanel({
   quote,
@@ -120,44 +122,22 @@ export function RoutesPanel({
   const best = cards.find((card) => executableVenues.includes(card.venue)) ?? cards[0];
   const lifiMissing = ready && quote?.lifiQuote?.unavailable ? quote.lifiQuote : null;
   const lifiPending = ready && quote && quote.lifiQuote == null;
+  const apiMissing = ready && quote && !quote.apiQuote?.amountOut && quote.apiUnavailable;
+  const apiPending = ready && quote && !quote.apiQuote?.amountOut && !quote.apiUnavailable;
 
   return (
     <section className="min-w-0 rounded-card border border-line bg-surface p-4 shadow-card">
-      <header className="mb-3.5 flex items-center justify-between gap-3">
-        <div className="flex items-baseline gap-2">
-          <h2 className="text-[15px] font-semibold tracking-tight">Routes</h2>
-          {cards.length ? <span className="text-[12px] text-ink-3">{cards.length} available</span> : null}
-        </div>
-        <span
-          className={`flex items-center gap-1.5 text-[11.5px] ${quoteLoading ? "text-ink-2" : "text-accent"}`}
-        >
-          <span className={`size-[7px] rounded-full ${quoteLoading ? "bg-ink-3" : "bg-accent"}`} />
-          {quoteLoading ? "searching…" : "live"}
-        </span>
+      <header className={`flex items-center justify-between gap-3 ${amountIn ? "mb-3.5" : ""}`}>
+        <h2 className="text-[15px] font-semibold tracking-tight">Routes</h2>
+        {amountIn && quoteLoading ? (
+          <span className="flex items-center gap-1.5 text-[13px] text-ink-2">
+            <span className="size-3 animate-spin rounded-full border-2 border-accent/25 border-t-accent motion-reduce:animate-none" />
+            Searching
+          </span>
+        ) : null}
       </header>
 
-      {!amountIn ? (
-        <div className="px-3 py-10 text-center text-[13px] leading-relaxed text-ink-3">
-          <svg
-            width="24"
-            height="24"
-            viewBox="0 0 24 24"
-            fill="none"
-            aria-hidden="true"
-            className="mx-auto mb-2.5 text-accent/55"
-          >
-            <path
-              d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-            />
-          </svg>
-          Enter an amount to compare
-          <br />
-          Aether · LI.FI · Uniswap API
-        </div>
-      ) : null}
+      {!amountIn ? <p className="mt-1 text-[13px] text-ink-2">Enter an amount to see routes.</p> : null}
 
       {amountIn && !ready ? (
         <div className="flex flex-col gap-2.5">
@@ -188,84 +168,58 @@ export function RoutesPanel({
                   type="button"
                   role="radio"
                   aria-checked={selected}
-                  aria-label={`${card.name}: ${card.amountOutFormatted} ${tokenOut.symbol}${isBest ? ", best return" : ""}`}
+                  aria-label={`${card.name}: ${formatAmount(Number(card.amountOutFormatted))} ${tokenOut.symbol}${isBest ? ", best return" : ""}`}
                   disabled={!executable}
                   onClick={() => onSelectVenue(isBest ? null : card.venue)}
                   className="block w-full p-3 text-left disabled:cursor-not-allowed"
                 >
-                  <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                    {!executable ? (
-                      <span className="rounded-full border border-line bg-surface px-2 py-0.5 text-[10.5px] font-medium text-ink-3">
-                        Not executable · reference
-                      </span>
-                    ) : isBest ? (
-                      <span className="rounded-full bg-accent px-2 py-0.5 text-[10.5px] font-semibold text-white">
-                        Best return
-                      </span>
-                    ) : (
-                      <span className="nums rounded-full border border-line bg-surface px-2 py-0.5 text-[10.5px] font-medium text-ink-2">
-                        {pctBehind(card.amountOut, best.amountOut)}
-                      </span>
-                    )}
-                    {selected ? (
-                      <span className="rounded-full border border-accent/40 px-2 py-0.5 text-[10.5px] font-medium text-accent">
-                        {pinnedVenue === card.venue ? "Pinned" : "Executing"}
-                      </span>
-                    ) : null}
-                    <span className="ml-auto flex items-center gap-1.5 text-[12px] font-semibold">
+                  <div className="mb-1.5 flex items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className={`flex size-4 shrink-0 items-center justify-center rounded-full border-2 ${selected ? "border-accent" : "border-line-2"}`}
+                    >
+                      {selected ? <span className="size-1.5 rounded-full bg-accent" /> : null}
+                    </span>
+                    <span className="flex items-center gap-1.5 text-[14px] font-semibold">
                       <VenueMark venue={card.venue} />
                       {card.name}
                     </span>
+                    {!executable ? (
+                      <span className="ml-auto text-[12px] font-medium text-ink-2">Unavailable</span>
+                    ) : isBest ? (
+                      <span className="ml-auto rounded-full bg-accent px-2 py-0.5 text-[12px] font-semibold text-on-fill">Best</span>
+                    ) : (
+                      <span className="nums ml-auto text-[13px] font-medium text-ink-2">{pctBehind(card.amountOut, best.amountOut)}</span>
+                    )}
                   </div>
 
-                  <p className="nums text-[21px] leading-tight tracking-[-0.02em]">
-                    {card.amountOutFormatted}{" "}
+                  <p className="nums text-[22px] leading-tight tracking-[-0.02em]">
+                    {formatAmount(Number(card.amountOutFormatted))}{" "}
                     <span className="text-[13px] text-ink-2">{tokenOut.symbol}</span>
                   </p>
-                  <p className="mt-0.5 text-[12px] text-ink-2">{card.detail}</p>
+                  <p className="mt-1 text-[13px] text-ink-2">
+                    {card.detail} · {card.fee} · {card.steps}
+                  </p>
                   {selected && !isBest && !pinnedVenue && quote.final && best?.venue === "lifi" ? (
-                    <p className="mt-1.5 text-[11.5px] leading-relaxed text-accent">
-                      Auto-selected: LI.FI pays only {pctAhead(best.amountOut, card.amountOut)} more but needs{" "}
-                      {lifiExtraTxs(quote.lifiQuote)} extra transactions. Tap the LI.FI card to use it anyway.
+                    <p className="mt-1.5 text-[13px] leading-relaxed text-ink-2">
+                      LI.FI pays {pctAhead(best.amountOut, card.amountOut)} more but needs {lifiExtraTxs(quote.lifiQuote)} more transactions.
                     </p>
                   ) : null}
-
-                  <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] text-ink-3">
-                    <span>{card.fee}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{card.steps}</span>
-                  </div>
                 </button>
 
                 {card.venue === "aether" ? (
                   <div className="px-3 pb-3">
-                    <RouteDisplay quote={quote} tokenIn={tokenIn} tokenOut={tokenOut} />
-                    {quote.sharedPoolsMerged ? (
-                      <p className="mt-2 text-[11px] leading-relaxed text-ink-3">
-                        {quote.sharedPoolsMerged} routes sharing the same pool were merged, so the total is not
-                        double counted.
-                      </p>
-                    ) : null}
+                    <RouteDisplay quote={quote} tokenIn={tokenIn} tokenOut={tokenOut} defaultOpen={selected} />
                   </div>
                 ) : null}
               </div>
             );
           })}
 
-          {lifiMissing ? (
-            <div className="flex items-center gap-2 rounded-field border border-dashed border-line px-3 py-2.5 text-[12px] text-ink-3">
-              <VenueMark venue="lifi" muted />
-              <span className="font-medium text-ink-2">LI.FI</span>
-              <span className="min-w-0 truncate">· no route ({lifiMissing.reason})</span>
-            </div>
-          ) : null}
-          {lifiPending ? (
-            <div className="flex items-center gap-2 rounded-field border border-dashed border-line px-3 py-2.5 text-[12px] text-ink-3">
-              <VenueMark venue="lifi" muted />
-              <span className="font-medium text-ink-2">LI.FI</span>
-              <span>· waiting for quote…</span>
-            </div>
-          ) : null}
+          {apiMissing ? <MissingVenue venue="api" name="Uniswap" text="No route" /> : null}
+          {apiPending ? <MissingVenue venue="api" name="Uniswap" text="Waiting for a quote…" /> : null}
+          {lifiMissing ? <MissingVenue venue="lifi" name="LI.FI" text="No route" title={lifiMissing.reason} /> : null}
+          {lifiPending ? <MissingVenue venue="lifi" name="LI.FI" text="Waiting for a quote…" /> : null}
 
         </div>
       ) : null}
@@ -273,8 +227,19 @@ export function RoutesPanel({
   );
 }
 
+/** A venue that has nothing to offer for this trade, in one line. */
+function MissingVenue({ venue, name, text, title }: { venue: Venue; name: string; text: string; title?: string }) {
+  return (
+    <div title={title} className="flex items-center gap-2 rounded-field border border-dashed border-line px-3 py-2.5 text-[13px] text-ink-2">
+      <VenueMark venue={venue} muted />
+      <span className="font-medium">{name}</span>
+      <span className="ml-auto">{text}</span>
+    </div>
+  );
+}
+
 function VenueMark({ venue, muted = false }: { venue: Venue; muted?: boolean }) {
-  const color = muted ? "var(--color-ink-3)" : venue === "lifi" ? "#6d45d9" : venue === "api" ? "#d6336c" : "var(--color-accent)";
+  const color = muted ? "var(--color-ink-3)" : venue === "lifi" ? "var(--color-venue-lifi)" : venue === "api" ? "var(--color-venue-api)" : "var(--color-accent)";
   if (venue === "lifi") {
     return (
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">

@@ -201,3 +201,39 @@ export async function loadPoolHistory(pool: Pool, days = 30): Promise<PoolHistor
   trades.sort((a, b) => a.time - b.time);
   return { trades, from, to, complete: parts.every((part) => part.complete) };
 }
+
+// ------------------------------------------------------------------ the last day, every pool
+
+/** One pool's trading over the last day, unsigned, in human units of each token. */
+export type PoolDay = { volume0: number; volume1: number; trades: number };
+
+/**
+ * The last day of trades of every pool in the list, from one log read over all their addresses:
+ * enough for the list's volume and APR columns without a history read per pool.
+ */
+export async function loadPoolsDay(pools: Pool[]): Promise<{ byPool: Map<string, PoolDay>; complete: boolean }> {
+  const byPool = new Map<string, PoolDay>();
+  if (!pools.length) return { byPool, complete: true };
+  const head: bigint = await getLatestBlockNumber();
+  if (head === 0n) throw new Error("Could not reach an RPC endpoint");
+  const start = head > BLOCKS_PER_DAY ? head - BLOCKS_PER_DAY : 0n;
+  const known = new Map(pools.map((pool) => [pool.address.toLowerCase(), pool]));
+  const { logs, complete } = (await fetchRawLogs({ address: [...known.keys()], topic0: SWAP_TOPIC, fromBlock: start, toBlock: head })) as {
+    logs: (RawLog & { address?: string })[];
+    complete: boolean;
+  };
+
+  const signed = (word: string) => BigInt.asIntN(256, BigInt(`0x${word}`));
+  const magnitude = (value: bigint, decimals: number) => Number(formatUnits(value < 0n ? -value : value, decimals));
+  for (const log of logs) {
+    const pool = log?.address ? known.get(log.address.toLowerCase()) : undefined;
+    if (!pool || !log.data || log.data.length < 2 + 2 * WORD) continue;
+    const word = (index: number) => log.data.slice(2 + index * WORD, 2 + (index + 1) * WORD);
+    const day = byPool.get(pool.address.toLowerCase()) ?? { volume0: 0, volume1: 0, trades: 0 };
+    day.volume0 += magnitude(signed(word(0)), pool.token0.decimals);
+    day.volume1 += magnitude(signed(word(1)), pool.token1.decimals);
+    day.trades += 1;
+    byPool.set(pool.address.toLowerCase(), day);
+  }
+  return { byPool, complete };
+}

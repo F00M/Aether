@@ -119,6 +119,8 @@ export type Quote = {
   apiSanityWarning?: boolean;
   apiBetterTooMuch?: boolean;
   apiQuote: ApiQuote | null;
+  /** The Uniswap API answered for this run with no quote, or failed. */
+  apiUnavailable?: boolean;
   lifiQuote?: LifiQuote | null;
   /** Routes that shared a pool were collapsed so the total isn't double-counted. */
   sharedPoolsMerged?: number;

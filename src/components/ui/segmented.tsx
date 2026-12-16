@@ -26,7 +26,8 @@ export function Segmented<T extends string>({
   className?: string;
 }) {
   const active = options.findIndex((option) => option.value === value);
-  const text = size === "sm" ? "px-2.5 py-1.5 text-[12.5px]" : "px-3.5 py-1.5 text-[13px]";
+  // A finger-sized row on a phone, compact with a pointer.
+  const text = size === "sm" ? "px-2.5 py-2 text-[13px] sm:py-1.5" : "px-3.5 py-2 text-[13px] sm:py-1.5";
 
   return (
     <div

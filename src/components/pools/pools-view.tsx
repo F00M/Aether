@@ -6,15 +6,19 @@ import { useQuery } from "@tanstack/react-query";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
 import { useAccount } from "wagmi";
 
-import { baseShare, currentPrice, formatPriceValue, formatTokenAmount, orientationOf } from "@/components/pools/pool-format";
-import { Notice, PairIcons, PairTitle, PositionCard, card, outlineButton, solidButton, stagger } from "@/components/pools/pool-parts";
+import { currentPrice, feeLabel, formatPriceValue, orientationOf } from "@/components/pools/pool-format";
+import { Notice, PairIcons, PositionCard, TokenName, card, outlineButton, solidButton, stagger } from "@/components/pools/pool-parts";
+import { summarizeDay } from "@/components/pools/pool-stats";
 import { RemoveLiquidityModal } from "@/components/pools/remove-liquidity-modal";
 import { Segmented } from "@/components/ui/segmented";
-import { poolsQuery, positionsQuery } from "@/lib/queries";
+import { compact, formatFigure } from "@/lib/format";
+import { poolsDayQuery, poolsQuery, positionsQuery } from "@/lib/queries";
 import { V3_FEE_TIERS, type Pool, type Position } from "@/swap/liquidity";
+import type { PoolDay } from "@/swap/poolData";
 import type { Token } from "@/swap/types";
 
 const REFRESH_MS = 60_000;
+const DAY_REFRESH_MS = 5 * 60_000;
 
 type Tab = "pools" | "positions";
 type Dialog = { kind: "remove" | "collect"; position: Position } | null;
@@ -25,6 +29,7 @@ export function PoolsView() {
   const [dialog, setDialog] = useState<Dialog>(null);
 
   const pools = useQuery({ ...poolsQuery(), refetchInterval: REFRESH_MS });
+  const day = useQuery({ ...poolsDayQuery(pools.data), enabled: Boolean(pools.data?.length), refetchInterval: DAY_REFRESH_MS, staleTime: 60_000 });
   const positions = useQuery({
     ...positionsQuery(address),
     enabled: Boolean(address),
@@ -32,22 +37,9 @@ export function PoolsView() {
   });
 
   const owned = address ? positions.data : undefined;
-  const liquid = pools.data?.filter((pool) => pool.liquidity > 0n).length;
-  const earning = owned?.filter((position) => position.inRange && position.liquidity > 0n).length;
 
   return (
-    <div className="space-y-6">
-      <dl className="grid grid-cols-3 gap-3 sm:gap-4">
-        <Summary label="Pools" value={pools.data ? String(pools.data.length) : null} note="between the listed tokens" />
-        <Summary label="Liquid now" value={liquid === undefined ? null : String(liquid)} note="have liquidity at the current price" />
-        <Summary
-          label="Your positions"
-          shortLabel="Yours"
-          value={!address ? "—" : owned ? String(owned.length) : null}
-          note={!address ? "connect a wallet to see them" : owned?.length ? `${earning} earning fees right now` : "none open yet"}
-        />
-      </dl>
-
+    <div className="space-y-5">
       <Segmented
         kind="tabs"
         label="What to show"
@@ -61,7 +53,7 @@ export function PoolsView() {
             label: (
               <>
                 My positions
-                {owned?.length ? <span className="nums rounded-full bg-accent-wash px-1.5 text-[11px] leading-[18px] text-accent">{owned.length}</span> : null}
+                {owned?.length ? <span className="nums rounded-full bg-accent-wash px-1.5 text-[12px] leading-[18px] text-accent">{owned.length}</span> : null}
               </>
             ),
           },
@@ -73,6 +65,8 @@ export function PoolsView() {
         {tab === "pools" ? (
           <PoolBrowser
             pools={pools.data}
+            day={day.data?.byPool}
+            dayLoading={day.isPending && Boolean(pools.data?.length)}
             loading={pools.isPending}
             failed={pools.isError}
             refreshing={pools.isFetching && !pools.isPending}
@@ -97,40 +91,24 @@ export function PoolsView() {
   );
 }
 
-function Summary({ label, shortLabel, value, note }: { label: string; shortLabel?: string; value: string | null; note: string }) {
-  return (
-    <div className={`${card} px-3.5 py-3 sm:px-4 sm:py-3.5`}>
-      <dt className="text-[12px] text-ink-2 sm:text-[12.5px]">
-        {/* Three tiles share a phone's width, so a long label gets a short form there. */}
-        {shortLabel ? (
-          <>
-            <span className="sm:hidden">{shortLabel}</span>
-            <span className="hidden sm:inline">{label}</span>
-          </>
-        ) : (
-          label
-        )}
-      </dt>
-      <dd className="mt-1 text-[22px] font-semibold leading-tight tracking-[-0.02em] text-ink sm:text-[26px]">
-        {value ?? <span className="skeleton inline-block h-6 w-10 rounded align-middle" aria-label="Loading" />}
-      </dd>
-      <dd className="mt-1 hidden text-[12px] leading-snug text-ink-3 sm:block">{note}</dd>
-    </div>
-  );
-}
-
 // ------------------------------------------------------------------ all pools
 
 const FEE_OPTIONS = [{ value: "all", label: "All" }, ...V3_FEE_TIERS.map((tier) => ({ value: String(tier.fee), label: tier.label }))];
+// The list's columns from a tablet up; a phone shows the pair and two figures.
+const ROW_GRID = "md:grid-cols-[minmax(0,1.7fr)_repeat(4,minmax(0,1fr))_20px]";
 
 function PoolBrowser({
   pools,
+  day,
+  dayLoading,
   loading,
   failed,
   refreshing,
   onRetry,
 }: {
   pools: Pool[] | undefined;
+  day: Map<string, PoolDay> | undefined;
+  dayLoading: boolean;
   loading: boolean;
   failed: boolean;
   refreshing: boolean;
@@ -166,7 +144,7 @@ function PoolBrowser({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5">
-        <label className="flex h-10 min-w-0 flex-1 basis-full items-center gap-2.5 rounded-xl border border-line bg-surface px-3.5 transition-colors focus-within:border-accent sm:max-w-[260px] sm:basis-auto">
+        <label className="order-1 flex h-10 min-w-0 flex-1 items-center gap-2.5 rounded-xl border border-line bg-surface px-3.5 transition-colors focus-within:border-accent sm:w-[260px] sm:flex-none">
           <SearchIcon />
           <span className="sr-only">Search pools by token</span>
           <input
@@ -179,33 +157,43 @@ function PoolBrowser({
             className="min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-ink-3 sm:text-[14px]"
           />
         </label>
-        <Segmented label="Fee tier" size="sm" value={fee} onChange={setFee} options={FEE_OPTIONS} className="w-full sm:w-auto" />
+        <Segmented label="Fee tier" size="sm" value={fee} onChange={setFee} options={FEE_OPTIONS} className="order-3 w-full sm:order-2 sm:w-auto" />
         <button
           type="button"
           role="switch"
           aria-checked={liquidOnly}
           onClick={() => setLiquidOnly((value) => !value)}
-          className="pressable flex h-9 items-center gap-2 rounded-xl px-1 text-[13px] font-medium text-ink-2 hover:text-ink"
+          className="pressable order-2 flex h-10 shrink-0 items-center gap-2 rounded-xl px-1 text-[13px] font-medium text-ink-2 hover:text-ink sm:order-3"
         >
           <span className={`relative h-5 w-9 rounded-full transition-colors ${liquidOnly ? "bg-accent" : "bg-inset-2"}`}>
             <span className={`absolute left-0.5 top-0.5 size-4 rounded-full bg-surface shadow-sm transition-transform duration-200 ${liquidOnly ? "translate-x-4" : ""}`} />
           </span>
           Liquid only
         </button>
-        <p className="nums ml-auto flex items-center gap-2 text-[12.5px] text-ink-3" aria-live="polite">
+        <p className="nums order-4 ml-auto hidden items-center gap-2 text-[13px] text-ink-2 sm:flex" aria-live="polite">
           {refreshing ? <span className="size-1.5 animate-pulse rounded-full bg-accent" title="Refreshing" /> : null}
           {shown.length} of {pools.length}
         </p>
       </div>
 
       {shown.length ? (
-        <ul className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-3">
-          {shown.map((pool, index) => (
-            <li key={pool.address} className="animate-rise min-w-0" style={stagger(index)}>
-              <PoolCard pool={pool} />
-            </li>
-          ))}
-        </ul>
+        <div className={`${card} overflow-hidden`}>
+          <div className={`hidden gap-4 border-b border-line px-5 py-2.5 text-[12px] font-medium text-ink-2 md:grid ${ROW_GRID}`}>
+            <span>Pool</span>
+            <span className="text-right">Price</span>
+            <span className="text-right">TVL</span>
+            <span className="text-right">Volume 24h</span>
+            <span className="text-right">APR</span>
+            <span />
+          </div>
+          <ul>
+            {shown.map((pool, index) => (
+              <li key={pool.address} className="animate-rise border-b border-line last:border-0" style={stagger(index)}>
+                <PoolRow pool={pool} day={day?.get(pool.address.toLowerCase())} dayLoading={dayLoading} />
+              </li>
+            ))}
+          </ul>
+        </div>
       ) : (
         <Notice
           text="No pool matches these filters."
@@ -228,88 +216,66 @@ function PoolBrowser({
   );
 }
 
-/** The whole card is the link to the pool's own page; everything inside is phrasing content for that reason. */
-function PoolCard({ pool }: { pool: Pool }) {
+/** One pool as a row; the whole row is the link to its page. Every figure is in the pool's quote token. */
+function PoolRow({ pool, day, dayLoading }: { pool: Pool; day: PoolDay | undefined; dayLoading: boolean }) {
   const orientation = orientationOf(pool);
   const liquid = pool.liquidity > 0n;
+  const summary = summarizeDay(pool, orientation, day);
+  const quote = orientation.quote.symbol;
+  const pending = <span className="skeleton inline-block h-3.5 w-12 rounded align-middle" aria-label="Loading" />;
+  const apr = !liquid || summary.apr === null ? "—" : `${summary.apr >= 1000 ? compact(summary.apr) : summary.apr.toFixed(2)}%`;
+  const unit = <span className="text-[12px] text-ink-2"> {quote}</span>;
 
   return (
-    <Link href={`/pools/${pool.address}`} className={`${card} card-interactive group block w-full p-4 text-left sm:p-5`}>
-      <span className="flex items-start justify-between gap-3">
-        <span className="flex min-w-0 items-center gap-3">
-          <PairIcons pool={pool} />
-          <PairTitle pool={pool} />
-        </span>
-        <span
-          title={liquid ? "Liquidity is in range at the current price" : "No liquidity at the current price: swaps can't cross this pool right now"}
-          className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11.5px] font-medium ${
-            liquid ? "border-accent/25 bg-accent-wash text-accent" : "border-line bg-inset text-ink-2"
-          }`}
-        >
-          <span className={`size-1.5 rounded-full ${liquid ? "bg-accent" : "bg-ink-3"}`} />
-          {liquid ? "Liquid" : "Idle"}
-        </span>
-      </span>
-
-      <span className="mt-5 block">
-        <span className="block text-[11.5px] font-medium uppercase tracking-[0.06em] text-ink-3">Price</span>
-        <span className="mt-0.5 flex flex-wrap items-baseline gap-x-2">
-          <span className="nums text-[22px] font-medium leading-tight tracking-[-0.02em] text-ink">{formatPriceValue(currentPrice(pool, orientation))}</span>
-          <span className="text-[12.5px] text-ink-2">
-            {orientation.quote.symbol} per {orientation.base.symbol}
+    <Link
+      href={`/pools/${pool.address}`}
+      className={`group grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 transition-colors hover:bg-inset md:gap-4 md:px-5 ${ROW_GRID}`}
+    >
+      <span className="flex min-w-0 items-center gap-3">
+        <PairIcons pool={pool} size="md" />
+        <span className="min-w-0">
+          <span className="block truncate text-[14px] font-semibold text-ink">
+            <TokenName token={orientation.base} /> / <TokenName token={orientation.quote} />
+          </span>
+          <span className="block text-[12px] text-ink-2">
+            {feeLabel(pool.fee)}
+            {liquid ? null : " · No liquidity"}
           </span>
         </span>
       </span>
 
-      <Composition pool={pool} />
-
-      <span className="mt-4 flex items-center justify-between border-t border-line pt-3 text-[13px] font-medium text-ink">
-        Add liquidity
-        <span aria-hidden="true" className="flex size-7 items-center justify-center rounded-full bg-inset text-ink-2 transition-[transform,background-color,color] duration-200 group-hover:translate-x-0.5 group-hover:bg-ink group-hover:text-white">
-          <ArrowIcon />
+      {/* A phone: value locked over the APR. */}
+      <span className="min-w-0 text-right md:hidden">
+        <span className="nums block truncate text-[14px] text-ink">
+          {formatFigure(summary.tvl)}
+          {unit}
         </span>
+        <span className="nums block text-[12px] text-ink-2">APR {dayLoading ? pending : apr}</span>
       </span>
-    </Link>
-  );
-}
 
-/**
- * What the pool holds, split by value at its own price. Two parts of one whole: each wears its
- * own colour, is separated by a gap, and is named with its amount and share right below.
- */
-function Composition({ pool }: { pool: Pool }) {
-  const orientation = orientationOf(pool);
-  const share = baseShare(pool, orientation);
-  const baseIs0 = !orientation.inverted;
-  const parts = [
-    { token: orientation.base, amount: baseIs0 ? pool.balance0 : pool.balance1, share: share ?? 0, fill: "bg-accent" },
-    { token: orientation.quote, amount: baseIs0 ? pool.balance1 : pool.balance0, share: share === null ? 0 : 1 - share, fill: "bg-series-2" },
-  ];
-  const percent = (value: number) => (value > 0 && value < 0.01 ? "<1%" : `${Math.round(value * 100)}%`);
-
-  return (
-    <span className="mt-4 block">
-      <span className="flex h-2 gap-0.5 overflow-hidden rounded-full bg-inset-2" aria-hidden="true">
-        {share === null
-          ? null
-          : parts.map((part) => (part.share > 0 ? <span key={part.token.address} className={`h-full rounded-full ${part.fill}`} style={{ width: `${Math.max(part.share * 100, 2)}%` }} /> : null))}
+      <span className="nums hidden truncate text-right text-[14px] text-ink md:block">
+        {formatPriceValue(currentPrice(pool, orientation))}
+        {unit}
       </span>
-      <span className="mt-2 flex items-start justify-between gap-3 text-[12px]">
-        {share === null ? (
-          <span className="text-ink-3">The pool holds no tokens yet</span>
+      <span className="nums hidden truncate text-right text-[14px] text-ink md:block">
+        {formatFigure(summary.tvl)}
+        {unit}
+      </span>
+      <span className="nums hidden truncate text-right text-[14px] text-ink md:block">
+        {dayLoading ? pending : summary.volume24h > 0 ? (
+          <>
+            {formatFigure(summary.volume24h)}
+            {unit}
+          </>
         ) : (
-          parts.map((part, index) => (
-            <span key={part.token.address} className={`flex min-w-0 items-center gap-1.5 ${index === 1 ? "text-right" : ""}`}>
-              <span aria-hidden="true" className={`size-2 shrink-0 rounded-[3px] ${part.fill}`} />
-              <span className="nums truncate text-ink">
-                {formatTokenAmount(part.amount, part.token.decimals)} {part.token.symbol}
-              </span>
-              <span className="nums shrink-0 text-ink-3">{percent(part.share)}</span>
-            </span>
-          ))
+          "—"
         )}
       </span>
-    </span>
+      <span className={`nums hidden text-right text-[14px] md:block ${liquid && summary.apr ? "text-accent" : "text-ink-2"}`}>{dayLoading ? pending : apr}</span>
+      <span aria-hidden="true" className="hidden justify-end text-ink-3 transition-transform duration-200 group-hover:translate-x-0.5 md:flex">
+        <ArrowIcon />
+      </span>
+    </Link>
   );
 }
 
@@ -320,20 +286,15 @@ function PoolSkeletons() {
         <span className="skeleton h-10 w-full max-w-[260px] rounded-xl" />
         <span className="skeleton hidden h-10 w-64 rounded-xl sm:block" />
       </div>
-      <ul className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-3">
-        {Array.from({ length: 6 }, (_, index) => (
-          <li key={index} className={`${card} p-4 sm:p-5`}>
-            <div className="flex items-center gap-3">
-              <span className="skeleton size-[34px] rounded-full" />
-              <span className="flex-1 space-y-2">
-                <span className="skeleton block h-4 w-28 rounded" />
-                <span className="skeleton block h-3 w-20 rounded" />
-              </span>
-            </div>
-            <span className="skeleton mt-6 block h-7 w-36 rounded" />
-            <span className="skeleton mt-5 block h-2 w-full rounded-full" />
-            <span className="skeleton mt-3 block h-3 w-full rounded" />
-            <span className="skeleton mt-5 block h-7 w-full rounded" />
+      <ul className={`${card} overflow-hidden`}>
+        {Array.from({ length: 8 }, (_, index) => (
+          <li key={index} className="flex items-center gap-3 border-b border-line px-4 py-3 last:border-0 md:px-5">
+            <span className="skeleton size-[26px] rounded-full" />
+            <span className="flex-1 space-y-1.5">
+              <span className="skeleton block h-4 w-32 rounded" />
+              <span className="skeleton block h-3 w-12 rounded" />
+            </span>
+            <span className="skeleton h-4 w-20 rounded" />
           </li>
         ))}
       </ul>

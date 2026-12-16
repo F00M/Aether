@@ -24,7 +24,7 @@ export function ConnectWallet() {
               <button
                 type="button"
                 onClick={openConnectModal}
-                className="h-9 rounded-xl bg-ink px-4 text-[14px] font-medium text-white transition-colors hover:bg-ink/88"
+                className="h-9 rounded-xl bg-ink px-4 text-[14px] font-medium text-on-fill transition-colors hover:bg-ink/88"
               >
                 Connect wallet
               </button>

@@ -81,7 +81,7 @@ export function Toaster() {
         >
           <StatusMark status={toast.status} />
           <div className="min-w-0 flex-1">
-            <p className="truncate text-[13.5px] font-medium text-ink">{toast.title}</p>
+            <p className="truncate text-[13px] font-medium text-ink">{toast.title}</p>
             {toast.detail ? <p className="nums truncate text-[12px] text-ink-2">{toast.detail}</p> : null}
           </div>
           {toast.hash ? (
@@ -89,7 +89,7 @@ export function Toaster() {
               href={`${EXPLORER}/tx/${toast.hash}`}
               target="_blank"
               rel="noreferrer"
-              className="shrink-0 rounded-lg px-2 py-1.5 text-[12.5px] font-medium text-ink-2 transition-colors hover:bg-inset hover:text-ink"
+              className="shrink-0 rounded-lg px-2 py-1.5 text-[13px] font-medium text-ink-2 transition-colors hover:bg-inset hover:text-ink"
             >
               View ↗
             </a>
@@ -112,7 +112,7 @@ function StatusMark({ status }: { status: Toast["status"] }) {
   }
   const done = status === "success";
   return (
-    <span aria-hidden="true" className={`flex size-5 shrink-0 items-center justify-center rounded-full text-white ${done ? "bg-accent" : "bg-neg"}`}>
+    <span aria-hidden="true" className={`flex size-5 shrink-0 items-center justify-center rounded-full text-on-fill ${done ? "bg-accent" : "bg-neg"}`}>
       <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
         <path d={done ? "M2.5 6.2 5 8.6l4.5-5" : "M3.5 3.5l5 5M8.5 3.5l-5 5"} stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
       </svg>

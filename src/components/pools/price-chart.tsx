@@ -1,19 +1,30 @@
 "use client";
 
-import { useState, type PointerEvent } from "react";
+import { useState, useSyncExternalStore, type PointerEvent } from "react";
 
 import { formatPriceValue } from "@/components/pools/pool-format";
 import type { ChartBucket } from "@/components/pools/pool-stats";
 import { compact, formatAmount } from "@/lib/format";
 
-const PRICE_HEIGHT = 188;
+// Taller beside the deposit form on a wide screen, where the column would otherwise end well above it.
+const PRICE_HEIGHT_NARROW = 188;
+const PRICE_HEIGHT_WIDE = 300;
+const WIDE_QUERY = "(min-width: 1024px)";
+const watchWide = (onChange: () => void) => {
+  const query = window.matchMedia(WIDE_QUERY);
+  query.addEventListener("change", onChange);
+  return () => query.removeEventListener("change", onChange);
+};
 const VOLUME_HEIGHT = 56;
 const AXIS_WIDTH = 60;
 const WIDTH = 1000;
 
 const formatWhen = (seconds: number, withTime: boolean) =>
   new Date(seconds * 1000).toLocaleString("en-US", withTime ? { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" } : { month: "short", day: "numeric" });
-const formatVolume = (value: number) => (value >= 1e6 ? compact(value) : formatAmount(value, 2));
+// The axis under a day's chart only needs the hour; the tooltip still says which day.
+const formatTick = (seconds: number, intraday: boolean) =>
+  intraday ? new Date(seconds * 1000).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) : formatWhen(seconds, false);
+const formatVolume = (value: number) => (value >= 1e6 ? compact(value) : formatAmount(value));
 
 /**
  * Price over time as a line, and the volume traded in each stretch as bars underneath. Two plots
@@ -22,6 +33,8 @@ const formatVolume = (value: number) => (value >= 1e6 ? compact(value) : formatA
  */
 export function PriceChart({ buckets, unit, quoteSymbol, intraday }: { buckets: ChartBucket[]; unit: string; quoteSymbol: string; intraday: boolean }) {
   const [active, setActive] = useState<number | null>(null);
+  const wide = useSyncExternalStore(watchWide, () => window.matchMedia(WIDE_QUERY).matches, () => false);
+  const PRICE_HEIGHT = wide ? PRICE_HEIGHT_WIDE : PRICE_HEIGHT_NARROW;
 
   const known = buckets.map((bucket) => bucket.price).filter((price): price is number => price !== null);
   const lowest = Math.min(...known);
@@ -102,24 +115,27 @@ export function PriceChart({ buckets, unit, quoteSymbol, intraday }: { buckets: 
         {/* One price axis, on the right where the latest price is. */}
         <div className="relative shrink-0" style={{ width: AXIS_WIDTH, height: PRICE_HEIGHT }} aria-hidden="true">
           {ticks.map((tick) => (
-            <span key={tick} className="nums absolute left-2 -translate-y-1/2 text-[11px] leading-none text-ink-3" style={{ top: y(tick) }}>
+            <span key={tick} className="nums absolute left-2 -translate-y-1/2 text-[12px] leading-none text-ink-3" style={{ top: y(tick) }}>
               {formatPriceValue(tick)}
             </span>
           ))}
-          <span className="absolute left-2 text-[11px] leading-none text-ink-3" style={{ top: PRICE_HEIGHT + 12 }}>
+          <span className="absolute left-2 text-[12px] leading-none text-ink-3" style={{ top: PRICE_HEIGHT + 12 }}>
             Volume
           </span>
         </div>
       </div>
 
-      <div className="nums relative mt-1.5 h-4 text-[11px] text-ink-3" style={{ marginRight: AXIS_WIDTH }} aria-hidden="true">
+      <div className="nums relative mt-1.5 h-4 text-[12px] text-ink-3" style={{ marginRight: AXIS_WIDTH }} aria-hidden="true">
+        {/* Five dates along the axis; a phone has room for the two ends and the middle. */}
         {labelled.map((index, position) => (
           <span
             key={index}
-            className={`absolute top-0 whitespace-nowrap ${position === 0 ? "" : position === labelled.length - 1 ? "-translate-x-full" : "-translate-x-1/2"}`}
+            className={`absolute top-0 whitespace-nowrap ${position === 1 || position === 3 ? "hidden sm:inline" : ""} ${
+              position === 0 ? "" : position === labelled.length - 1 ? "-translate-x-full" : "-translate-x-1/2"
+            }`}
             style={{ left: `${(position / (labelled.length - 1)) * 100}%` }}
           >
-            {formatWhen(buckets[index].end, intraday)}
+            {formatTick(buckets[index].end, intraday)}
           </span>
         ))}
       </div>

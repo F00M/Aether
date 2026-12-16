@@ -3,23 +3,10 @@
  * output back into math, always keep the raw number around.
  */
 
-/** Price with a decimal count that adapts to magnitude (PEPE vs WBTC). */
+/** A price: the same rules as any other amount. */
 export function formatPrice(value: number): string {
   if (!Number.isFinite(value)) return "—";
-  if (value === 0) return "0.00";
-
-  const abs = Math.abs(value);
-  let digits: number;
-  if (abs >= 1000) digits = 2;
-  else if (abs >= 1) digits = 4;
-  else if (abs >= 0.01) digits = 5;
-  else if (abs >= 0.0001) digits = 7;
-  else digits = 9;
-
-  return value.toLocaleString("en-US", {
-    minimumFractionDigits: Math.min(2, digits),
-    maximumFractionDigits: digits,
-  });
+  return formatAmount(value);
 }
 
 export function formatUsd(value: number, opts: { compact?: boolean } = {}): string {
@@ -50,20 +37,35 @@ export function compact(value: number): string {
   return `${sign}${abs.toFixed(2)}`;
 }
 
-/** Token amount — trims trailing zeros so "1.50000" reads as "1.5". */
-export function formatAmount(value: number, maxDigits = 6): string {
-  if (!Number.isFinite(value)) return "0";
-  if (value === 0) return "0";
+const SUBSCRIPT_DIGITS = "₀₁₂₃₄₅₆₇₈₉";
 
+/**
+ * Any token amount or price on screen. Thousands are grouped, and the digits shown follow the size
+ * of the number: 155,590.94 · 21.0722 · 0.4221 · 0.0₇1764. The last form counts the zeros after
+ * the point instead of writing them out, so a tiny price neither rounds to 0 nor runs off the row.
+ */
+export function formatAmount(value: number): string {
+  if (!Number.isFinite(value) || value === 0) return "0";
   const abs = Math.abs(value);
-  if (abs < 10 ** -maxDigits) return `<${10 ** -maxDigits}`;
+  if (abs >= 1e15) return value.toExponential(2);
+  if (abs >= 1000) return value.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  if (abs >= 1) return value.toLocaleString("en-US", { maximumFractionDigits: 4 });
+  if (abs >= 0.0001) return value.toLocaleString("en-US", { maximumSignificantDigits: 4 });
 
-  const digits = abs >= 1000 ? 2 : abs >= 1 ? 4 : maxDigits;
-  const fixed = value.toFixed(digits);
-  const trimmed = fixed.replace(/\.?0+$/, "");
-  const [whole, frac] = trimmed.split(".");
-  const grouped = Number(whole).toLocaleString("en-US");
-  return frac ? `${grouped}.${frac}` : grouped;
+  const [mantissa, exponent] = abs.toExponential(3).split("e");
+  const zeros = -Number(exponent) - 1;
+  const digits = mantissa.replace(".", "").replace(/0+$/, "");
+  const count = [...String(zeros)].map((digit) => SUBSCRIPT_DIGITS[Number(digit)]).join("");
+  return `${value < 0 ? "-" : ""}0.0${count}${digits}`;
+}
+
+/** A headline figure in a tile: no more digits than the size of the number can use. */
+export function formatFigure(value: number): string {
+  if (!Number.isFinite(value)) return "—";
+  if (Math.abs(value) >= 1e6) return compact(value);
+  if (Math.abs(value) >= 100) return value.toLocaleString("en-US", { maximumFractionDigits: 0 });
+  if (Math.abs(value) >= 1) return value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return formatAmount(value);
 }
 
 export function formatPercent(value: number, digits = 2): string {

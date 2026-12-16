@@ -10,8 +10,8 @@ export const metadata: Metadata = {
 
 export default function StatsPage() {
   return (
-    <div className="mx-auto max-w-[1240px] px-5 py-8 lg:px-8 lg:py-12">
-      <PageIntro title="Stats">Swaps, volume and fees through Aether, counted on-chain.</PageIntro>
+    <div className="mx-auto max-w-[1240px] px-4 py-6 sm:px-5 lg:px-8 lg:py-12">
+      <PageIntro title="Stats" />
 
       <StatsView />
     </div>

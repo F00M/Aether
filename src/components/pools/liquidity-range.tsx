@@ -136,7 +136,7 @@ export function LiquidityRange({
   };
 
   // Finger-sized on a phone, compact with a pointer.
-  const zoomButton = "flex size-8 items-center justify-center rounded-md border border-line bg-surface text-[15px] leading-none text-ink-2 transition-colors hover:border-line-2 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 sm:size-6 sm:text-[14px]";
+  const zoomButton = "flex size-9 items-center justify-center rounded-lg border border-line bg-surface text-[15px] leading-none text-ink-2 transition-colors hover:border-line-2 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 sm:size-7";
 
   return (
     <div>
@@ -179,7 +179,7 @@ export function LiquidityRange({
           {handle("high", right)}
         </div>
 
-        <div className="nums relative mt-1.5 h-4 text-[10.5px] text-ink-3" aria-hidden="true">
+        <div className="nums relative mt-1.5 h-4 text-[12px] text-ink-3" aria-hidden="true">
           {/* Four prices along the axis; a phone has room for the two ends and the middle. */}
           {[
             { share: 0, show: "" },

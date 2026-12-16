@@ -7,6 +7,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useAccount } from "wagmi";
 
 import { ConnectWallet } from "@/components/connect-wallet";
+import { ThemeToggle } from "@/components/theme-toggle";
 
 const NAV = [
   { label: "Swap", href: "/" },
@@ -17,24 +18,26 @@ const NAV = [
 export function SiteHeader() {
   return (
     // Solid, not frosted: a backdrop blur on a sticky bar re-blurs the page under it on every
-    // scrolled frame, and that was the scroll's biggest cost on a phone.
-    <header className="sticky top-0 z-40 border-b border-line bg-canvas">
-      <div className="mx-auto flex h-16 max-w-[1240px] items-center gap-6 px-5 lg:px-8">
+    // scrolled frame. On a phone it scrolls away with the page: two rows pinned to the top took a
+    // seventh of the screen.
+    <header className="z-40 border-b border-line bg-canvas md:sticky md:top-0">
+      <div className="mx-auto flex h-14 max-w-[1240px] items-center gap-6 px-4 sm:px-5 md:h-16 lg:px-8">
         <Link href="/" className="pressable flex h-9 items-center gap-2.5">
           <Mark />
-          <span className="text-[17px] font-semibold tracking-[-0.02em]">Aether</span>
+          <span className="text-[18px] font-semibold tracking-[-0.02em]">Aether</span>
         </Link>
 
         <PrimaryNav className="hidden w-[252px] md:grid" />
 
         <div className="ml-auto flex items-center gap-2">
           <NetworkPill />
+          <ThemeToggle />
           <ConnectWallet />
         </div>
       </div>
 
       {/* Below a tablet the top row has no room for the links, so they get a row of their own. */}
-      <div className="border-t border-line px-3 py-1 md:hidden">
+      <div className="border-t border-line px-2 py-1 md:hidden">
         <PrimaryNav className="grid" />
       </div>
     </header>
@@ -46,7 +49,7 @@ function NetworkPill() {
   const { isConnected } = useAccount();
   if (isConnected) return null;
   return (
-    <span className="hidden items-center gap-2 rounded-full border border-line bg-surface px-3 py-1.5 text-[12.5px] text-ink-2 sm:flex">
+    <span className="hidden items-center gap-2 rounded-full border border-line bg-surface px-3 py-1.5 text-[13px] text-ink-2 sm:flex">
       <span className="size-[7px] rounded-full bg-accent" />
       Sepolia
     </span>
@@ -87,7 +90,7 @@ function PrimaryNav({ className }: { className: string }) {
           aria-current={index === active ? "page" : undefined}
           onPointerEnter={() => warm(item.href)}
           onFocus={() => warm(item.href)}
-          className={`pressable relative z-10 rounded-lg py-1.5 text-center text-[14px] font-medium ${
+          className={`pressable relative z-10 rounded-lg py-2 text-center text-[14px] font-medium md:py-1.5 ${
             index === active ? "text-ink" : "text-ink-2 hover:text-ink"
           }`}
         >

@@ -112,7 +112,7 @@ export function RemoveLiquidityModal({ position, feesOnly = false, onClose }: { 
             onClick={submit}
             disabled={disabled}
             className={`pressable h-[48px] w-full rounded-field text-[15px] font-medium ${
-              disabled ? "cursor-not-allowed bg-inset-2 text-ink-3" : "bg-ink text-white hover:bg-ink/88"
+              disabled ? "cursor-not-allowed bg-inset-2 text-ink-3" : "bg-ink text-on-fill hover:bg-ink/88"
             }`}
           >
             {wrongNetwork ? "Switch to Sepolia" : nothing ? "Nothing to collect" : feesOnly ? "Collect fees" : share === 100 ? "Remove all & close position" : `Remove ${share}%`}
@@ -129,13 +129,13 @@ export function RemoveLiquidityModal({ position, feesOnly = false, onClose }: { 
           <span className="text-[15px] font-semibold tracking-tight">
             {orientation.base.symbol} / {orientation.quote.symbol}
           </span>
-          <span className="rounded-md bg-inset px-2 py-0.5 text-[11.5px] font-medium text-ink-2">{feeLabel(pool.fee)}</span>
+          <span className="rounded-md bg-inset px-2 py-0.5 text-[12px] font-medium text-ink-2">{feeLabel(pool.fee)}</span>
           <span className="nums ml-auto text-[12px] text-ink-3">#{position.tokenId.toString()}</span>
         </div>
 
         {feesOnly ? null : (
           <section>
-            <h3 className="text-[12.5px] font-medium text-ink-2">Amount to remove</h3>
+            <h3 className="text-[13px] font-medium text-ink-2">Amount to remove</h3>
             <Segmented
               label="Share of the position to remove"
               className="mt-2"
@@ -147,7 +147,7 @@ export function RemoveLiquidityModal({ position, feesOnly = false, onClose }: { 
         )}
 
         <section>
-          <h3 className="text-[12.5px] font-medium text-ink-2">You receive</h3>
+          <h3 className="text-[13px] font-medium text-ink-2">You receive</h3>
           <dl className="mt-2 divide-y divide-line rounded-field border border-line bg-inset px-3.5">
             {rows.map(({ token, withdrawn: out, fees }) => (
               <div key={token.address} className="flex items-center justify-between gap-3 py-2.5">
@@ -158,7 +158,7 @@ export function RemoveLiquidityModal({ position, feesOnly = false, onClose }: { 
                 <dd className="text-right">
                   <span className="nums block text-[15px] text-ink">{formatTokenAmount(out + fees, token.decimals)}</span>
                   {feesOnly ? null : (
-                    <span className="nums block text-[11.5px] text-ink-3">
+                    <span className="nums block text-[12px] text-ink-3">
                       {formatTokenAmount(out, token.decimals)} liquidity + {formatTokenAmount(fees, token.decimals)} fees
                     </span>
                   )}
@@ -167,7 +167,7 @@ export function RemoveLiquidityModal({ position, feesOnly = false, onClose }: { 
             ))}
           </dl>
           {poolHasWeth(pool) ? (
-            <label className="mt-2.5 flex cursor-pointer items-center gap-2 text-[12.5px] text-ink-2">
+            <label className="mt-2.5 flex cursor-pointer items-center gap-2 text-[13px] text-ink-2">
               <input
                 type="checkbox"
                 checked={receiveEth}

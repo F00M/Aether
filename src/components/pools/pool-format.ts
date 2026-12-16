@@ -84,10 +84,7 @@ export function formatPriceValue(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "0";
   if (value >= 1e15) return "∞";
   if (value >= 1e9) return compact(value);
-  if (value >= 1000) return value.toLocaleString("en-US", { maximumFractionDigits: 2 });
-  if (value >= 1) return value.toLocaleString("en-US", { maximumFractionDigits: 4 });
-  // Small prices keep four significant digits instead of rounding away to zero.
-  return Number(value.toPrecision(4)).toLocaleString("en-US", { maximumSignificantDigits: 4 });
+  return formatAmount(value);
 }
 
 export function formatTokenAmount(amount: bigint, decimals: number): string {

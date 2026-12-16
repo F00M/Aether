@@ -2,7 +2,7 @@ import { formatUnits } from "viem";
 
 import { currentPrice, type Orientation } from "@/components/pools/pool-format";
 import type { Pool } from "@/swap/liquidity";
-import type { PoolHistory, PoolTrade } from "@/swap/poolData";
+import type { PoolDay, PoolHistory, PoolTrade } from "@/swap/poolData";
 
 /**
  * A pool's headline numbers, all in its quote token. There is no price feed on Sepolia worth
@@ -24,11 +24,24 @@ const quoteVolume = (trade: PoolTrade, { inverted }: Orientation) => (inverted ?
 /** A trade's price as shown: quote per base. */
 const shownPrice = (trade: PoolTrade, { inverted }: Orientation) => (inverted ? 1 / trade.price : trade.price);
 
-export function summarize(pool: Pool, orientation: Orientation, history: PoolHistory | undefined): PoolSummary | null {
+/** Everything the pool holds, valued in the quote token at the pool's price. */
+export function tvlOf(pool: Pool, orientation: Orientation): number {
   const price = currentPrice(pool, orientation);
   const balance0 = Number(formatUnits(pool.balance0, pool.token0.decimals));
   const balance1 = Number(formatUnits(pool.balance1, pool.token1.decimals));
-  const tvl = orientation.inverted ? balance0 + balance1 * price : balance1 + balance0 * price;
+  return orientation.inverted ? balance0 + balance1 * price : balance1 + balance0 * price;
+}
+
+/** The same figures from the pool list's one-day read. */
+export function summarizeDay(pool: Pool, orientation: Orientation, day: PoolDay | undefined): PoolSummary {
+  const tvl = tvlOf(pool, orientation);
+  const volume24h = day ? (orientation.inverted ? day.volume0 : day.volume1) : 0;
+  const fees24h = (volume24h * pool.fee) / 1_000_000;
+  return { tvl, volume24h, fees24h, trades24h: day?.trades ?? 0, apr: tvl > 0 ? ((fees24h * 365) / tvl) * 100 : null };
+}
+
+export function summarize(pool: Pool, orientation: Orientation, history: PoolHistory | undefined): PoolSummary | null {
+  const tvl = tvlOf(pool, orientation);
   if (!history) return null;
 
   const since = history.to - 86_400;

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 type Props = {
@@ -12,10 +12,15 @@ type Props = {
   children: ReactNode;
   footer?: ReactNode;
   maxWidth?: string;
+  /** Keep one height while the content changes (a filtered list), instead of shrinking to fit it. */
+  fixedHeight?: boolean;
 };
 
 // How long the dialog takes to leave; matches .dialog-closing in globals.css.
 const CLOSE_MS = 140;
+// A sheet pulled down this far, or flicked faster than this (px per ms), closes.
+const DRAG_CLOSE_PX = 96;
+const DRAG_CLOSE_SPEED = 0.6;
 
 export function Modal({
   open,
@@ -25,6 +30,7 @@ export function Modal({
   children,
   footer,
   maxWidth = "max-w-md",
+  fixedHeight = false,
 }: Props) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [closing, setClosing] = useState(false);
@@ -79,13 +85,46 @@ export function Modal({
     };
   }, [open, dismiss]);
 
+  // On a phone the sheet follows a finger pulled down from its top edge, and closes past a point.
+  const [drag, setDrag] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const dragStart = useRef<{ y: number; time: number } | null>(null);
+  const grab = (event: PointerEvent<HTMLDivElement>) => {
+    if (window.matchMedia("(min-width: 640px)").matches) return;
+    if ((event.target as HTMLElement).closest("button")) return;
+    dragStart.current = { y: event.clientY, time: event.timeStamp };
+    setDragging(true);
+    // Capture fails for a pointer the browser no longer tracks; the drag still works without it.
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {}
+  };
+  const pull = (event: PointerEvent<HTMLDivElement>) => {
+    if (dragStart.current) setDrag(Math.max(0, event.clientY - dragStart.current.y));
+  };
+  const letGo = (event: PointerEvent<HTMLDivElement>) => {
+    const start = dragStart.current;
+    dragStart.current = null;
+    setDragging(false);
+    if (!start) return;
+    const distance = event.clientY - start.y;
+    const speed = distance / Math.max(1, event.timeStamp - start.time);
+    if (distance > DRAG_CLOSE_PX || (distance > 24 && speed > DRAG_CLOSE_SPEED)) dismiss();
+    else setDrag(0);
+  };
+  const cancelDrag = () => {
+    dragStart.current = null;
+    setDragging(false);
+    setDrag(0);
+  };
+
   if (!open || typeof document === "undefined") return null;
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center">
       {/* A plain dim, no blur: blurring the page behind costs a full-screen repaint per frame. */}
       <div
-        className={`absolute inset-0 bg-ink/35 ${closing ? "overlay-closing" : "animate-fade"}`}
+        className={`absolute inset-0 bg-scrim ${closing ? "overlay-closing" : "animate-fade"}`}
         onClick={dismiss}
         aria-hidden="true"
       />
@@ -96,11 +135,25 @@ export function Modal({
         aria-modal="true"
         aria-label={title}
         className={`relative flex max-h-[88dvh] w-full ${maxWidth} flex-col overflow-hidden rounded-t-[22px] border border-line bg-surface shadow-pop outline-none sm:rounded-card ${
-          closing ? "dialog-closing" : "animate-dialog"
-        }`}
+          fixedHeight ? "h-[80dvh] sm:h-[min(600px,85dvh)]" : ""
+        } ${closing ? "dialog-closing" : "animate-dialog"}`}
+        style={
+          closing
+            ? drag
+              ? { transform: `translateY(${drag}px)` }
+              : undefined
+            : { transform: drag ? `translateY(${drag}px)` : undefined, transition: dragging ? "none" : "transform 220ms var(--ease-out)" }
+        }
       >
-        {/* On a phone the dialog is a sheet; the handle says it came from below. */}
-        <span aria-hidden="true" className="mx-auto mt-2 h-1 w-9 shrink-0 rounded-full bg-line-2 sm:hidden" />
+        {/* On a phone the dialog is a sheet: its top edge, handle included, pulls it back down. */}
+        <div
+          onPointerDown={grab}
+          onPointerMove={pull}
+          onPointerUp={letGo}
+          onPointerCancel={cancelDrag}
+          className="shrink-0 touch-none sm:touch-auto"
+        >
+        <span aria-hidden="true" className="mx-auto mt-2 block h-1 w-9 rounded-full bg-line-2 sm:hidden" />
         <header className="flex items-center justify-between border-b border-line px-5 pb-3.5 pt-2.5 sm:py-4">
           <h2 className={hideTitle ? "sr-only" : "text-[15px] font-semibold tracking-tight"}>
             {title}
@@ -109,7 +162,7 @@ export function Modal({
             type="button"
             onClick={dismiss}
             aria-label="Close"
-            className="pressable -mr-1.5 rounded-lg p-1.5 text-ink-3 hover:bg-inset hover:text-ink"
+            className="pressable -mr-2 flex size-9 items-center justify-center rounded-lg text-ink-3 hover:bg-inset hover:text-ink"
           >
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path
@@ -121,6 +174,7 @@ export function Modal({
             </svg>
           </button>
         </header>
+        </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">{children}</div>
 

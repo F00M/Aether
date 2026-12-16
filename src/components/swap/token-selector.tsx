@@ -7,6 +7,7 @@ import { useAccount, usePublicClient } from "wagmi";
 import { Modal } from "@/components/ui/modal";
 import { TokenIcon } from "@/components/ui/token-icon";
 import { TOKENS } from "@/config/tokens";
+import { formatAmount, shortenAddress } from "@/lib/format";
 import type { Token } from "@/swap/types";
 
 const ERC20_ABI = [
@@ -24,23 +25,21 @@ const ERC20_ABI = [
 
 const CORE_TOKENS = new Set(["ETH", "WETH", "USDC", "UNI", "LINK", "Sepolia", "IDRX", "ZRO", "PEPE"]);
 
-// Tokens with routable V4 liquidity, counted from the pool feed (block 11,760,234): UNI 57 pools,
-// LINK 46, Sepolia 7 — each pairing with ETH and USDC. WETH stays out: V4 pairs against native ETH.
-const V4_TOKENS = new Set(["ETH", "USDC", "UNI", "LINK", "Sepolia"]);
-
 function tokenCategory(token: Token) {
   return CORE_TOKENS.has(token.symbol) ? "Core" : "Test tokens";
 }
 
+/**
+ * Every listed token, the one on the other side of the swap included: picking that one swaps the
+ * two sides, as it does on other DEXs, instead of the token being missing from the list.
+ */
 export function TokenSelector({
   selected,
   onSelect,
-  exclude,
   onClose,
 }: {
   selected: Token;
   onSelect: (token: Token) => void;
-  exclude?: Token;
   onClose: () => void;
 }) {
   const client = usePublicClient();
@@ -50,6 +49,8 @@ export function TokenSelector({
   const [fetchingToken, setFetchingToken] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [balances, setBalances] = useState<Record<string, string>>({});
+  // A token found by address waits here for an explicit "Import" before it is used.
+  const [importing, setImporting] = useState<Token | null>(null);
 
   // Balances for every listed token, in parallel.
   useEffect(() => {
@@ -123,11 +124,9 @@ export function TokenSelector({
       .finally(() => setFetchingToken(false));
   }, [search, client]);
 
+  const term = search.trim().toLowerCase();
   const filtered = (TOKENS as Token[]).filter(
-    (t) =>
-      t.symbol !== exclude?.symbol &&
-      (t.symbol.toLowerCase().includes(search.toLowerCase()) ||
-        t.name.toLowerCase().includes(search.toLowerCase())),
+    (t) => t.symbol.toLowerCase().includes(term) || t.name.toLowerCase().includes(term) || t.address.toLowerCase() === term,
   );
 
   const grouped = ["Core", "Test tokens"]
@@ -142,8 +141,47 @@ export function TokenSelector({
     onClose();
   };
 
+  if (importing) {
+    return (
+      <Modal open onClose={onClose} title="Import token">
+        <div className="px-5 py-5">
+          <div className="flex items-center gap-3">
+            <TokenIcon token={importing} size="lg" />
+            <div className="min-w-0">
+              <p className="text-[15px] font-semibold">{importing.symbol}</p>
+              <p className="truncate text-[13px] text-ink-2">{importing.name}</p>
+            </div>
+          </div>
+          <a
+            href={`https://sepolia.etherscan.io/token/${importing.address}`}
+            target="_blank"
+            rel="noreferrer"
+            className="nums mt-4 inline-flex text-[13px] text-ink-2 underline decoration-line-2 underline-offset-2 hover:text-ink"
+          >
+            {shortenAddress(importing.address, 6)} ↗
+          </a>
+          <p className="mt-4 rounded-field border border-warn/25 bg-warn/8 px-3.5 py-2.5 text-[13px] leading-relaxed text-warn">
+            Not on Aether&apos;s token list. Anyone can create a token with this name: check the contract before you trade it.
+          </p>
+          <div className="mt-5 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setImporting(null)}
+              className="h-11 rounded-field border border-line bg-surface text-[14px] font-medium text-ink hover:bg-inset"
+            >
+              Back
+            </button>
+            <button type="button" onClick={() => pick(importing)} className="h-11 rounded-field bg-ink text-[14px] font-medium text-on-fill hover:bg-ink/88">
+              Import
+            </button>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
+
   return (
-    <Modal open onClose={onClose} title="Select token">
+    <Modal open onClose={onClose} title="Select token" fixedHeight>
       <div className="border-b border-line px-5 pb-4 pt-4">
         <div className="flex items-center gap-2.5 rounded-field border border-line bg-inset px-3.5 py-2.5 focus-within:border-accent focus-within:bg-surface">
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -168,11 +206,6 @@ export function TokenSelector({
         </div>
       </div>
 
-      <div className="flex items-center justify-between border-b border-line px-5 py-2 text-[11px] font-medium uppercase tracking-[0.08em] text-ink-3">
-        <span>Token</span>
-        <span>Balance</span>
-      </div>
-
       <div>
         {fetchingToken ? (
           <p className="px-5 py-5 text-center text-[13px] text-ink-2">Fetching token info…</p>
@@ -189,7 +222,7 @@ export function TokenSelector({
             token={customToken}
             selected={selected}
             balances={balances}
-            onPick={pick}
+            onPick={setImporting}
           />
         ) : null}
 
@@ -198,7 +231,7 @@ export function TokenSelector({
             {/* A lone header over the whole list is noise — it earns its place
                 only once the list actually splits into groups. */}
             {grouped.length > 1 ? (
-              <p className="bg-inset px-5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.08em] text-ink-3">
+              <p className="bg-inset px-5 py-1.5 text-[12px] font-semibold uppercase tracking-[0.08em] text-ink-3">
                 {group.category}
               </p>
             ) : null}
@@ -215,7 +248,7 @@ export function TokenSelector({
         ))}
 
         {!fetchingToken && !customToken && filtered.length === 0 ? (
-          <p className="px-5 py-10 text-center text-[13px] text-ink-3">No results found</p>
+          <p className="px-5 py-10 text-center text-[13px] text-ink-2">No token matches &ldquo;{search.trim()}&rdquo;</p>
         ) : null}
       </div>
     </Modal>
@@ -233,9 +266,9 @@ function TokenRow({
   balances: Record<string, string>;
   onPick: (token: Token) => void;
 }) {
-  const isSelected = selected?.symbol === token.symbol;
+  const isSelected = selected?.address.toLowerCase() === token.address.toLowerCase();
   const bal = balances[token.address];
-  const balFormatted = bal ? parseFloat(bal).toFixed(4) : "–";
+  const balFormatted = bal ? formatAmount(parseFloat(bal)) : "";
 
   return (
     <button
@@ -248,22 +281,12 @@ function TokenRow({
       <TokenIcon token={token} size="lg" />
 
       <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-1.5">
-          <span className="text-[14px] font-medium">{token.symbol}</span>
-          {V4_TOKENS.has(token.symbol) ? (
-            <span
-              className="rounded border border-line px-1 py-px text-[9px] font-semibold"
-              style={{ color: "#6d45d9" }}
-            >
-              V4
-            </span>
-          ) : null}
-        </span>
-        <span className="block truncate text-[12.5px] text-ink-3">{token.name}</span>
+        <span className="block text-[14px] font-medium">{token.symbol}</span>
+        <span className="block truncate text-[13px] text-ink-2">{token.name}</span>
       </span>
 
       <span className="flex items-center gap-2">
-        <span className="nums text-[13.5px]">{balFormatted}</span>
+        <span className="nums text-[14px]">{balFormatted}</span>
         {isSelected ? (
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path

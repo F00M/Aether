@@ -286,10 +286,10 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
 
       <section>
         <div className="flex items-center justify-between gap-3">
-          <h3 className="text-[12.5px] font-medium text-ink-2">Deposit</h3>
+          <h3 className="text-[13px] font-medium text-ink-2">Deposit</h3>
           {poolHasWeth(pool) ? (
-            <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-ink-2">
-              <input type="checkbox" checked={payWithEth} onChange={(event) => setPayWithEth(event.target.checked)} className="size-3.5 accent-accent" />
+            <label className="-my-2 flex min-h-10 cursor-pointer items-center gap-2.5 text-[13px] text-ink-2">
+              <input type="checkbox" checked={payWithEth} onChange={(event) => setPayWithEth(event.target.checked)} className="size-[18px] accent-accent" />
               Pay with ETH
             </label>
           ) : null}
@@ -300,15 +300,16 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
             const balance = balanceOf(side);
             const symbol = paysEth(side) ? "ETH" : token.symbol;
             return (
-              <div key={side} className={`rounded-field border border-line bg-inset px-3.5 py-2.5 ${needs[side] ? "focus-within:border-line-2" : "opacity-60"}`}>
-                <div className="flex items-center justify-between gap-2 text-[12px] text-ink-2">
+              <div key={side} className={`rounded-field border border-line bg-inset px-3.5 py-2.5 ${needs[side] ? "focus-within:border-accent/60" : "opacity-60"}`}>
+                <div className="flex items-center justify-between gap-2 text-[13px] text-ink-2">
                   <span>{needs[side] ? symbol : `${symbol} — not needed in this range`}</span>
                   {balance !== null ? (
                     <button
                       type="button"
                       disabled={!needs[side] || balance === 0n}
                       onClick={() => setFixed({ side, text: formatUnits(balance, token.decimals) })}
-                      className="nums transition-colors hover:text-accent disabled:hover:text-ink-2"
+                      // The padding is tap area only; the negative margin keeps the row's height.
+                      className="nums -my-2.5 py-2.5 pl-3 transition-colors hover:text-accent disabled:hover:text-ink-2"
                     >
                       Balance: {formatTokenAmount(balance, token.decimals)}
                     </button>
@@ -342,7 +343,7 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
           type="button"
           onClick={submit}
           disabled={disabled}
-          className={`h-[50px] w-full rounded-field text-[15px] font-medium transition-colors ${disabled ? "cursor-not-allowed bg-inset-2 text-ink-3" : "bg-ink text-white hover:bg-ink/88"}`}
+          className={`h-[50px] w-full rounded-field text-[15px] font-medium transition-colors ${disabled ? "cursor-not-allowed bg-inset-2 text-ink-3" : "bg-ink text-on-fill hover:bg-ink/88"}`}
         >
           {actionLabel()}
         </button>
@@ -379,15 +380,16 @@ function PriceField({
     setDraft(null);
   };
   const away = current > 0 ? (value / current - 1) * 100 : 0;
-  const step = "flex size-7 shrink-0 items-center justify-center rounded-md border border-line bg-surface text-[15px] leading-none text-ink-2 transition-colors hover:border-line-2 hover:text-ink";
+  // Finger-sized on a phone, compact with a pointer.
+  const step = "flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-surface text-[15px] leading-none text-ink-2 transition-colors hover:border-line-2 hover:text-ink sm:size-7";
 
   return (
-    <div className="rounded-field border border-line bg-inset px-3 py-2.5 focus-within:border-line-2">
+    <div className="rounded-field border border-line bg-inset px-3 py-2.5 focus-within:border-accent/60">
       <label className="block text-[12px] text-ink-2">
         <span className="flex items-center justify-between gap-2">
           {label}
           {unbounded || !Number.isFinite(away) ? null : (
-            <span className="nums text-[11px] text-ink-3">
+            <span className="nums text-[12px] text-ink-3">
               {away >= 0 ? "+" : "−"}
               {Math.abs(away) >= 1000 ? Math.round(Math.abs(away)).toLocaleString("en-US") : Math.abs(away).toFixed(1)}%
             </span>
@@ -407,7 +409,7 @@ function PriceField({
         />
       </label>
       <div className="mt-1.5 flex items-center justify-between gap-2">
-        <span className="text-[11px] leading-tight text-ink-3">{unit}</span>
+        <span className="text-[12px] leading-tight text-ink-3">{unit}</span>
         <span className="flex gap-1">
           <button type="button" aria-label={`Lower the ${label.toLowerCase()}`} onClick={() => onNudge(-1)} className={step}>
             −

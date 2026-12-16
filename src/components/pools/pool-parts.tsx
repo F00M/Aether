@@ -32,7 +32,7 @@ export function TokenName({ token }: { token: Token }) {
   if (isListed(token)) return <>{token.symbol}</>;
   return (
     <>
-      {token.symbol} <span className="nums text-[11.5px] font-normal text-ink-3">{shortenAddress(token.address, 3)}</span>
+      {token.symbol} <span className="nums text-[12px] font-normal text-ink-3">{shortenAddress(token.address, 3)}</span>
     </>
   );
 }
@@ -76,7 +76,7 @@ export function PositionCard({ position, linked = false, onRemove, onCollect }: 
       </div>
 
       <div className="mt-4 rounded-field bg-inset px-3.5 pb-1.5 pt-3">
-        <dl className="grid grid-cols-3 gap-2 text-[11.5px] text-ink-3">
+        <dl className="grid grid-cols-3 gap-2 text-[12px] text-ink-3">
           <RangeFigure label="Min" value={fullRange ? "0" : formatPriceValue(low)} />
           <RangeFigure label="Current" value={formatPriceValue(currentPrice(pool, orientation))} align="center" />
           <RangeFigure label="Max" value={fullRange ? "∞" : formatPriceValue(high)} align="right" />
@@ -84,7 +84,7 @@ export function PositionCard({ position, linked = false, onRemove, onCollect }: 
         <div className="mt-2">
           <RangeTrack low={low} high={high} price={currentPrice(pool, orientation)} fullRange={fullRange} tone={closed ? "muted" : position.inRange ? "accent" : "warn"} />
         </div>
-        <p className="text-center text-[11px] text-ink-3">
+        <p className="text-center text-[12px] text-ink-3">
           {orientation.quote.symbol} per {orientation.base.symbol}
           {fullRange ? " · full range" : ""}
         </p>
@@ -102,7 +102,7 @@ export function PositionCard({ position, linked = false, onRemove, onCollect }: 
         <button type="button" onClick={onRemove} className={outlineButton}>
           Remove
         </button>
-        <span className="nums ml-auto text-[11.5px] text-ink-3" title="Uniswap V3 position NFT">
+        <span className="nums ml-auto text-[12px] text-ink-3" title="Uniswap V3 position NFT">
           #{position.tokenId.toString()}
         </span>
       </div>
@@ -114,7 +114,7 @@ function RangeFigure({ label, value, align = "left" }: { label: string; value: s
   return (
     <div className={`min-w-0 ${align === "center" ? "text-center" : align === "right" ? "text-right" : ""}`}>
       <dt>{label}</dt>
-      <dd className="nums truncate text-[13.5px] text-ink">{value}</dd>
+      <dd className="nums truncate text-[13px] text-ink">{value}</dd>
     </div>
   );
 }
@@ -132,7 +132,7 @@ function Holdings({ label, pool, amount0, amount1, highlight = false }: { label:
   ];
   return (
     <div className={`min-w-0 rounded-field border px-3 py-2.5 ${highlight ? "border-accent/25 bg-accent-wash" : "border-line bg-surface"}`}>
-      <p className="text-[11.5px] text-ink-2">{label}</p>
+      <p className="text-[12px] text-ink-2">{label}</p>
       <ul className="mt-1.5 space-y-1">
         {rows.map(({ token, amount }) => (
           <li key={token.address} className="flex min-w-0 items-center gap-1.5 text-[13px]">
@@ -155,16 +155,16 @@ function StatusChip({ position }: { position: Position }) {
         ? { label: "In range", dot: "bg-accent", wrap: "border-accent/25 bg-accent-wash text-accent" }
         : { label: "Out of range", dot: "bg-warn", wrap: "border-warn/25 bg-warn/8 text-warn" };
   return (
-    <span className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium ${tone.wrap}`}>
+    <span className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] font-medium ${tone.wrap}`}>
       <span className={`size-1.5 rounded-full ${tone.dot}`} />
       {tone.label}
     </span>
   );
 }
 
-export const solidButton = "pressable h-10 rounded-xl bg-ink px-4 text-[14px] font-medium text-white hover:bg-ink/88";
+export const solidButton = "pressable h-10 rounded-xl bg-ink px-4 text-[14px] font-medium text-on-fill hover:bg-ink/88";
 export const outlineButton = "pressable h-9 rounded-xl border border-line bg-surface px-3.5 text-[13px] font-medium text-ink hover:bg-inset";
-export const accentButton = "pressable h-9 rounded-xl bg-accent px-3.5 text-[13px] font-medium text-white hover:bg-accent-hover";
+export const accentButton = "pressable h-9 rounded-xl bg-accent px-3.5 text-[13px] font-medium text-on-fill hover:bg-accent-hover";
 
 export function Notice({ icon, text, action }: { icon?: ReactNode; text: string; action?: ReactNode }) {
   return (

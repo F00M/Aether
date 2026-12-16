@@ -1,5 +1,8 @@
 @import "tailwindcss";
 
+/* `dark:` follows the theme the page chose (data-theme on <html>), not only the system setting. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
 /* ------------------------------------------------------------------
    Meridian design tokens — light, minimal, editorial.
    One accent (jade) carries brand + positive numbers; everything else
@@ -12,8 +15,9 @@
   --color-inset-2: #ebebe5;
 
   --color-ink: #12120f;
-  --color-ink-2: #5b5b53;
-  --color-ink-3: #8b8b80;
+  /* ink-3 is the lightest text colour and still reads at 4.5:1 on every surface, inset-2 included. */
+  --color-ink-2: #4a4a43;
+  --color-ink-3: #6b6b62;
 
   --color-line: #e6e6e0;
   --color-line-2: #d5d5cc;
@@ -24,10 +28,18 @@
 
   --color-pos: #14805e;
   --color-neg: #bf4430;
-  --color-warn: #a8720f;
+  --color-warn: #8f600a;
   /* Second series beside the accent in two-part bars. Checked against it for colour-blind
      separation (dataviz validator: ΔE 21 deutan, 13 tritan). */
   --color-series-2: #4a3aa7;
+  /* Marks for the two outside venues in the Routes panel. */
+  --color-venue-lifi: #6d45d9;
+  --color-venue-api: #d6336c;
+
+  /* Text and marks drawn on a solid ink, accent or negative fill. */
+  --color-on-fill: #ffffff;
+  /* Behind an open dialog. */
+  --color-scrim: rgb(18 18 15 / 0.35);
 
   --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
   --font-mono: var(--font-geist-mono), ui-monospace, "SF Mono", monospace;
@@ -46,6 +58,43 @@ html {
   color-scheme: light;
 }
 
+/* The same roles for the dark theme. A script in <head> sets data-theme before the first paint:
+   the visitor's saved choice, otherwise the system setting. Every text colour still reads at
+   4.5:1 on every surface, inset-2 included. */
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --color-canvas: #121211;
+  --color-surface: #1b1b19;
+  --color-inset: #232321;
+  --color-inset-2: #2c2c29;
+
+  --color-ink: #ecece8;
+  --color-ink-2: #b6b6ad;
+  --color-ink-3: #9a9a91;
+
+  --color-line: #2b2b28;
+  --color-line-2: #3b3b37;
+
+  --color-accent: #3fbd8c;
+  --color-accent-hover: #5ccb9f;
+  --color-accent-wash: #16291f;
+
+  --color-pos: #3fbd8c;
+  --color-neg: #f07a64;
+  --color-warn: #dca546;
+  --color-series-2: #a596f2;
+  --color-venue-lifi: #9d82f5;
+  --color-venue-api: #f06595;
+
+  --color-on-fill: #121211;
+  --color-scrim: rgb(0 0 0 / 0.6);
+
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 8px 24px -12px rgb(0 0 0 / 0.5);
+  --shadow-pop: 0 4px 12px rgb(0 0 0 / 0.35), 0 24px 48px -20px rgb(0 0 0 / 0.7);
+  --shadow-lift: 0 2px 4px rgb(0 0 0 / 0.3), 0 16px 32px -16px rgb(0 0 0 / 0.6);
+}
+
 body {
   background-color: var(--color-canvas);
   color: var(--color-ink);
@@ -53,19 +102,18 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Numbers should never jitter while a quote refreshes. */
+/* Numbers should never jitter while a quote refreshes. Same face as the text around them: tabular
+   digits keep columns aligned without a second typeface. */
 .nums {
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
-  letter-spacing: -0.01em;
 }
 
-/* Amount fields: big, borderless, right-weighted. */
+/* Amount fields: big, borderless. */
 .amount-input {
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.03em;
+  font-feature-settings: "tnum" 1;
+  letter-spacing: -0.02em;
 }
 .amount-input::-webkit-outer-spin-button,
 .amount-input::-webkit-inner-spin-button {
@@ -77,6 +125,11 @@ body {
   outline: 2px solid var(--color-accent);
   outline-offset: 2px;
   border-radius: 4px;
+}
+/* Every text field sits in a box whose border shows focus; a ring around the text inside it as
+   well drew focus twice. */
+input:not([type="checkbox"]):not([type="radio"]):focus-visible {
+  outline: none;
 }
 
 /* ------------------------------------------------------------------

@@ -6,18 +6,27 @@ import { useEffect, useState, type ReactNode } from "react";
 import { WagmiProvider, useConfig, type Connector } from "wagmi";
 import { getConnectors, reconnect, watchConnectors } from "wagmi/actions";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { RainbowKitProvider, lightTheme } from "@rainbow-me/rainbowkit";
+import { RainbowKitProvider, cssStringFromTheme, darkTheme, lightTheme } from "@rainbow-me/rainbowkit";
 
 import { config } from "@/lib/wagmi";
 
-const meridianTheme = lightTheme({
-  accentColor: "#14805e",
-  accentColorForeground: "#ffffff",
-  borderRadius: "large",
-  fontStack: "system",
-  // No blur behind the wallet dialog: a backdrop filter repaints the whole page every frame.
-  overlayBlur: "none",
-});
+// The wallet dialogs use the app's own typeface instead of the system one.
+const fonts = { body: "var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif" };
+// No blur behind the wallet dialog: a backdrop filter repaints the whole page every frame.
+const lightWallet = {
+  ...lightTheme({ accentColor: "#14805e", accentColorForeground: "#ffffff", borderRadius: "large", overlayBlur: "none" }),
+  fonts,
+};
+const darkBase = darkTheme({ accentColor: "#3fbd8c", accentColorForeground: "#121211", borderRadius: "large", overlayBlur: "none" });
+// RainbowKit's own dark greys lean blue; these are the page's surface and inset.
+const darkWallet = {
+  ...darkBase,
+  colors: { ...darkBase.colors, modalBackground: "#1b1b19", profileForeground: "#1b1b19", actionButtonSecondaryBackground: "#232321" },
+  fonts,
+};
+// RainbowKit's colours follow the page's data-theme (see lib/theme) instead of its own
+// system-only switch, so the wallet dialogs always match the page behind them.
+const walletThemeCss = `:root{${cssStringFromTheme(lightWallet)}}[data-theme="dark"]{${cssStringFromTheme(darkWallet, { extends: lightWallet })}}`;
 
 // Connectors whose provider is an SDK that has to be downloaded and started before it can even
 // say whether a session exists.
@@ -116,7 +125,9 @@ export function Providers({ children }: { children: ReactNode }) {
     <WagmiProvider config={config} reconnectOnMount={false}>
       <RestoreWallet />
       <QueryClientProvider client={queryClient}>
-        <RainbowKitProvider theme={meridianTheme} modalSize="compact">
+        {/* The app is in English; without a locale RainbowKit follows the browser's language. */}
+        <RainbowKitProvider theme={null} modalSize="compact" locale="en-US">
+          <style dangerouslySetInnerHTML={{ __html: walletThemeCss }} />
           {children}
         </RainbowKitProvider>
       </QueryClientProvider>
