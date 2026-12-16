@@ -28,7 +28,7 @@ function buildCards(quote: Quote): Card[] {
   const cards: Card[] = [];
   const shares = new Set(
     quote.routes.flatMap((route) => {
-      if (route.type?.startsWith("mixed")) return route.legs?.map((leg) => leg.protocol?.toUpperCase()) ?? [];
+      if (route.type?.startsWith("mixed") || route.type === "path") return route.legs?.map((leg) => leg.protocol?.toUpperCase()) ?? [];
       if (route.type?.startsWith("v2")) return ["V2"];
       if (route.type?.startsWith("v4")) return ["V4"];
       return ["V3"];

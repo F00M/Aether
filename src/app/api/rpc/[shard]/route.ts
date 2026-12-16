@@ -1,5 +1,5 @@
 import { isCrossSite, isRateLimited, json } from "@/lib/api-proxy";
-import { rpcUpstreams } from "@/lib/rpc-upstreams";
+import { serverRpcUrls } from "@/lib/rpc-upstreams";
 
 /**
  * POST /api/rpc/<shard> — server-side proxy for the Sepolia RPC endpoints.
@@ -20,7 +20,6 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 20_000;
 const TOTAL_BUDGET_MS = 25_000;
 const COOLDOWN_MS = 60_000;
-const PUBLIC_FALLBACK = "https://ethereum-sepolia-rpc.publicnode.com";
 
 // An endpoint whose key is spent or disabled answers instantly, but it still costs one hop on
 // every request. Remembering the failure for a minute keeps it out of the way without pinning it
@@ -57,17 +56,6 @@ const ALLOWED_METHODS = new Set([
   "web3_clientVersion",
 ]);
 
-function upstreams(): string[] {
-  const configured = rpcUpstreams(process.env);
-  // NEXT_PUBLIC_SEPOLIA_RPC_URLS is the pre-proxy name, still honoured when it holds real URLs.
-  const candidates = configured.length
-    ? configured
-    : (process.env.NEXT_PUBLIC_SEPOLIA_RPC_URLS || "").split(",").map((url) => url.trim());
-  // Relative entries are this proxy's own paths — following them would loop back here.
-  const list = candidates.filter((url) => /^https?:\/\//.test(url));
-  return list.length ? list : [PUBLIC_FALLBACK];
-}
-
 type RpcCall = { method?: unknown; id?: unknown };
 
 function methodsAllowed(payload: unknown): boolean {
@@ -94,7 +82,7 @@ export async function POST(request: Request, { params }: { params: Promise<{ sha
   }
   if (!methodsAllowed(payload)) return json({ error: "method_not_allowed" }, 403);
 
-  const endpoints = upstreams();
+  const endpoints = serverRpcUrls(process.env);
   const { shard } = await params;
   const start = Number.isInteger(Number(shard)) ? Math.abs(Number(shard)) % endpoints.length : 0;
 

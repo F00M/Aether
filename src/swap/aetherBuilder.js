@@ -32,6 +32,7 @@ const UR_COMMANDS = {
   V3_SWAP_EXACT_IN: 0x00,
   PERMIT2_TRANSFER_FROM: 0x02,
   SWEEP: 0x04,
+  V2_SWAP_EXACT_IN: 0x08,
   WRAP_ETH: 0x0b,
   UNWRAP_WETH: 0x0c,
   V4_SWAP: 0x10,
@@ -398,6 +399,9 @@ function routeCanUseAether(route) {
     route.type === 'v4_multihop'
   ) return true
 
+  // A path from the local router carries its pools as legs.
+  if (route.type === 'path') return Boolean(route.legs?.length)
+
   // A mixed route is only encodable when both of its legs are present.
   if (route.type?.startsWith('mixed')) {
     const [firstLeg, secondLeg] = route.legs ?? []
@@ -631,7 +635,191 @@ function routeFirstLegIsV3(route) {
   return route.type === 'direct' || route.type === 'multihop' || route.protocol === 'v3'
 }
 
+// ------------------------------------------------------------------ path routes
+
+const erc20Of = currency => (currency === ETH_ADDRESS ? WETH_ADDRESS.toLowerCase() : currency)
+const encodeRecipientAmount = (recipient, amount) =>
+  encodeAbiParameters([{ type: 'address' }, { type: 'uint256' }], [recipient, amount])
+
+// Consecutive V4 pools as one V4_SWAP: pay in the router's whole balance of the input currency,
+// swap all of that credit along the pools, take the whole output to `takeRecipient`.
+function encodeV4PathGroup(group, takeRecipient) {
+  const currencyIn = group[0].currencyIn
+  const currencyOut = group[group.length - 1].currencyOut
+  const settle = encodeAbiParameters(
+    [{ type: 'address' }, { type: 'uint256' }, { type: 'bool' }],
+    [currencyIn, UR_CONTRACT_BALANCE, false],
+  )
+  const swap = encodeAbiParameters(
+    [{
+      type: 'tuple', components: [
+        { name: 'currencyIn', type: 'address' },
+        { name: 'path', type: 'tuple[]', components: [
+          { name: 'intermediateCurrency', type: 'address' },
+          { name: 'fee', type: 'uint24' },
+          { name: 'tickSpacing', type: 'int24' },
+          { name: 'hooks', type: 'address' },
+          { name: 'hookData', type: 'bytes' },
+        ] },
+        { name: 'amountIn', type: 'uint128' },
+        { name: 'amountOutMinimum', type: 'uint128' },
+      ],
+    }],
+    [{
+      currencyIn,
+      path: group.map(hop => ({
+        intermediateCurrency: hop.currencyOut,
+        fee: hop.fee,
+        tickSpacing: hop.tickSpacing,
+        hooks: hop.hooks ?? ETH_ADDRESS,
+        hookData: '0x',
+      })),
+      amountIn: V4_OPEN_DELTA,
+      amountOutMinimum: 0n,
+    }],
+  )
+  const take = encodeAbiParameters(
+    [{ type: 'address' }, { type: 'address' }, { type: 'uint256' }],
+    [currencyOut, takeRecipient, V4_OPEN_DELTA],
+  )
+  return encodeAbiParameters(
+    [{ type: 'bytes' }, { type: 'bytes[]' }],
+    [`0x${V4_ACTIONS.SETTLE}${V4_ACTIONS.SWAP_EXACT_IN}${V4_ACTIONS.TAKE}`, [settle, swap, take]],
+  )
+}
+
+// Universal Router commands for a run of hops. The first step pulls the exact input (or receives it
+// as value); every later step spends the router's whole balance, so an intermediate amount that
+// lands a little under the quote can't strand tokens or revert. ETH and WETH are converted where a
+// pool needs the other one. The output ends at `recipient` as `outAddress`.
+function encodePathCommands({ hops, tokenIn, amountIn, outAddress, recipient }) {
+  const commands = []
+  const inputs = []
+  const push = (command, input) => {
+    commands.push(command)
+    inputs.push(input)
+  }
+  const weth = WETH_ADDRESS.toLowerCase()
+  let held
+  if (tokenIn.address === 'ETH') {
+    held = ETH_ADDRESS
+  } else {
+    held = tokenIn.address.toLowerCase()
+    push(UR_COMMANDS.PERMIT2_TRANSFER_FROM, buildPermit2TransferFromInput(tokenIn.address, UNIVERSAL_ROUTER, amountIn.toString()))
+  }
+  const convertTo = need => {
+    if (held === ETH_ADDRESS && need === weth) push(UR_COMMANDS.WRAP_ETH, encodeRecipientAmount(UNIVERSAL_ROUTER, UR_CONTRACT_BALANCE))
+    else if (held === weth && need === ETH_ADDRESS) push(UR_COMMANDS.UNWRAP_WETH, encodeRecipientAmount(UNIVERSAL_ROUTER, 0n))
+    held = need
+  }
+
+  let delivered = false
+  for (let i = 0; i < hops.length;) {
+    const hop = hops[i]
+    convertTo(hop.currencyIn)
+    if (hop.protocol === 'v4') {
+      let j = i
+      while (j + 1 < hops.length && hops[j + 1].protocol === 'v4' && hops[j + 1].currencyIn === hops[j].currencyOut) j++
+      const group = hops.slice(i, j + 1)
+      const out = group[group.length - 1].currencyOut
+      delivered = j === hops.length - 1 && out === outAddress
+      push(UR_COMMANDS.V4_SWAP, encodeV4PathGroup(group, delivered ? recipient : UNIVERSAL_ROUTER))
+      held = out
+      i = j + 1
+      continue
+    }
+    delivered = i === hops.length - 1 && hop.currencyOut === outAddress
+    const to = delivered ? recipient : UNIVERSAL_ROUTER
+    if (hop.protocol === 'v3') {
+      push(UR_COMMANDS.V3_SWAP_EXACT_IN, encodeAbiParameters(
+        [{ type: 'address' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'bytes' }, { type: 'bool' }],
+        [to, UR_CONTRACT_BALANCE, 0n, encodeSinglePath(hop.currencyIn, hop.fee, hop.currencyOut), false],
+      ))
+    } else {
+      push(UR_COMMANDS.V2_SWAP_EXACT_IN, encodeAbiParameters(
+        [{ type: 'address' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'address[]' }, { type: 'bool' }],
+        [to, UR_CONTRACT_BALANCE, 0n, [hop.currencyIn, hop.currencyOut], false],
+      ))
+    }
+    held = hop.currencyOut
+    i++
+  }
+
+  if (!delivered) {
+    if (held === ETH_ADDRESS && outAddress === weth) push(UR_COMMANDS.WRAP_ETH, encodeRecipientAmount(recipient, UR_CONTRACT_BALANCE))
+    else push(UR_COMMANDS.SWEEP, buildSweepInput(outAddress, recipient, 0n))
+  }
+  return { commands, inputs }
+}
+
+// A 'path' route from the local router: up to three pools of any protocol, in order. The hops up
+// to the last V4 pool run inside one Universal Router call; V2/V3 hops after it (or a path with no
+// V4 pool at all) run as the aggregator's own pool legs, each spending what the previous produced.
+function buildAetherPathRoute({ route, tokenIn, tokenOut, amountOutMin }) {
+  const hops = route.legs ?? []
+  if (!hops.length) throw new Error('Invalid Aether path route')
+  const amountIn = BigInt(route.amountIn)
+  const outputAddress = resolveAddress(tokenOut).toLowerCase()
+  const lastV4 = hops.map(hop => hop.protocol).lastIndexOf('v4')
+  const routerHops = hops.slice(0, lastV4 + 1)
+  const poolHops = hops.slice(lastV4 + 1)
+  const legs = []
+
+  if (routerHops.length) {
+    const outAddress = poolHops.length ? erc20Of(routerHops[routerHops.length - 1].currencyOut) : outputAddress
+    const { commands, inputs } = encodePathCommands({ hops: routerHops, tokenIn, amountIn, outAddress, recipient: AETHER_AGGREGATOR })
+    legs.push({
+      legType: 2,
+      tokenIn: routeTokenAddress(tokenIn),
+      tokenOut: outAddress,
+      amountIn,
+      minAmountOut: poolHops.length ? 0n : BigInt(amountOutMin),
+      target: UNIVERSAL_ROUTER,
+      path: '0x',
+      v3Single: emptyV3Single(),
+      // The deadline is the aggregator's own (checked once by execute()); the router call inside
+      // runs in the same transaction.
+      callData: encodeFunctionData({
+        abi: UNIVERSAL_ROUTER_ABI,
+        functionName: 'execute',
+        args: [encodeRouterCommands(commands), inputs, BigInt(route.deadline ?? Math.floor(Date.now() / 1000) + 1800)],
+      }),
+      value: tokenIn.address === 'ETH' ? amountIn : 0n,
+    })
+  } else if (tokenIn.address === 'ETH') {
+    legs.push(buildAetherWrapEthLeg(amountIn))
+  }
+
+  poolHops.forEach((hop, i) => {
+    const legIn = { address: erc20Of(hop.currencyIn) }
+    const legOut = { address: erc20Of(hop.currencyOut) }
+    // The first swap of a path takes the exact input; later ones spend the previous leg's output.
+    const legAmountIn = !routerHops.length && i === 0 ? amountIn : 0n
+    const legMin = i === poolHops.length - 1 ? BigInt(amountOutMin) : 0n
+    if (hop.protocol === 'v3') {
+      legs.push(buildAetherV3PoolLeg({ tokenIn: legIn, tokenOut: legOut, fee: hop.fee, amountIn: legAmountIn, minAmountOut: legMin }))
+    } else {
+      legs.push({
+        legType: 7,
+        tokenIn: legIn.address,
+        tokenOut: legOut.address,
+        amountIn: legAmountIn,
+        minAmountOut: legMin,
+        target: ETH_ADDRESS,
+        path: '0x',
+        v3Single: emptyV3Single(),
+        callData: '0x',
+        value: 0n,
+      })
+    }
+  })
+
+  return { amountIn, minAmountOut: BigInt(amountOutMin), legs }
+}
+
 function buildAetherRoute({ route, tokenIn, tokenOut, amountOutMin, deadline }) {
+  if (route.type === 'path') return buildAetherPathRoute({ route: { ...route, deadline }, tokenIn, tokenOut, amountOutMin })
+
   const needsEthWrap = tokenIn.address === 'ETH' && routeFirstLegIsV3(route)
 
   if (route.type?.startsWith('mixed')) {
@@ -767,6 +955,7 @@ function subsetMinOut(routes, tokenOut, slippageValue) {
 }
 
 function routeDebugLabel(route) {
+  if (route.type === 'path') return `path ${route.label ?? ''}`.trim()
   if (route.type?.startsWith('mixed')) {
     const via = tokenForRouteAddress(route.via, 'BRIDGE')?.symbol ?? 'BRIDGE'
     return `${route.type} via ${via}`

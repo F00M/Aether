@@ -65,6 +65,9 @@ const strikes = new Map()               // url -> consecutive failures
 // 40ms one). Slow endpoints stay in the failover order, and every REPROBE_EVERY-th heavy flush
 // gives them a shard again so a recovered endpoint earns its way back.
 const LATENCY_ALPHA = 0.3
+// Only small requests are timed: a POST of bulk pool reads takes seconds anywhere because of the
+// work inside it, and timing it made the endpoint that served it look slow.
+const LATENCY_SAMPLE_MAX_BYTES = 16_384
 const SLOW_FACTOR = 4
 const SLOW_FLOOR_MS = 250
 const REPROBE_EVERY = 25
@@ -240,8 +243,9 @@ function shardedTransport() {
     const to = setTimeout(() => ctrl.abort(), SHARD_TIMEOUT_MS)
     let res
     const startedAt = Date.now()
+    const body = JSON.stringify(batch)
     try {
-      res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(batch), signal: ctrl.signal })
+      res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body, signal: ctrl.signal })
     } catch (error) {
       // Network / CORS failure / our own timeout — no answer at all from this endpoint.
       strikeUrl(url)
@@ -261,7 +265,7 @@ function shardedTransport() {
       }
       const json = await res.json()
       clearStrikes(url)
-      recordLatency(url, Date.now() - startedAt)
+      if (body.length <= LATENCY_SAMPLE_MAX_BYTES) recordLatency(url, Date.now() - startedAt)
       return Array.isArray(json) ? json : [json]
     } finally {
       clearTimeout(to)

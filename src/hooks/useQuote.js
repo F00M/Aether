@@ -14,6 +14,8 @@ import {
 import { aetherFeeBps, loadAetherFee, netOfAetherFee } from '../swap/aetherFee'
 import { calibrateLocal, invalidateLocalState, localEstimate } from '../swap/localQuote'
 import { fetchLifiQuote } from '../swap/lifi'
+import { findLocalRoutes } from '../swap/pathRouter'
+import { invalidatePoolStates } from '../swap/poolState'
 import {
   API_QUOTE_REFRESH_AGE_MS,
   API_SANITY_MAX_LOCAL_BPS,
@@ -115,11 +117,11 @@ function buildRouteQuote({ split, apiQuote, lifiQuote, tokenIn, tokenOut, amount
   const amountOutNum = Number(split.totalAmountOut) / 10 ** tokenOut.decimals
   const slip = parseFloat(slippage) / 100
   const priceImpact = split.priceImpact ?? 0
-  // A mixed route counts only when one of its legs is V4: a V3→V3 bridge is pure V3.
+  // A mixed route or path counts only when one of its pools is V4: a V3→V3 bridge is pure V3.
   const hasV4 = split.routes.some(route =>
     route.type === 'v4_direct' ||
     route.type === 'v4_multihop' ||
-    (route.type?.startsWith('mixed') && route.legs?.some(leg => leg.protocol === 'v4'))
+    ((route.type?.startsWith('mixed') || route.type === 'path') && route.legs?.some(leg => leg.protocol === 'v4'))
   )
 
   return {
@@ -398,9 +400,21 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         // One cached read, started alongside the scan so it never adds to the wait.
         const feeLoaded = loadAetherFee(publicClient)
 
+        // The local router answers from pool state read in bulk: one pass, exact numbers. The
+        // quoter-based engine below runs only when it has nothing (a first visit before the pool
+        // feed exists, or no priceable path).
+        let local = null
+        try {
+          local = await findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys: blockedKeys() })
+        } catch (error) {
+          console.warn('Local router failed:', error)
+        }
+        if (!isCurrentRun()) return
+        const usedLocal = Boolean(local?.routes?.length)
+
         let fastScanImpact = 0
         let fastScanOut = 0
-        try {
+        if (!usedLocal) try {
           const fastSplit = await findSplitRoutes(tokenIn, tokenOut, amountRaw, { fast: true, blockedRouteKeys: blockedKeys() })
           await feeLoaded
           if (!isCurrentRun()) return
@@ -428,7 +442,10 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         // ETH→MUSD→USDC detour. Now a $150k ETH→USDC counts as "large" and gets the heavy routing.
         const tradeValueUsd = stableIn ? amountInNum : stableOut ? fastScanOut : 0
         const enableMixed = fastScanImpact > 0.02 || tradeValueUsd >= 50000
-        let fullSplit = await findSplitRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys: blockedKeys(), enableMixed })
+        const requote = () => (usedLocal
+          ? findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys: blockedKeys() })
+          : findSplitRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys: blockedKeys(), enableMixed }))
+        let fullSplit = usedLocal ? local : await requote()
         if (!isCurrentRun()) return
         // Honest total for multi-route sets: one real execute() simulation replaces the engine's
         // summed estimate with what the contract actually pays for this exact set right now.
@@ -442,7 +459,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
           if (!isCurrentRun()) return
           if (dead.length) {
             rememberDeadRoutes(tokenIn, tokenOut, dead)
-            fullSplit = await findSplitRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys: blockedKeys(), enableMixed })
+            fullSplit = (await requote()) ?? fullSplit
             if (!isCurrentRun()) return
             executed = await simulateExecutedTotal({ publicClient, swapper, split: fullSplit, tokenIn, tokenOut })
             if (!isCurrentRun()) return
@@ -500,7 +517,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
     // keepCache: the caller just ran a fresh scan itself (cache is warm and current, quotes
     // expire via TTL anyway) and only needs the displayed quote re-synced — invalidating here
     // would re-fire the whole RPC burst for nothing.
-    if (options.keepCache !== true) { invalidateQuoteCache(); invalidateLocalState() }
+    if (options.keepCache !== true) { invalidateQuoteCache(); invalidateLocalState(); invalidatePoolStates() }
     runRef.current()
   }, [])
 

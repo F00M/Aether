@@ -31,3 +31,20 @@ export function unusedRpcKeys(env) {
   if (isUrl(String(env.SEPOLIA_RPC_KEY_URL ?? '').trim())) return 0
   return entries(env.SEPOLIA_RPC_KEYS).filter(key => !isUrl(key)).length
 }
+
+/** The public endpoint used when nothing is configured; needs no key. */
+export const PUBLIC_RPC_FALLBACK = 'https://ethereum-sepolia-rpc.publicnode.com'
+
+/**
+ * Absolute upstream URLs for server code (the RPC proxy, the pool snapshot). The old
+ * NEXT_PUBLIC_SEPOLIA_RPC_URLS name is still honoured when it holds real URLs; relative entries
+ * there are the proxy's own paths and are dropped, since following them would loop back.
+ * @param {Record<string, string | undefined>} env
+ * @returns {string[]}
+ */
+export function serverRpcUrls(env) {
+  const configured = rpcUpstreams(env)
+  const candidates = configured.length ? configured : entries(env.NEXT_PUBLIC_SEPOLIA_RPC_URLS)
+  const list = candidates.filter(isUrl)
+  return list.length ? list : [PUBLIC_RPC_FALLBACK]
+}

@@ -50,7 +50,9 @@ import { sanitizeAmount } from "@/lib/amount-input";
 import { formatAmount } from "@/lib/format";
 import { EXTRA_TX_PENALTY_BPS, autoVenue, lifiExtraTxs } from "@/lib/venue";
 import { fetchLifiQuote, LIFI_DIAMOND } from "@/swap/lifi";
-import { fetchUniswapApiQuote, fetchUniswapApiSwap, findSplitRoutes } from "@/swap/quoteEngine";
+import { findRoutes } from "@/swap/pathRouter";
+import { invalidatePoolStates } from "@/swap/poolState";
+import { fetchUniswapApiQuote, fetchUniswapApiSwap } from "@/swap/quoteEngine";
 import type { Quote, Route, Token, Venue } from "@/swap/types";
 
 const SEPOLIA_ID = 11155111;
@@ -639,6 +641,7 @@ export function SwapCard() {
           // The displayed split can't execute even at +7% — on Sepolia that usually means the
           // quote is a STALE pool snapshot, not that the routes are bad. Re-quote fresh.
           invalidateQuoteCache();
+          invalidatePoolStates();
           let fresh = null;
           try {
             const stableIn = tokenIn.symbol === "USDC" || tokenIn.symbol === "MUSD";
@@ -652,7 +655,7 @@ export function SwapCard() {
               (quote.priceImpact ?? 0) > 0.02 ||
               tradeValueUsd >= 50000 ||
               quote.routes.some((route) => route.type?.startsWith("mixed"));
-            fresh = await findSplitRoutes(tokenIn, tokenOut, totalAmountIn.toString(), {
+            fresh = await findRoutes(tokenIn, tokenOut, totalAmountIn.toString(), {
               blockedRouteKeys: withDeadRouteKeys(tokenIn, tokenOut, blockedRouteKeys),
               enableMixed,
             });

@@ -13,17 +13,15 @@
 // Same contract as poolIndex: the feed only NOMINATES pools and corridors. Every price still comes
 // from the quoter / execute() simulation, so a stale or partial feed can hide a route but never
 // invent one.
-import { toEventSelector } from 'viem'
 import { ETH_ADDRESS, POOL_FACTORY, POOL_MANAGER, V2_FACTORY, WETH } from './quoteConfig'
 import { fetchRawLogs, getLatestBlockNumber } from './quoteProviders'
+import {
+  FEED_LOOKBACK, TOPIC_V2_PAIR_CREATED, TOPIC_V3_POOL_CREATED, TOPIC_V4_INITIALIZE, V4_DEPLOY_BLOCK,
+  decodeStored, emptyRaw, encodeStored, mergeRows, rowKey, v2Row, v3Row, v4Row,
+} from './poolFeedRows'
+import { fetchServerFeed } from './poolSnapshot'
 
 const FEED_STORE_KEY = 'aether_pool_feed_v1'
-// V4 is scanned from the PoolManager's deployment (tx 0xdb2321e6…, 2024-12-11), so EVERY no-hook
-// pool ever initialized is known whatever its fee — the 1.2M-block window used elsewhere turned
-// out to be younger than V4 itself (the standard ETH/USDC pools predate it). V2/V3 only need the
-// recent window: older pools stay covered by poolIndex's full-history per-token scans.
-const V4_DEPLOY_BLOCK = 7_258_946n
-const FEED_LOOKBACK = 1_200_000n
 // An endpoint that serves wide getLogs ranges can SILENTLY truncate a response once it
 // would exceed ~10k logs — a full-history V4 scan came back with 8 logs instead of 8k+, no error.
 // 200k blocks is ~1.7k V4 logs today, far from that cliff; a window that still comes back large is
@@ -36,42 +34,14 @@ const FEED_REFRESH_MS = 15_000
 // How far (in blocks, ~1h) the stored copy may trail the in-memory one before it is rewritten when
 // no pool was added in between.
 const FEED_PERSIST_GAP = 300
+// A stored copy further behind than this (~17h) is not caught up block by block: many endpoints
+// only serve narrow log ranges, so a long gap — or no copy at all, five million blocks of V4 —
+// could take minutes or never finish. The server's copy (src/app/api/pool-snapshot/feed) is
+// taken instead and only the last few blocks are read here.
+const SERVER_FEED_GAP = 5_000n
 // "Recent" = created inside roughly the last week. Fresh pools are where Sepolia mispricing lives
 // (nobody has arbitraged them yet), so transit ranking reserves room for them.
 export const FEED_RECENT_BLOCKS = 50_000n
-
-const V4_INITIALIZE_EVENT = {
-  type: 'event', name: 'Initialize',
-  inputs: [
-    { name: 'id', type: 'bytes32', indexed: true },
-    { name: 'currency0', type: 'address', indexed: true },
-    { name: 'currency1', type: 'address', indexed: true },
-    { name: 'fee', type: 'uint24', indexed: false },
-    { name: 'tickSpacing', type: 'int24', indexed: false },
-    { name: 'hooks', type: 'address', indexed: false },
-    { name: 'sqrtPriceX96', type: 'uint160', indexed: false },
-    { name: 'tick', type: 'int24', indexed: false },
-  ],
-}
-const V3_POOL_CREATED_EVENT = {
-  type: 'event', name: 'PoolCreated',
-  inputs: [
-    { name: 'token0', type: 'address', indexed: true },
-    { name: 'token1', type: 'address', indexed: true },
-    { name: 'fee', type: 'uint24', indexed: true },
-    { name: 'tickSpacing', type: 'int24', indexed: false },
-    { name: 'pool', type: 'address', indexed: false },
-  ],
-}
-const V2_PAIR_CREATED_EVENT = {
-  type: 'event', name: 'PairCreated',
-  inputs: [
-    { name: 'token0', type: 'address', indexed: true },
-    { name: 'token1', type: 'address', indexed: true },
-    { name: 'pair', type: 'address', indexed: false },
-    { name: 'allPairsLength', type: 'uint256', indexed: false },
-  ],
-}
 
 const lower = address => address.toLowerCase()
 // V4 pools are ETH-native; V2/V3 pair against WETH. One graph node for both.
@@ -79,31 +49,12 @@ const graphNode = address => (lower(address) === ETH_ADDRESS ? lower(WETH) : low
 
 // ------------------------------------------------------------------ persistence
 
-// In memory, rows are compact arrays of lowercase addresses:
-//   v4: [currency0, currency1, fee, tickSpacing, block]   (no-hook pools only)
-//   v3: [token0, token1, fee, pool, block]
-//   v2: [token0, token1, pair, block]
-// On disk the token columns point into one shared address table — ~17k pools over a few thousand
-// tokens, so this keeps the stored copy under a megabyte instead of ~2MB of repeated addresses.
-function emptyRaw() {
-  return { to: 0, v4: [], v3: [], v2: [] }
-}
-
+// In memory, rows are compact arrays of lowercase addresses (see poolFeedRows.js); the stored
+// copy uses the shared address table.
 function loadRaw() {
   try {
     const text = globalThis.localStorage?.getItem(FEED_STORE_KEY)
-    if (!text) return emptyRaw()
-    const stored = JSON.parse(text)
-    const table = stored?.t
-    if (!Array.isArray(table) || !Array.isArray(stored.v4) || !Array.isArray(stored.v3) || !Array.isArray(stored.v2)) {
-      return emptyRaw()
-    }
-    return {
-      to: Number(stored.to) || 0,
-      v4: stored.v4.map(([a, b, fee, ts, block]) => [table[a], table[b], fee, ts, block]),
-      v3: stored.v3.map(([a, b, fee, pool, block]) => [table[a], table[b], fee, pool, block]),
-      v2: stored.v2.map(([a, b, pair, block]) => [table[a], table[b], pair, block]),
-    }
+    return (text && decodeStored(JSON.parse(text))) || emptyRaw()
   } catch {
     return emptyRaw()
   }
@@ -111,25 +62,7 @@ function loadRaw() {
 
 function persistRaw(raw) {
   try {
-    const table = []
-    const index = new Map()
-    const ref = address => {
-      let i = index.get(address)
-      if (i === undefined) {
-        i = table.length
-        table.push(address)
-        index.set(address, i)
-      }
-      return i
-    }
-    const stored = {
-      to: raw.to,
-      v4: raw.v4.map(([a, b, fee, ts, block]) => [ref(a), ref(b), fee, ts, block]),
-      v3: raw.v3.map(([a, b, fee, pool, block]) => [ref(a), ref(b), fee, pool, block]),
-      v2: raw.v2.map(([a, b, pair, block]) => [ref(a), ref(b), pair, block]),
-      t: table,
-    }
-    globalThis.localStorage?.setItem(FEED_STORE_KEY, JSON.stringify(stored))
+    globalThis.localStorage?.setItem(FEED_STORE_KEY, JSON.stringify(encodeStored(raw)))
   } catch { /* quota/unavailable — the in-memory copy still serves this session */ }
 }
 
@@ -256,50 +189,15 @@ async function scanWindow(address, topic0, fromBlock, toBlock) {
   return { logs: [...left.logs, ...right.logs], complete: left.complete && right.complete }
 }
 
-// The logs are read as raw hex (see fetchRawLogs for why): an indexed address is the low 20 bytes
-// of its topic, and each non-indexed field is one 32-byte word of `data`. A log of the wrong shape
-// yields null and is skipped, exactly as a failed decode was.
-const TOPIC_V4_INITIALIZE = toEventSelector(V4_INITIALIZE_EVENT)
-const TOPIC_V3_POOL_CREATED = toEventSelector(V3_POOL_CREATED_EVENT)
-const TOPIC_V2_PAIR_CREATED = toEventSelector(V2_PAIR_CREATED_EVENT)
-
-const WORD = 64
-const topicAddress = topic => `0x${topic.slice(26)}`.toLowerCase()
-const dataWord = (data, index) => data.slice(2 + index * WORD, 2 + (index + 1) * WORD)
-const wordAddress = word => `0x${word.slice(24)}`.toLowerCase()
-// uint24 / int24 both fit the low four bytes; `| 0` restores the sign of a sign-extended int24.
-const wordUint = word => parseInt(word.slice(-8), 16)
-const wordInt = word => parseInt(word.slice(-8), 16) | 0
-const blockOf = log => parseInt(log.blockNumber ?? '0x0', 16)
-const shaped = (log, topics, words) => log?.topics?.length === topics && log.data?.length >= 2 + words * WORD
-
-function v4Row(log) {
-  if (!shaped(log, 4, 5)) return null
-  // Only no-hook pools: the swap path settles with hookData '0x' and can't drive arbitrary hooks.
-  if (wordAddress(dataWord(log.data, 2)) !== ETH_ADDRESS) return null
-  return [topicAddress(log.topics[2]), topicAddress(log.topics[3]), wordUint(dataWord(log.data, 0)), wordInt(dataWord(log.data, 1)), blockOf(log)]
-}
-
-function v3Row(log) {
-  if (!shaped(log, 4, 2)) return null
-  return [topicAddress(log.topics[1]), topicAddress(log.topics[2]), wordUint(log.topics[3]), wordAddress(dataWord(log.data, 1)), blockOf(log)]
-}
-
-function v2Row(log) {
-  if (!shaped(log, 3, 2)) return null
-  return [topicAddress(log.topics[1]), topicAddress(log.topics[2]), wordAddress(dataWord(log.data, 0)), blockOf(log)]
-}
-
 // What is already in the feed, so a re-scanned range adds nothing twice. Built once from the stored
 // rows and then kept in step — rebuilding three sets over ~17k rows on every 15s refresh was part
 // of a main-thread hitch that came back with each quote.
 let seen = null
-const v4Key = row => `${row[0]}-${row[1]}-${row[2]}-${row[3]}`
 
 function seenRows() {
   if (!seen) {
     seen = {
-      v4: new Set(raw.v4.map(v4Key)),
+      v4: new Set(raw.v4.map(rowKey.v4)),
       v3: new Set(raw.v3.map(row => row[3])),
       v2: new Set(raw.v2.map(row => row[2])),
     }
@@ -331,7 +229,7 @@ async function mergeLogs({ v4Logs, v3Logs, v2Logs }) {
       added++
     }
   }
-  await take(v4Logs, v4Row, v4Key, raw.v4, known.v4)
+  await take(v4Logs, v4Row, rowKey.v4, raw.v4, known.v4)
   await take(v3Logs, v3Row, row => row[3], raw.v3, known.v3)
   await take(v2Logs, v2Row, row => row[2], raw.v2, known.v2)
   return added
@@ -378,6 +276,7 @@ async function refreshFeed() {
   if (indexing) await indexing
   const latest = await getLatestBlockNumber()
   if (latest === 0n) return snapshot
+  if (latest - BigInt(raw.to) > SERVER_FEED_GAP) await adoptServerFeed()
   const recentFloor = latest > FEED_LOOKBACK ? latest - FEED_LOOKBACK : 0n
   const fromBlock = raw.to > 0 ? BigInt(raw.to) + 1n : null
   if (fromBlock !== null && fromBlock > latest) return snapshot
@@ -418,10 +317,24 @@ async function refreshFeed() {
   return snapshot
 }
 
-function withDeadline(promise, ms, fallbackValue) {
+/** Takes the server's copy of the feed when it is ahead, keeping any pool only this copy has. */
+async function adoptServerFeed() {
+  const served = decodeStored(await fetchServerFeed())
+  if (!served || served.to <= raw.to) return
+  mergeRows(served, raw)
+  raw = served
+  seen = null
+  snapshot = await buildSnapshotInSlices(raw)
+  persistRaw(raw)
+  persistedTo = raw.to
+}
+
+// The fallback is read when the deadline passes, so a snapshot that landed in the meantime (the
+// server's copy, before the last blocks are read) is what comes back.
+function withDeadline(promise, ms, fallback) {
   return Promise.race([
-    Promise.resolve(promise).catch(() => fallbackValue),
-    new Promise(resolve => setTimeout(() => resolve(fallbackValue), ms)),
+    Promise.resolve(promise).catch(fallback),
+    new Promise(resolve => setTimeout(() => resolve(fallback()), ms)),
   ])
 }
 
@@ -439,8 +352,8 @@ export function loadPoolFeed({ timeoutMs = 8_000 } = {}) {
       .catch(() => snapshot)
       .finally(() => { inflight = null })
   }
-  if (!inflight) return indexing ? withDeadline(indexing.then(() => snapshot), timeoutMs, snapshot) : Promise.resolve(snapshot)
-  return withDeadline(inflight, timeoutMs, snapshot)
+  if (!inflight) return indexing ? withDeadline(indexing.then(() => snapshot), timeoutMs, () => snapshot) : Promise.resolve(snapshot)
+  return withDeadline(inflight, timeoutMs, () => snapshot)
 }
 
 /**

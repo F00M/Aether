@@ -8,7 +8,13 @@ import { PROTO_COLORS } from "@/config/theme";
 import { TOKENS } from "@/config/tokens";
 import type { Protocol, Quote, Route, Token } from "@/swap/types";
 
+const isPath = (route: Route) => route.type === "path";
+
 function protocolLabel(route: Route): string {
+  if (isPath(route)) {
+    const protocols = [...new Set(route.legs?.map((leg) => leg.protocol?.toUpperCase()).filter(Boolean))];
+    return protocols.length ? protocols.join("+") : "V3";
+  }
   if (route.type?.startsWith("mixed")) {
     const protocols = route.legs?.map((leg) => leg.protocol?.toUpperCase()).filter(Boolean);
     if (protocols?.length === 2) {
@@ -21,6 +27,7 @@ function protocolLabel(route: Route): string {
 }
 
 function feeLabel(route: Route): string {
+  if (isPath(route)) return (route.legs ?? []).map((leg) => `${(leg.fee ?? 0) / 10000}%`).join(" → ");
   if (route.type === "multihop" || route.type === "v4_multihop" || route.type?.startsWith("mixed")) {
     return `${route.fee / 10000}% → ${(route.fee2 ?? 0) / 10000}%`;
   }
@@ -39,8 +46,13 @@ function tokenByAddress(address?: string): Token | undefined {
   });
 }
 
+/** The intermediate tokens of a path, in order (the last hop's output is the trade's output). */
+function routeVias(route: Route): string[] {
+  return (route.legs ?? []).slice(0, -1).map((leg) => leg.node ?? leg.currencyOut ?? "").filter(Boolean);
+}
+
 function routeUsesProtocol(route: Route, protocol: Protocol): boolean {
-  if (route.type?.startsWith("mixed")) {
+  if (route.type?.startsWith("mixed") || isPath(route)) {
     return route.legs?.some((leg) => leg.protocol === protocol) ?? false;
   }
   if (protocol === "v2") return Boolean(route.type?.startsWith("v2"));
@@ -49,11 +61,11 @@ function routeUsesProtocol(route: Route, protocol: Protocol): boolean {
     : !route.type?.startsWith("v2") && !route.type?.startsWith("v4");
 }
 
-/** Mixed routes count fractionally, split evenly across their legs' protocols. */
+/** Mixed routes and paths count fractionally, split evenly across their legs' protocols. */
 function protocolShare(routes: Route[], protocol: Protocol): number {
   return Math.round(
     routes.reduce((sum, route) => {
-      if (!route.type?.startsWith("mixed")) {
+      if (!route.type?.startsWith("mixed") && !isPath(route)) {
         return sum + (routeUsesProtocol(route, protocol) ? route.percent : 0);
       }
       const legs = route.legs?.filter((leg) => leg.protocol) ?? [];
@@ -110,12 +122,15 @@ function RouteRow({
 }) {
   const inSymbol = tokenIn?.symbol ?? "IN";
   const outSymbol = tokenOut?.symbol ?? "OUT";
-  const viaToken = tokenByAddress(route.via);
-  const viaSymbol =
-    viaToken?.symbol ??
-    (route.via
-      ? (symbols[route.via.toLowerCase()] ?? `${route.via.slice(0, 6)}…`)
-      : null);
+  const symbolOf = (address?: string) =>
+    tokenByAddress(address)?.symbol ??
+    (address ? (symbols[address.toLowerCase()] ?? `${address.slice(0, 6)}…`) : null);
+  // Every token the route passes through on the way: one for a two-pool route, two for three.
+  const hopsVia = isPath(route)
+    ? routeVias(route).map(symbolOf)
+    : (route.hops ?? 0) > 1 && route.via
+      ? [symbolOf(route.via)]
+      : [];
   const proto = protocolLabel(route);
   const protoKey: Protocol = proto.toLowerCase().includes("v2")
     ? "v2"
@@ -134,14 +149,16 @@ function RouteRow({
       >
         {proto}
       </span>
-      <span className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden whitespace-nowrap text-ink-2">
+      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 gap-y-0.5 whitespace-nowrap text-ink-2">
         <span className="font-medium text-ink">{inSymbol}</span>
-        {(route.hops ?? 0) > 1 && viaSymbol ? (
-          <>
-            <span className="text-ink-3">→</span>
-            <span>{viaSymbol}</span>
-          </>
-        ) : null}
+        {hopsVia.map((symbol, i) =>
+          symbol ? (
+            <span key={i} className="contents">
+              <span className="text-ink-3">→</span>
+              <span>{symbol}</span>
+            </span>
+          ) : null,
+        )}
         <span className="text-ink-3">→</span>
         <span className="font-medium text-ink">{outSymbol}</span>
       </span>
@@ -166,7 +183,8 @@ export function RouteDisplay({
   const unknownVias = [
     ...new Set(
       (quote?.routes ?? [])
-        .map((route) => route.via?.toLowerCase())
+        .flatMap((route) => (isPath(route) ? routeVias(route) : [route.via]))
+        .map((via) => via?.toLowerCase())
         .filter((via): via is string => Boolean(via) && !tokenByAddress(via)),
     ),
   ];

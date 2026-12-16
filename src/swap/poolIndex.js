@@ -76,6 +76,11 @@ function loadStore() {
 
 const store = loadStore()  // token -> { to: number, n: { neighbor: [v2Count, v3Count] } }
 
+/** Whether this token's pool history has been scanned here before (a later scan only catches up). */
+export function hasNeighborHistory(address) {
+  return Boolean(store[address.toLowerCase()])
+}
+
 function persistStore() {
   try {
     globalThis.localStorage?.setItem(INDEX_STORE_KEY, JSON.stringify(store))

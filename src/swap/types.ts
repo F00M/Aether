@@ -19,6 +19,10 @@ export type RouteLeg = {
   via?: string;
   currencyIn?: string;
   currencyOut?: string;
+  /** A path hop's pool fee, in hundredths of a bip. */
+  fee?: number;
+  /** A path hop's output token as a graph node (WETH stands for native ETH). */
+  node?: string;
 };
 
 export type Route = {
@@ -29,6 +33,7 @@ export type Route = {
   hops?: number;
   via?: string;
   legs?: RouteLeg[];
+  label?: string;
   amountIn?: string;
   amountOut?: string;
 };

@@ -1,0 +1,74 @@
+// The server's copy of the pool feed and of every pool's state (src/app/api/pool-snapshot). A
+// browser with nothing stored starts from these instead of reading five million blocks of logs and
+// ~17k pools itself, which took 40s or more and often never finished. Both are optional: when the
+// server can't answer, the router reads the chain directly as before.
+import { seedStates } from './poolState'
+
+const FEED_FETCH_TIMEOUT_MS = 8_000
+// A server that has just started reads every pool before its first answer (~6-8s, longer when its
+// upstreams are slow); after that it answers at once. Screening waits up to STATES_WAIT_MS for it:
+// reading ~17k pools here instead costs ~1,200 RPC calls and longer still. The fetch itself runs
+// on to STATES_FETCH_TIMEOUT_MS, so a late answer still seeds the next quote.
+const STATES_WAIT_MS = 20_000
+const STATES_FETCH_TIMEOUT_MS = 45_000
+// The server re-reads states every few seconds behind a short CDN cache; screening accepts state
+// up to five minutes old, so once a minute is plenty.
+const STATES_REFRESH_MS = 60_000
+// After a failed fetch, wait this long before asking again (reads go to the chain meanwhile).
+const STATES_RETRY_MS = 15_000
+
+// Same-origin paths; outside a browser (SSR, Node scripts) there is no origin and no snapshot.
+async function getJson(path, timeoutMs) {
+  const origin = globalThis.location?.origin
+  if (typeof origin !== 'string') return null
+  try {
+    const response = await fetch(`${origin}${path}`, { signal: AbortSignal.timeout(timeoutMs) })
+    return response.ok ? await response.json() : null
+  } catch {
+    return null
+  }
+}
+
+/** The server's pool feed in its stored shape (see poolFeedRows.js), or null. */
+export function fetchServerFeed() {
+  return getJson('/api/pool-snapshot/feed', FEED_FETCH_TIMEOUT_MS)
+}
+
+const CORE_FETCH_TIMEOUT_MS = 5_000
+let coreRequest = null
+
+/**
+ * The server's factory lookups for the pairs among the listed tokens (see corePairs.js):
+ * { pair: { v3, v2 } }, or {} when it can't answer. Asked once per page load.
+ */
+export function serverCorePairs() {
+  coreRequest ??= getJson('/api/pool-snapshot/core', CORE_FETCH_TIMEOUT_MS)
+    .then(body => (body?.v === 1 && body.pairs && typeof body.pairs === 'object' ? body.pairs : {}))
+  return coreRequest
+}
+
+let statesFetchedAt = 0
+let statesInflight = null
+
+/**
+ * Seeds the screen with the server's states when the last ones are over a minute old. Resolves
+ * once they are in or `timeoutMs` has passed, whichever is first; a late answer still lands.
+ */
+export function primeScreenStates({ timeoutMs = STATES_WAIT_MS } = {}) {
+  if (Date.now() - statesFetchedAt < STATES_REFRESH_MS) return Promise.resolve()
+  if (!statesInflight) {
+    statesInflight = getJson('/api/pool-snapshot/states', STATES_FETCH_TIMEOUT_MS)
+      .then(snapshot => {
+        if (snapshot?.v === 1) {
+          // Never newer than now: a server clock ahead of this one must not make old state look fresh.
+          seedStates({ ...snapshot, at: Math.min(Number(snapshot.at), Date.now()) })
+          statesFetchedAt = Date.now()
+        } else {
+          statesFetchedAt = Date.now() - STATES_REFRESH_MS + STATES_RETRY_MS
+        }
+      })
+      .catch(() => { statesFetchedAt = Date.now() - STATES_REFRESH_MS + STATES_RETRY_MS })
+      .finally(() => { statesInflight = null })
+  }
+  return Promise.race([statesInflight, new Promise(resolve => setTimeout(resolve, timeoutMs))])
+}
