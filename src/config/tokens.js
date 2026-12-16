@@ -53,6 +53,30 @@ export const TOKENS = [
     chainId: 11155111,
     color: '#54BA77',
   },
+  {
+    symbol: 'IDRX',
+    name: 'IDRX',
+    address: '0x20F08bd71d7D346Ff7811EE7dA5404469D7b017e',
+    decimals: 6,
+    chainId: 11155111,
+    color: '#0F56E5',
+  },
+  {
+    symbol: 'ZRO',
+    name: 'Layer Zer0',
+    address: '0x3367f52b486bE19b6629c9c7e1B7D5B0BCf1267D',
+    decimals: 6,
+    chainId: 11155111,
+    color: '#0A0A0A',
+  },
+  {
+    symbol: 'PEPE',
+    name: 'PEPE',
+    address: '0x9bc03e9729264e6E93240B6512cC025D70b2e0e3',
+    decimals: 18,
+    chainId: 11155111,
+    color: '#4C9641',
+  },
 ]
 
 export function getToken(symbolOrAddress) {

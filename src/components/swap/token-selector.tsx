@@ -22,7 +22,7 @@ const ERC20_ABI = [
   },
 ] as const;
 
-const CORE_TOKENS = new Set(["ETH", "WETH", "USDC", "UNI", "LINK", "Sepolia"]);
+const CORE_TOKENS = new Set(["ETH", "WETH", "USDC", "UNI", "LINK", "Sepolia", "IDRX", "ZRO", "PEPE"]);
 
 // Tokens with routable V4 liquidity, counted from the pool feed (block 11,760,234): UNI 57 pools,
 // LINK 46, Sepolia 7 — each pairing with ETH and USDC. WETH stays out: V4 pairs against native ETH.
