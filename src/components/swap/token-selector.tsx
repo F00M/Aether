@@ -23,7 +23,7 @@ const ERC20_ABI = [
   },
 ] as const;
 
-const CORE_TOKENS = new Set(["ETH", "WETH", "USDC", "UNI", "LINK", "Sepolia", "IDRX", "ZRO", "PEPE"]);
+const CORE_TOKENS = new Set(["ETH", "AETHER", "WETH", "USDC", "UNI", "LINK", "Sepolia", "IDRX", "ZRO", "PEPE"]);
 
 function tokenCategory(token: Token) {
   return CORE_TOKENS.has(token.symbol) ? "Core" : "Test tokens";

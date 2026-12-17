@@ -3,7 +3,9 @@
 // This only controls what the picker offers. Bridge corridors are discovered by
 // autoHubs.js from live pools, so a token missing here is still routed through.
 //
-// Order matters: SwapCard seeds TOKENS[0] -> TOKENS[1] as the default pair.
+// Order matters: SwapCard seeds TOKENS[0] -> TOKENS[1] as the default pair, and the picker
+// lists tokens in this order. Aether's own token sits right after the native coin, as other
+// DEXs place theirs (ETH -> AERO on Aerodrome, BNB -> CAKE on PancakeSwap).
 export const TOKENS = [
   {
     symbol: 'ETH',
@@ -12,6 +14,14 @@ export const TOKENS = [
     decimals: 18,
     chainId: 11155111,
     color: '#627EEA',
+  },
+  {
+    symbol: 'AETHER',
+    name: 'Aether',
+    address: '0xF3B4326b6Ca2E50C5eE7c82F3aEA3A357aAe262A',
+    decimals: 18,
+    chainId: 11155111,
+    color: '#12120F',
   },
   {
     symbol: 'USDC',

@@ -11,6 +11,8 @@
  * the tracer's stray speckles are dropped.
  */
 
+import { AETHER_MARK } from "@/components/brand";
+
 type GlyphProps = { size: number };
 
 export function EthGlyph({ size }: GlyphProps) {
@@ -204,6 +206,19 @@ export function PepeGlyph({ size }: GlyphProps) {
   );
 }
 
+/** Aether's own token: the brand mark, black on white, set slightly above centre as in its artwork. */
+export function AetherGlyph({ size }: GlyphProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
+      <circle cx="16" cy="16" r="16" fill="#fefefe" />
+      <g transform="translate(8.24 6.05) scale(0.6987)" fill="none">
+        <path d={AETHER_MARK.stroke} stroke="#020202" strokeWidth={AETHER_MARK.strokeWidth} strokeLinejoin="round" />
+        <path d={AETHER_MARK.foot} fill="#020202" />
+      </g>
+    </svg>
+  );
+}
+
 export const GLYPHS: Record<string, (props: GlyphProps) => React.ReactElement> = {
   ETH: EthGlyph,
   WETH: WethGlyph,
@@ -214,4 +229,5 @@ export const GLYPHS: Record<string, (props: GlyphProps) => React.ReactElement> =
   IDRX: IdrxGlyph,
   ZRO: ZroGlyph,
   PEPE: PepeGlyph,
+  AETHER: AetherGlyph,
 };
