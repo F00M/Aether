@@ -50,7 +50,11 @@ export function PriceChart({ buckets, unit, quoteSymbol, intraday }: { buckets: 
   const line = points.map(([px, py], index) => `${index ? "L" : "M"}${px.toFixed(1)},${py.toFixed(1)}`).join("");
   const area = points.length ? `${line}L${points[points.length - 1][0].toFixed(1)},${PRICE_HEIGHT}L${points[0][0].toFixed(1)},${PRICE_HEIGHT}Z` : "";
   const peakVolume = Math.max(...buckets.map((bucket) => bucket.volume));
-  const ticks = [ceiling - padding, (floor + ceiling) / 2, floor + padding];
+  // A flat or near-flat line would print the same label three times (and give React duplicate
+  // keys), so a tick is kept only if its label differs from the ones already on the axis.
+  const ticks = [ceiling - padding, (floor + ceiling) / 2, floor + padding]
+    .map((value) => ({ value, label: formatPriceValue(value) }))
+    .filter((tick, index, all) => all.findIndex((other) => other.label === tick.label) === index);
 
   const hover = (event: PointerEvent<HTMLDivElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
@@ -67,7 +71,7 @@ export function PriceChart({ buckets, unit, quoteSymbol, intraday }: { buckets: 
           {/* Price */}
           <svg viewBox={`0 0 ${WIDTH} ${PRICE_HEIGHT}`} preserveAspectRatio="none" className="block w-full" style={{ height: PRICE_HEIGHT }} aria-hidden="true">
             {ticks.map((tick) => (
-              <line key={tick} x1="0" x2={WIDTH} y1={y(tick)} y2={y(tick)} stroke="var(--color-line)" strokeWidth="1" vectorEffect="non-scaling-stroke" />
+              <line key={tick.label} x1="0" x2={WIDTH} y1={y(tick.value)} y2={y(tick.value)} stroke="var(--color-line)" strokeWidth="1" vectorEffect="non-scaling-stroke" />
             ))}
             {area ? <path d={area} fill="var(--color-accent)" opacity="0.08" /> : null}
             {line ? <path d={line} fill="none" stroke="var(--color-accent)" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" /> : null}
@@ -115,8 +119,8 @@ export function PriceChart({ buckets, unit, quoteSymbol, intraday }: { buckets: 
         {/* One price axis, on the right where the latest price is. */}
         <div className="relative shrink-0" style={{ width: AXIS_WIDTH, height: PRICE_HEIGHT }} aria-hidden="true">
           {ticks.map((tick) => (
-            <span key={tick} className="nums absolute left-2 -translate-y-1/2 text-[12px] leading-none text-ink-3" style={{ top: y(tick) }}>
-              {formatPriceValue(tick)}
+            <span key={tick.label} className="nums absolute left-2 -translate-y-1/2 text-[12px] leading-none text-ink-3" style={{ top: y(tick.value) }}>
+              {tick.label}
             </span>
           ))}
           <span className="absolute left-2 text-[12px] leading-none text-ink-3" style={{ top: PRICE_HEIGHT + 12 }}>
