@@ -2,6 +2,8 @@
 
 import { ConnectButton } from "@rainbow-me/rainbowkit";
 
+import { AccountIcon } from "@/components/brand";
+
 /**
  * RainbowKit handles the wallet list, chain switching and session state; this
  * wraps it in `ConnectButton.Custom` so the trigger matches our surface
@@ -54,9 +56,9 @@ export function ConnectWallet() {
                 <button
                   type="button"
                   onClick={openAccountModal}
-                  className="flex h-9 items-center gap-2 rounded-xl border border-line bg-surface pl-2.5 pr-3 text-[14px] font-medium transition-colors hover:border-line-2"
+                  className="flex h-9 items-center gap-2 rounded-xl border border-line bg-surface pl-2 pr-3 text-[14px] font-medium transition-colors hover:border-line-2"
                 >
-                  <span className="size-2 rounded-full bg-accent" />
+                  <AccountIcon size={18} />
                   <span className="nums">{account.displayName}</span>
                 </button>
               </>

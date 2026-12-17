@@ -6,6 +6,7 @@ import { usePathname } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAccount } from "wagmi";
 
+import { AetherMark } from "@/components/brand";
 import { ConnectWallet } from "@/components/connect-wallet";
 import { ThemeToggle } from "@/components/theme-toggle";
 
@@ -22,8 +23,8 @@ export function SiteHeader() {
     // seventh of the screen.
     <header className="z-40 border-b border-line bg-canvas md:sticky md:top-0">
       <div className="mx-auto flex h-14 max-w-[1240px] items-center gap-6 px-4 sm:px-5 md:h-16 lg:px-8">
-        <Link href="/" className="pressable flex h-9 items-center gap-2.5">
-          <Mark />
+        <Link href="/" className="pressable flex h-9 items-center gap-2">
+          <AetherMark size={22} />
           <span className="text-[18px] font-semibold tracking-[-0.02em]">Aether</span>
         </Link>
 
@@ -98,21 +99,5 @@ function PrimaryNav({ className }: { className: string }) {
         </Link>
       ))}
     </nav>
-  );
-}
-
-function Mark() {
-  return (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <rect x="1" y="1" width="22" height="22" rx="7" stroke="var(--color-ink)" strokeWidth="1.6" />
-      <path
-        d="M7 17 12 6.5 17 17"
-        stroke="var(--color-accent)"
-        strokeWidth="1.7"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path d="M9.3 13.4h5.4" stroke="var(--color-ink)" strokeWidth="1.6" strokeLinecap="round" />
-    </svg>
   );
 }

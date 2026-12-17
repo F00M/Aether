@@ -1,5 +1,6 @@
 "use client";
 
+import { AetherMark } from "@/components/brand";
 import { RouteDisplay, pathRows } from "@/components/swap/route-display";
 import { formatAmount } from "@/lib/format";
 import { venueExtraTxs, type VenueExtraTxs } from "@/lib/venue";
@@ -271,9 +272,8 @@ function VenueMark({ venue, muted = false }: { venue: Venue; muted?: boolean }) 
     );
   }
   return (
-    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path d="M7 17 12 6.5 17 17" stroke={color} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M9.3 13.4h5.4" stroke={color} strokeWidth="2.2" strokeLinecap="round" />
-    </svg>
+    <span className="flex size-3.5 items-center justify-center">
+      <AetherMark size={13} style={{ color }} />
+    </span>
   );
 }

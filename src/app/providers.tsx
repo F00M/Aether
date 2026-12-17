@@ -6,8 +6,15 @@ import { useEffect, useState, type ReactNode } from "react";
 import { WagmiProvider, useConfig, type Connector } from "wagmi";
 import { getConnectors, reconnect, watchConnectors } from "wagmi/actions";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { RainbowKitProvider, cssStringFromTheme, darkTheme, lightTheme } from "@rainbow-me/rainbowkit";
+import {
+  RainbowKitProvider,
+  cssStringFromTheme,
+  darkTheme,
+  lightTheme,
+  type AvatarComponent,
+} from "@rainbow-me/rainbowkit";
 
+import { AccountIcon } from "@/components/brand";
 import { config } from "@/lib/wagmi";
 
 // The wallet dialogs use the app's own typeface instead of the system one.
@@ -27,6 +34,26 @@ const darkWallet = {
 // RainbowKit's colours follow the page's data-theme (see lib/theme) instead of its own
 // system-only switch, so the wallet dialogs always match the page behind them.
 const walletThemeCss = `:root{${cssStringFromTheme(lightWallet)}}[data-theme="dark"]{${cssStringFromTheme(darkWallet, { extends: lightWallet })}}`;
+
+// The account dialog shows the same icon as the header's account button, unless the address has
+// an ENS avatar of its own.
+const AccountAvatar: AvatarComponent = ({ ensImage, size }) => (
+  <span
+    style={{
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      width: size,
+      height: size,
+      borderRadius: "50%",
+      overflow: "hidden",
+      background: ensImage ? `center / cover url(${JSON.stringify(ensImage)})` : "var(--color-inset-2)",
+      color: "var(--color-ink)",
+    }}
+  >
+    {ensImage ? null : <AccountIcon size={Math.round(size * 0.5)} />}
+  </span>
+);
 
 // Connectors whose provider is an SDK that has to be downloaded and started before it can even
 // say whether a session exists.
@@ -126,7 +153,7 @@ export function Providers({ children }: { children: ReactNode }) {
       <RestoreWallet />
       <QueryClientProvider client={queryClient}>
         {/* The app is in English; without a locale RainbowKit follows the browser's language. */}
-        <RainbowKitProvider theme={null} modalSize="compact" locale="en-US">
+        <RainbowKitProvider theme={null} modalSize="compact" locale="en-US" avatar={AccountAvatar}>
           <style dangerouslySetInnerHTML={{ __html: walletThemeCss }} />
           {children}
         </RainbowKitProvider>
