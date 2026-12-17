@@ -495,6 +495,22 @@ export function SwapCard() {
     return () => clearTimeout(timer);
   }, [receiptStatus, refresh, refetchTokenBalance, refetchNativeBalance]);
 
+  // After a confirmed swap the form starts empty again, as on Uniswap, so the next click can't
+  // resend the same amount by accident. It waits for LI.FI's last step (the unwrap) to finish,
+  // leaves the form alone when a step failed so the error stays readable, and keeps an amount
+  // typed while the swap was pending.
+  const sentAmount = useRef<{ hash: string; amount: string; cleared: boolean } | null>(null);
+  useEffect(() => {
+    if (txHash && sentAmount.current?.hash !== txHash) sentAmount.current = { hash: txHash, amount: amountIn, cleared: false };
+  }, [txHash, amountIn]);
+  useEffect(() => {
+    const sent = sentAmount.current;
+    if (receiptStatus !== "success" || !sent || sent.hash !== txHash || sent.cleared) return;
+    if (execSteps?.some((step) => step.status !== "done")) return;
+    sent.cleared = true;
+    setAmountIn((current) => (current === sent.amount ? "" : current));
+  }, [receiptStatus, txHash, execSteps]);
+
   useEffect(() => {
     if (pendingStatus === "success") {
       if (approvalStep === "idle") return;
