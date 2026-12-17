@@ -22,29 +22,21 @@ import { TOKENS } from "@/config/tokens";
 import {
   useQuote,
   UNISWAP_API_ROUTER,
-  UNIVERSAL_ROUTER,
   isEthWethPair,
   invalidateQuoteCache,
   withDeadRouteKeys,
 } from "@/hooks/useQuote";
 import {
-  PERMIT2,
   AETHER_AGGREGATOR,
   TX_GAS_CAP,
   WETH_ADDRESS,
   MAX_UINT256,
-  MAX_UINT160,
-  PERMIT2_EXPIRATION,
   AUTO_SLIPPAGE_EXTRA_BPS,
   ERC20_ABI,
-  PERMIT2_ABI,
   WETH_ABI,
   AETHER_AGGREGATOR_ABI,
-  UNIVERSAL_ROUTER_ABI,
-  quoteCanUseAether,
   findExecutableAetherParams,
   classifyFailingRoutes,
-  buildSwapCalldata,
 } from "@/swap/aetherBuilder";
 import { sanitizeAmount } from "@/lib/amount-input";
 import { formatAmount } from "@/lib/format";
@@ -77,7 +69,7 @@ const MAX_ALLOWANCE_RECHECKS = 4;
 // up on its own after 12 s per attempt; this keeps a venue that never answers from holding the
 // swap forever.
 const VENUE_WAIT_MS = 15_000;
-const NO_GRANTS = { erc20: false, permit2: false, unknown: false };
+const NO_GRANTS = { missing: false, unknown: false };
 
 function isUserRejection(error: unknown): boolean {
   const e = error as { name?: string; shortMessage?: string; message?: string };
@@ -134,7 +126,7 @@ export function SwapCard() {
   const [amountIn, setAmountIn] = useState("");
   const [selectorFor, setSelectorFor] = useState<"in" | "out" | null>(null);
   const [approvalStep, setApprovalStep] = useState<
-    "idle" | "erc20" | "permit2"
+    "idle" | "erc20"
   >("idle");
   // Set by a click on "Approve & Swap": once the grants are on chain and read back, the swap is
   // sent without a second click. Cleared when it is sent, given up, or the form changes.
@@ -238,13 +230,10 @@ export function SwapCard() {
     });
   }, [pendingTxHash, pendingStatus, tokenIn.symbol]);
 
-  const usesUniversalRouter = !quoteCanUseAether(quote);
-
   // Allowances every venue's swap pulls through, read for all of them so the auto-pick can count
   // the approvals each one still needs (lib/venue.ts) before it decides which one executes:
-  // - Aether's diamond takes a direct ERC-20 allowance.
-  // - A route the diamond can't take runs on our Universal Router build, which pulls through
-  //   Permit2: ERC-20 → Permit2, then Permit2 → Universal Router.
+  // - Aether's diamond takes a direct ERC-20 allowance. Every route the router builds runs through
+  //   it, V4 hops included (the diamond calls the Universal Router itself).
   // - The Uniswap API is called with Permit2 disabled, so its /swap always targets the API's proxy
   //   router, which pulls with a plain transferFrom and needs only a direct allowance.
   const allowanceReadsOn = Boolean(address) && !isETH && !isWrapMode;
@@ -257,29 +246,7 @@ export function SwapCard() {
     abi: ERC20_ABI,
     functionName: "allowance",
     args: isETH ? undefined : [address, AETHER_AGGREGATOR],
-    query: { enabled: allowanceReadsOn && !usesUniversalRouter },
-  });
-  const {
-    data: urErc20Allowance,
-    isError: urErc20AllowanceFailed,
-    refetch: refetchUrErc20Allowance,
-  } = useReadContract({
-    address: isETH ? undefined : (tokenIn.address as `0x${string}`),
-    abi: ERC20_ABI,
-    functionName: "allowance",
-    args: isETH ? undefined : [address, PERMIT2],
-    query: { enabled: allowanceReadsOn && usesUniversalRouter },
-  });
-  const {
-    data: permit2Allowance,
-    isError: permit2AllowanceFailed,
-    refetch: refetchPermit2Allowance,
-  } = useReadContract({
-    address: PERMIT2,
-    abi: PERMIT2_ABI,
-    functionName: "allowance",
-    args: isETH ? undefined : [address, tokenIn.address, UNIVERSAL_ROUTER],
-    query: { enabled: allowanceReadsOn && usesUniversalRouter },
+    query: { enabled: allowanceReadsOn },
   });
   const {
     data: apiRouterAllowance,
@@ -296,10 +263,7 @@ export function SwapCard() {
   const refetchAllowances = useEffectEvent(() => {
     if (!allowanceReadsOn) return;
     refetchApiRouterAllowance();
-    if (usesUniversalRouter) {
-      refetchUrErc20Allowance();
-      refetchPermit2Allowance();
-    } else refetchAetherAllowance();
+    refetchAetherAllowance();
   });
 
   /**
@@ -322,51 +286,24 @@ export function SwapCard() {
         ? { missing: failed, unknown: !failed }
         : { missing: BigInt(allowance as bigint) < amountInWei, unknown: false };
 
-    const proxy = below(apiRouterAllowance, apiRouterAllowanceFailed);
-    const api = { erc20: proxy.missing, permit2: false, unknown: proxy.unknown };
-    if (!usesUniversalRouter) {
-      const direct = below(aetherAllowance, aetherAllowanceFailed);
-      return { aether: { erc20: direct.missing, permit2: false, unknown: direct.unknown }, api };
-    }
-    const toPermit2 = below(urErc20Allowance, urErc20AllowanceFailed);
-    let viaPermit2 = { missing: permit2AllowanceFailed, unknown: !permit2AllowanceFailed };
-    if (permit2Allowance !== undefined) {
-      const p2amount = Array.isArray(permit2Allowance) ? permit2Allowance[0] : permit2Allowance;
-      const p2expiration = Array.isArray(permit2Allowance) ? permit2Allowance[1] : undefined;
-      viaPermit2 = {
-        missing:
-          BigInt(p2amount as bigint) < amountInWei ||
-          (p2expiration !== undefined && Number(p2expiration) < Math.floor(Date.now() / 1000)),
-        unknown: false,
-      };
-    }
     return {
-      aether: {
-        erc20: toPermit2.missing,
-        permit2: viaPermit2.missing,
-        unknown: toPermit2.unknown || viaPermit2.unknown,
-      },
-      api,
+      aether: below(aetherAllowance, aetherAllowanceFailed),
+      api: below(apiRouterAllowance, apiRouterAllowanceFailed),
     };
   }, [
     allowanceReadsOn,
     amountIn,
     tokenIn.decimals,
-    usesUniversalRouter,
     aetherAllowance,
     aetherAllowanceFailed,
-    urErc20Allowance,
-    urErc20AllowanceFailed,
-    permit2Allowance,
-    permit2AllowanceFailed,
     apiRouterAllowance,
     apiRouterAllowanceFailed,
   ]);
   // Approvals each venue still needs before its swap, for the auto-pick and the routes panel.
   const approvalTxs = useMemo<VenueExtraTxs>(
     () => ({
-      aether: Number(venueGrants.aether.erc20) + Number(venueGrants.aether.permit2),
-      api: Number(venueGrants.api.erc20),
+      aether: Number(venueGrants.aether.missing),
+      api: Number(venueGrants.api.missing),
     }),
     [venueGrants],
   );
@@ -414,9 +351,7 @@ export function SwapCard() {
   const settling = refining || (venuesAnswering && venueWaitOverRun !== quoteRun);
   const lifiActive = activeVenue === "lifi";
   const apiWins = activeVenue === "api";
-  // Our own Universal Router build pulls through Permit2; the diamond and the API's proxy don't.
-  const useUrApprovals = usesUniversalRouter && !apiWins;
-  const erc20ApprovalSpender = apiWins ? UNISWAP_API_ROUTER : usesUniversalRouter ? PERMIT2 : AETHER_AGGREGATOR;
+  const erc20ApprovalSpender = apiWins ? UNISWAP_API_ROUTER : AETHER_AGGREGATOR;
 
   const { data: tokenBalance, refetch: refetchTokenBalance } = useReadContract({
     address: tokenAddress,
@@ -434,9 +369,9 @@ export function SwapCard() {
 
   // Grants the venue that executes still needs. LI.FI grants its own exact-amount allowance to
   // its Diamond as one of its steps.
-  const missing = lifiActive ? NO_GRANTS : apiWins ? venueGrants.api : venueGrants.aether;
-  const needsApproval = missing.erc20 || missing.permit2;
-  const allowanceUnknown = missing.unknown || grantsPending;
+  const grant = lifiActive ? NO_GRANTS : apiWins ? venueGrants.api : venueGrants.aether;
+  const needsApproval = grant.missing;
+  const allowanceUnknown = grant.unknown || grantsPending;
 
   useEffect(() => {
     setPreflightError(null);
@@ -514,23 +449,13 @@ export function SwapCard() {
   useEffect(() => {
     if (pendingStatus === "success") {
       if (approvalStep === "idle") return;
-      if (approvalStep === "erc20" && useUrApprovals) {
-        setApprovalStep("permit2");
-        writeContract({
-          address: PERMIT2,
-          abi: PERMIT2_ABI,
-          functionName: "approve",
-          args: [tokenIn.address, UNIVERSAL_ROUTER, MAX_UINT160, PERMIT2_EXPIRATION],
-        });
-        return;
-      }
       setApprovalStep("idle");
       setTimeout(() => refetchAllowances(), 1000);
     } else if (pendingStatus === "error") {
       setApprovalStep("idle");
       setSwapAfterApproval(false);
     }
-  }, [pendingStatus, approvalStep, useUrApprovals, tokenIn.address, writeContract]);
+  }, [pendingStatus, approvalStep]);
 
   const handleFlip = () => {
     setTokenIn(tokenOut);
@@ -541,30 +466,16 @@ export function SwapCard() {
     setBlockedRouteKeys([]);
   };
 
-  /** Grants the first allowance that is actually missing; the chain effect continues from there. */
+  /** Grants the allowance the executing venue pulls through: the diamond's or the API proxy's. */
   const handleApprove = () => {
-    if (isETH) return;
-
-    if (missing.erc20) {
-      setApprovalStep("erc20");
-      writeContract({
-        address: tokenIn.address as `0x${string}`,
-        abi: ERC20_ABI,
-        functionName: "approve",
-        args: [erc20ApprovalSpender, BigInt(MAX_UINT256)],
-      });
-      return;
-    }
-
-    if (missing.permit2) {
-      setApprovalStep("permit2");
-      writeContract({
-        address: PERMIT2,
-        abi: PERMIT2_ABI,
-        functionName: "approve",
-        args: [tokenIn.address, UNIVERSAL_ROUTER, MAX_UINT160, PERMIT2_EXPIRATION],
-      });
-    }
+    if (isETH || !grant.missing) return;
+    setApprovalStep("erc20");
+    writeContract({
+      address: tokenIn.address as `0x${string}`,
+      abi: ERC20_ABI,
+      functionName: "approve",
+      args: [erc20ApprovalSpender, BigInt(MAX_UINT256)],
+    });
   };
 
   /**
@@ -698,7 +609,7 @@ export function SwapCard() {
       } catch (error) {
         console.warn("API execution path failed, falling back to aggregator:", error);
         setApiExecBroken(true);
-        if (!isETH && !usesUniversalRouter) {
+        if (!isETH) {
           // The API path's approval went to its proxy router; the aggregator needs its own
           // allowance. If it's missing, the approve button (now targeting Aether) must run first.
           const aetherAllowance = await publicClient
@@ -736,250 +647,187 @@ export function SwapCard() {
       // fall through: execute via the aggregator path below
     }
 
-    if (!usesUniversalRouter) {
-      let executable;
-      let usedExtraBps = 0n;
+    let executable;
+    let usedExtraBps = 0n;
 
-      // One ladder pass: preflight at the user's min-out first, then progressively looser levels
-      // (Uniswap "Auto" style), executing at the FIRST that simulates. Always the FULL route set.
-      const tryLadder = async (
-        routesQuote: Quote | { routes: Route[] },
-        baseMinOut: bigint,
-      ) => {
-        let lastError;
-        for (const extraBps of minOutLadder) {
-          const minOut = (baseMinOut * (10000n - extraBps)) / 10000n;
-          try {
-            const result = await findExecutableAetherParams({
-              publicClient,
-              account: address,
-              quote: routesQuote,
-              tokenIn,
-              tokenOut,
-              totalAmountIn,
-              totalAmountOutMin: minOut,
-              recipient: address,
-              deadline,
-            });
-            usedExtraBps = extraBps;
-            return result;
-          } catch (e) {
-            lastError = e;
-          }
-        }
-        throw lastError ?? new Error("Preflight failed");
-      };
-
-      try {
-        setIsPreflighting(true);
-
-        // Pass 1 — the displayed split, full set; only widen min-out. Preserves the aggregator
-        // edge (the bridge routes that beat Uniswap) whenever the full split can execute.
+    // One ladder pass: preflight at the user's min-out first, then progressively looser levels
+    // (Uniswap "Auto" style), executing at the FIRST that simulates. Always the FULL route set.
+    const tryLadder = async (
+      routesQuote: Quote | { routes: Route[] },
+      baseMinOut: bigint,
+    ) => {
+      let lastError;
+      for (const extraBps of minOutLadder) {
+        const minOut = (baseMinOut * (10000n - extraBps)) / 10000n;
         try {
-          executable = await tryLadder(quote, totalAmountOutMin);
+          const result = await findExecutableAetherParams({
+            publicClient,
+            account: address,
+            quote: routesQuote,
+            tokenIn,
+            tokenOut,
+            totalAmountIn,
+            totalAmountOutMin: minOut,
+            recipient: address,
+            deadline,
+          });
+          usedExtraBps = extraBps;
+          return result;
+        } catch (e) {
+          lastError = e;
+        }
+      }
+      throw lastError ?? new Error("Preflight failed");
+    };
+
+    try {
+      setIsPreflighting(true);
+
+      // Pass 1 — the displayed split, full set; only widen min-out. Preserves the aggregator
+      // edge (the bridge routes that beat Uniswap) whenever the full split can execute.
+      try {
+        executable = await tryLadder(quote, totalAmountOutMin);
+      } catch {
+        // The displayed split can't execute even at +7% — on Sepolia that usually means the
+        // quote is a STALE pool snapshot, not that the routes are bad. Re-quote fresh.
+        invalidateQuoteCache();
+        invalidatePoolStates();
+        let fresh = null;
+        try {
+          const stableIn = tokenIn.symbol === "USDC" || tokenIn.symbol === "MUSD";
+          const stableOut = tokenOut.symbol === "USDC" || tokenOut.symbol === "MUSD";
+          const tradeValueUsd = stableIn
+            ? parseFloat(amountIn)
+            : stableOut
+              ? parseFloat(quote.amountOutFormatted)
+              : 0;
+          const enableMixed =
+            (quote.priceImpact ?? 0) > 0.02 ||
+            tradeValueUsd >= 50000 ||
+            quote.routes.some((route) => route.type?.startsWith("mixed"));
+          fresh = await findRoutes(tokenIn, tokenOut, totalAmountIn.toString(), {
+            blockedRouteKeys: withDeadRouteKeys(tokenIn, tokenOut, blockedRouteKeys),
+            enableMixed,
+          });
         } catch {
-          // The displayed split can't execute even at +7% — on Sepolia that usually means the
-          // quote is a STALE pool snapshot, not that the routes are bad. Re-quote fresh.
-          invalidateQuoteCache();
-          invalidatePoolStates();
-          let fresh = null;
-          try {
-            const stableIn = tokenIn.symbol === "USDC" || tokenIn.symbol === "MUSD";
-            const stableOut = tokenOut.symbol === "USDC" || tokenOut.symbol === "MUSD";
-            const tradeValueUsd = stableIn
-              ? parseFloat(amountIn)
-              : stableOut
-                ? parseFloat(quote.amountOutFormatted)
-                : 0;
-            const enableMixed =
-              (quote.priceImpact ?? 0) > 0.02 ||
-              tradeValueUsd >= 50000 ||
-              quote.routes.some((route) => route.type?.startsWith("mixed"));
-            fresh = await findRoutes(tokenIn, tokenOut, totalAmountIn.toString(), {
-              blockedRouteKeys: withDeadRouteKeys(tokenIn, tokenOut, blockedRouteKeys),
-              enableMixed,
-            });
-          } catch {
-            fresh = null;
-          }
+          fresh = null;
+        }
 
-          if (!fresh?.routes?.length) {
-            // Never execute a reduced subset of the displayed split — re-sync and let the user
-            // click again on an honest number.
-            setPriceMovedNote(
-              "The quote could not be rebuilt (the RPC is slow right now). It has been refreshed — press Swap again in a moment.",
-            );
-            refresh({ keepCache: true });
-            return;
-          }
+        if (!fresh?.routes?.length) {
+          // Never execute a reduced subset of the displayed split — re-sync and let the user
+          // click again on an honest number.
+          setPriceMovedNote(
+            "The quote could not be rebuilt (the RPC is slow right now). It has been refreshed — press Swap again in a moment.",
+          );
+          refresh({ keepCache: true });
+          return;
+        }
 
-          const displayedTotal = BigInt(quote.totalAmountOut);
-          const freshQuote = { routes: fresh.routes };
-          // Measure what the fresh set ACTUALLY pays (min = 1): routes execute sequentially and
-          // move each other's pools, so the engine's summed total overshoots at whale size.
-          let measured;
+        const displayedTotal = BigInt(quote.totalAmountOut);
+        const freshQuote = { routes: fresh.routes };
+        // Measure what the fresh set ACTUALLY pays (min = 1): routes execute sequentially and
+        // move each other's pools, so the engine's summed total overshoots at whale size.
+        let measured;
+        try {
+          measured = await findExecutableAetherParams({
+            publicClient,
+            account: address,
+            quote: freshQuote,
+            tokenIn,
+            tokenOut,
+            totalAmountIn,
+            totalAmountOutMin: 1n,
+            recipient: address,
+            deadline,
+          });
+        } catch (freshError) {
+          // Even the CURRENT pool state can't execute this full split — some route is dead.
+          // Identify the dead ones, BLOCK them, and rebuild so the WHOLE input is reallocated.
+          const maxSlip = (
+            parseFloat(activeSlippage) + Number(minOutLadder[minOutLadder.length - 1]) / 100
+          ).toString();
+          let failing: { key: string }[] = [];
           try {
-            measured = await findExecutableAetherParams({
+            failing = await classifyFailingRoutes({
               publicClient,
               account: address,
               quote: freshQuote,
               tokenIn,
               tokenOut,
               totalAmountIn,
-              totalAmountOutMin: 1n,
               recipient: address,
               deadline,
+              slippage: maxSlip,
             });
-          } catch (freshError) {
-            // Even the CURRENT pool state can't execute this full split — some route is dead.
-            // Identify the dead ones, BLOCK them, and rebuild so the WHOLE input is reallocated.
-            const maxSlip = (
-              parseFloat(activeSlippage) + Number(minOutLadder[minOutLadder.length - 1]) / 100
-            ).toString();
-            let failing: { key: string }[] = [];
-            try {
-              failing = await classifyFailingRoutes({
-                publicClient,
-                account: address,
-                quote: freshQuote,
-                tokenIn,
-                tokenOut,
-                totalAmountIn,
-                recipient: address,
-                deadline,
-                slippage: maxSlip,
-              });
-            } catch {
-              failing = [];
-            }
-            if (failing.length && failing.length < fresh.routes.length) {
-              setBlockedRouteKeys((prev) => [...new Set([...prev, ...failing.map((f) => f.key)])]);
-              setPriceMovedNote(
-                `${failing.length} route cannot execute in the current pool state. The quote was rebuilt without it and your full ${tokenIn.symbol} is still allocated across the routes that work. Check the new number, then press Swap again.`,
-              );
-              return;
-            }
-            throw freshError;
+          } catch {
+            failing = [];
           }
-
-          const honestFresh = BigInt(measured.result ?? 0n);
-          if (honestFresh * 10000n < displayedTotal * 9900n) {
-            // The real payout moved below the number on screen — never execute silently worse.
-            const freshOutNum = (Number(honestFresh) / 10 ** tokenOut.decimals).toFixed(6);
+          if (failing.length && failing.length < fresh.routes.length) {
+            setBlockedRouteKeys((prev) => [...new Set([...prev, ...failing.map((f) => f.key)])]);
             setPriceMovedNote(
-              `Pool prices moved: ${quote.amountOutFormatted} ${tokenOut.symbol} is no longer available (now ~${freshOutNum}). The quote was updated — check the new price, then press Swap again.`,
+              `${failing.length} route cannot execute in the current pool state. The quote was rebuilt without it and your full ${tokenIn.symbol} is still allocated across the routes that work. Check the new number, then press Swap again.`,
             );
-            refresh({ keepCache: true });
             return;
           }
-          // Executes and pays at least the displayed number: send it in this same click, with
-          // the min anchored to the MEASURED payout.
-          const freshMinBase =
-            (honestFresh * (10000n - BigInt(Math.round(parseFloat(activeSlippage) * 100)))) / 10000n;
-          executable = await tryLadder(freshQuote, freshMinBase);
+          throw freshError;
         }
 
-        if (usedExtraBps > 0n) {
-          setAutoSlipNote(
-            `Slippage was raised automatically by +${Number(usedExtraBps) / 100}% so the swap could execute (like Uniswap's "Auto").`,
+        const honestFresh = BigInt(measured.result ?? 0n);
+        if (honestFresh * 10000n < displayedTotal * 9900n) {
+          // The real payout moved below the number on screen — never execute silently worse.
+          const freshOutNum = (Number(honestFresh) / 10 ** tokenOut.decimals).toFixed(6);
+          setPriceMovedNote(
+            `Pool prices moved: ${quote.amountOutFormatted} ${tokenOut.symbol} is no longer available (now ~${freshOutNum}). The quote was updated — check the new price, then press Swap again.`,
           );
+          refresh({ keepCache: true });
+          return;
         }
-      } catch (error) {
-        console.error("Aether preflight failed:", error);
-        invalidateQuoteCache();
-        refresh();
-        const err = error as { shortMessage?: string; details?: string; message?: string };
-        const raw = err?.shortMessage || err?.details || err?.message || "";
-        setPreflightError(
-          /reverted|InsufficientOutput|CurrencyNotSettled|InvalidAmount/i.test(raw)
-            ? "The swap cannot execute in the current pool state. Try again shortly — prices may have just moved."
-            : raw || "Aether preflight failed",
+        // Executes and pays at least the displayed number: send it in this same click, with
+        // the min anchored to the MEASURED payout.
+        const freshMinBase =
+          (honestFresh * (10000n - BigInt(Math.round(parseFloat(activeSlippage) * 100)))) / 10000n;
+        executable = await tryLadder(freshQuote, freshMinBase);
+      }
+
+      if (usedExtraBps > 0n) {
+        setAutoSlipNote(
+          `Slippage was raised automatically by +${Number(usedExtraBps) / 100}% so the swap could execute (like Uniswap's "Auto").`,
         );
-        return;
-      } finally {
-        setIsPreflighting(false);
       }
-
-      const params = executable.params;
-      const data = encodeFunctionData({
-        abi: AETHER_AGGREGATOR_ABI,
-        functionName: "execute",
-        args: [params],
-      });
-
-      const value = tokenIn.address === "ETH" ? params.amountIn : 0n;
-      const gas = await estimateSwapGas({ to: AETHER_AGGREGATOR, data, value });
-      if (!gas) {
-        // Preflight passed within the gas budget, but the node won't estimate it now — the pools
-        // moved in between. Never send it on the wallet's fallback gas; re-quote instead.
-        invalidateQuoteCache();
-        refresh();
-        setPreflightError("The route changed just before sending (gas estimation failed). The quote was updated — press Swap again.");
-        return;
-      }
-      await sendSwapTx({ to: AETHER_AGGREGATOR, value, data, gas });
+    } catch (error) {
+      console.error("Aether preflight failed:", error);
+      invalidateQuoteCache();
+      refresh();
+      const err = error as { shortMessage?: string; details?: string; message?: string };
+      const raw = err?.shortMessage || err?.details || err?.message || "";
+      setPreflightError(
+        /reverted|InsufficientOutput|CurrencyNotSettled|InvalidAmount/i.test(raw)
+          ? "The swap cannot execute in the current pool state. Try again shortly — prices may have just moved."
+          : raw || "Aether preflight failed",
+      );
       return;
-    }
-
-    let built;
-    let data;
-    let simulated = false;
-    try {
-      setIsPreflighting(true);
-      for (const extraBps of minOutLadder) {
-        const minOut = (totalAmountOutMin * (10000n - extraBps)) / 10000n;
-        built = buildSwapCalldata({
-          routes: quote.routes,
-          tokenIn,
-          tokenOut,
-          totalAmountIn,
-          totalAmountOutMin: minOut,
-          recipient: address,
-        });
-        data = encodeFunctionData({
-          abi: UNIVERSAL_ROUTER_ABI,
-          functionName: "execute",
-          args: [built.commands, built.inputs, deadline],
-        });
-        try {
-          await publicClient?.simulateContract({
-            account: address,
-            address: UNIVERSAL_ROUTER,
-            abi: UNIVERSAL_ROUTER_ABI,
-            functionName: "execute",
-            args: [built.commands, built.inputs, deadline],
-            value: built.value,
-          });
-          if (extraBps > 0n) {
-            setAutoSlipNote(
-              `Slippage was raised automatically by +${Number(extraBps) / 100}% so the swap could execute (like Uniswap's "Auto").`,
-            );
-          }
-          simulated = true;
-          break;
-        } catch {
-          // Try the next (slightly looser) min-out level for this small trade.
-        }
-      }
     } finally {
       setIsPreflighting(false);
     }
 
-    if (!simulated) {
-      invalidateQuoteCache();
-      refresh();
-      setPreflightError("The route changed; refreshing the quote");
-      return;
-    }
+    const params = executable.params;
+    const data = encodeFunctionData({
+      abi: AETHER_AGGREGATOR_ABI,
+      functionName: "execute",
+      args: [params],
+    });
 
-    const gas = await estimateSwapGas({ to: UNIVERSAL_ROUTER, value: built!.value, data: data as `0x${string}` });
+    const value = tokenIn.address === "ETH" ? params.amountIn : 0n;
+    const gas = await estimateSwapGas({ to: AETHER_AGGREGATOR, data, value });
     if (!gas) {
+      // Preflight passed within the gas budget, but the node won't estimate it now — the pools
+      // moved in between. Never send it on the wallet's fallback gas; re-quote instead.
       invalidateQuoteCache();
       refresh();
       setPreflightError("The route changed just before sending (gas estimation failed). The quote was updated — press Swap again.");
       return;
     }
-    await sendSwapTx({ to: UNIVERSAL_ROUTER, value: built!.value, data, gas });
+    await sendSwapTx({ to: AETHER_AGGREGATOR, value, data, gas });
   };
 
   /**
@@ -1172,9 +1020,6 @@ export function SwapCard() {
   // The grants are done and the swap is about to go out on its own.
   const startingSwap = swapAfterApproval && !isApproving;
 
-  // The diamond and the API's proxy need one grant each, our Universal Router build two.
-  const approvalTotal = useUrApprovals ? 2 : 1;
-  const approvalIndex = approvalStep === "permit2" ? 2 : 1;
 
   const balanceFormatted = useMemo(() => {
     if (!address) return null;
@@ -1220,11 +1065,8 @@ export function SwapCard() {
       return val > 1_000_000 ? "Unlimited" : `${val.toFixed(2)} ${tokenIn.symbol}`;
     };
     if (apiWins) return apiRouterAllowance === undefined ? null : label(apiRouterAllowance as bigint);
-    if (!usesUniversalRouter) return aetherAllowance === undefined ? null : label(aetherAllowance as bigint);
-    if (!permit2Allowance) return null;
-    const [p2amount] = permit2Allowance as [bigint, number, number];
-    return label(p2amount);
-  }, [permit2Allowance, aetherAllowance, apiRouterAllowance, apiWins, isETH, isWrapMode, tokenIn, usesUniversalRouter]);
+    return aetherAllowance === undefined ? null : label(aetherAllowance as bigint);
+  }, [aetherAllowance, apiRouterAllowance, apiWins, isETH, isWrapMode, tokenIn]);
 
   const insufficientBalance = useMemo(() => {
     if (!isConnected || !amountIn || balanceFormatted === null) return false;
@@ -1247,8 +1089,8 @@ export function SwapCard() {
     if (swapInFlight) return isWrapMode ? (isETH ? "Wrapping…" : "Unwrapping…") : "Swapping…";
     if (quoteLoading || settling) return "Fetching best price…";
     if (needsImpactConsent && !impactAccepted) return "Confirm the price impact first";
-    if (isApproving) return `Step ${approvalIndex}/${approvalTotal}: Approving…`;
-    if (startingSwap) return `Step ${approvalTotal + 1}/${approvalTotal + 1}: Swapping…`;
+    if (isApproving) return "Step 1/1: Approving…";
+    if (startingSwap) return "Step 2/2: Swapping…";
     if (lifiActive) return lifiQuote?.wrapInput || lifiQuote?.unwrapOutput ? "Swap via LI.FI (multi-step)" : "Swap via LI.FI";
     if (allowanceUnknown) return "Checking allowance…";
     if (needsApproval) return "Approve & Swap";
@@ -1350,17 +1192,17 @@ export function SwapCard() {
   }, [quote, lifiActive, lifiQuote, apiWins, amountIn, tokenOut.decimals, isWrapMode]);
 
   // What Aether keeps from this swap, in the output token. Only when Aether executes it: the
-  // Uniswap API and Universal Router paths don't go through the diamond, and LI.FI has its own row.
+  // Uniswap API path doesn't go through the diamond, and LI.FI has its own row.
   const aetherFee = useMemo(() => {
     const bps = quote?.aetherFeeBps ?? 0;
-    if (!quote || !bps || isWrapMode || lifiActive || apiWins || usesUniversalRouter) return null;
+    if (!quote || !bps || isWrapMode || lifiActive || apiWins) return null;
     // The total on screen is already net (gross − gross × bps / 10000), so this recovers the fee.
     const taken = (BigInt(quote.totalAmountOut) * BigInt(bps)) / BigInt(10000 - bps);
     return {
       percent: (bps / 100).toFixed(2),
       amount: formatAmount(Number(formatUnits(taken, tokenOut.decimals))),
     };
-  }, [quote, isWrapMode, lifiActive, apiWins, usesUniversalRouter, tokenOut.decimals]);
+  }, [quote, isWrapMode, lifiActive, apiWins, tokenOut.decimals]);
 
   const title = isWrapMode ? (tokenIn.address === "ETH" ? "Wrap" : "Unwrap") : "Swap";
   // An amount with no quote yet is one on its way, from the first render on: the loading flag only

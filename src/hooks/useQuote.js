@@ -186,8 +186,8 @@ const splitAmountIn = split =>
   BigInt(split.totalAmountIn ?? 0) || split.routes.reduce((sum, route) => sum + BigInt(route.amountIn), 0n)
 
 // The engine's total is what the pools pay out; execute() keeps the protocol fee before paying the
-// recipient, so the number that goes on screen is net of it. A set Aether can't run goes to the
-// Universal Router directly and pays no protocol fee.
+// recipient, so the number that goes on screen is net of it. A set Aether can't run is left as it
+// is: the swap card only sends through the diamond, and its preflight reports such a set as failing.
 function netSplit(split) {
   if (!split?.routes?.length || !quoteCanUseAether({ routes: split.routes })) return split
   return { ...split, totalAmountOut: netOfAetherFee(split.totalAmountOut), aetherFeeBps: Number(aetherFeeBps()) }
