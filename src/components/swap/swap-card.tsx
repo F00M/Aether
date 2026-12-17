@@ -48,7 +48,7 @@ import {
 } from "@/swap/aetherBuilder";
 import { sanitizeAmount } from "@/lib/amount-input";
 import { formatAmount } from "@/lib/format";
-import { EXTRA_TX_PENALTY_BPS, autoVenue, lifiExtraTxs } from "@/lib/venue";
+import { autoVenue, handicapped, lifiExtraTxs, type VenueExtraTxs } from "@/lib/venue";
 import { fetchLifiQuote, LIFI_DIAMOND } from "@/swap/lifi";
 import { findRoutes } from "@/swap/pathRouter";
 import { invalidatePoolStates } from "@/swap/poolState";
@@ -77,6 +77,7 @@ const MAX_ALLOWANCE_RECHECKS = 4;
 // up on its own after 12 s per attempt; this keeps a venue that never answers from holding the
 // swap forever.
 const VENUE_WAIT_MS = 15_000;
+const NO_GRANTS = { erc20: false, permit2: false, unknown: false };
 
 function isUserRejection(error: unknown): boolean {
   const e = error as { name?: string; shortMessage?: string; message?: string };
@@ -133,7 +134,7 @@ export function SwapCard() {
   const [amountIn, setAmountIn] = useState("");
   const [selectorFor, setSelectorFor] = useState<"in" | "out" | null>(null);
   const [approvalStep, setApprovalStep] = useState<
-    "idle" | "erc20" | "permit2" | "api-router"
+    "idle" | "erc20" | "permit2"
   >("idle");
   // Set by a click on "Approve & Swap": once the grants are on chain and read back, the swap is
   // sent without a second click. Cleared when it is sent, given up, or the form changes.
@@ -239,6 +240,137 @@ export function SwapCard() {
 
   const usesUniversalRouter = !quoteCanUseAether(quote);
 
+  // Allowances every venue's swap pulls through, read for all of them so the auto-pick can count
+  // the approvals each one still needs (lib/venue.ts) before it decides which one executes:
+  // - Aether's diamond takes a direct ERC-20 allowance.
+  // - A route the diamond can't take runs on our Universal Router build, which pulls through
+  //   Permit2: ERC-20 → Permit2, then Permit2 → Universal Router.
+  // - The Uniswap API is called with Permit2 disabled, so its /swap always targets the API's proxy
+  //   router, which pulls with a plain transferFrom and needs only a direct allowance.
+  const allowanceReadsOn = Boolean(address) && !isETH && !isWrapMode;
+  const {
+    data: aetherAllowance,
+    isError: aetherAllowanceFailed,
+    refetch: refetchAetherAllowance,
+  } = useReadContract({
+    address: isETH ? undefined : (tokenIn.address as `0x${string}`),
+    abi: ERC20_ABI,
+    functionName: "allowance",
+    args: isETH ? undefined : [address, AETHER_AGGREGATOR],
+    query: { enabled: allowanceReadsOn && !usesUniversalRouter },
+  });
+  const {
+    data: urErc20Allowance,
+    isError: urErc20AllowanceFailed,
+    refetch: refetchUrErc20Allowance,
+  } = useReadContract({
+    address: isETH ? undefined : (tokenIn.address as `0x${string}`),
+    abi: ERC20_ABI,
+    functionName: "allowance",
+    args: isETH ? undefined : [address, PERMIT2],
+    query: { enabled: allowanceReadsOn && usesUniversalRouter },
+  });
+  const {
+    data: permit2Allowance,
+    isError: permit2AllowanceFailed,
+    refetch: refetchPermit2Allowance,
+  } = useReadContract({
+    address: PERMIT2,
+    abi: PERMIT2_ABI,
+    functionName: "allowance",
+    args: isETH ? undefined : [address, tokenIn.address, UNIVERSAL_ROUTER],
+    query: { enabled: allowanceReadsOn && usesUniversalRouter },
+  });
+  const {
+    data: apiRouterAllowance,
+    isError: apiRouterAllowanceFailed,
+    refetch: refetchApiRouterAllowance,
+  } = useReadContract({
+    address: isETH ? undefined : (tokenIn.address as `0x${string}`),
+    abi: ERC20_ABI,
+    functionName: "allowance",
+    args: isETH ? undefined : [address, UNISWAP_API_ROUTER],
+    query: { enabled: allowanceReadsOn },
+  });
+  // Re-reads the allowances the venues pull through, after an approval or a swap moved them.
+  const refetchAllowances = useEffectEvent(() => {
+    if (!allowanceReadsOn) return;
+    refetchApiRouterAllowance();
+    if (usesUniversalRouter) {
+      refetchUrErc20Allowance();
+      refetchPermit2Allowance();
+    } else refetchAetherAllowance();
+  });
+
+  /**
+   * Grants still missing per venue, as separate flags so the button and the approve handler agree
+   * on what to do next instead of re-deriving it. `unknown` = an allowance is still being read:
+   * neither "approve" nor "swap" is offered until it is known. A read that failed counts as
+   * missing, so the user can still grant it.
+   */
+  const venueGrants = useMemo(() => {
+    const none = { aether: NO_GRANTS, api: NO_GRANTS };
+    if (!allowanceReadsOn || !amountIn) return none;
+    let amountInWei: bigint;
+    try {
+      amountInWei = parseUnits(amountIn, tokenIn.decimals);
+    } catch {
+      return none;
+    }
+    const below = (allowance: unknown, failed: boolean) =>
+      allowance === undefined
+        ? { missing: failed, unknown: !failed }
+        : { missing: BigInt(allowance as bigint) < amountInWei, unknown: false };
+
+    const proxy = below(apiRouterAllowance, apiRouterAllowanceFailed);
+    const api = { erc20: proxy.missing, permit2: false, unknown: proxy.unknown };
+    if (!usesUniversalRouter) {
+      const direct = below(aetherAllowance, aetherAllowanceFailed);
+      return { aether: { erc20: direct.missing, permit2: false, unknown: direct.unknown }, api };
+    }
+    const toPermit2 = below(urErc20Allowance, urErc20AllowanceFailed);
+    let viaPermit2 = { missing: permit2AllowanceFailed, unknown: !permit2AllowanceFailed };
+    if (permit2Allowance !== undefined) {
+      const p2amount = Array.isArray(permit2Allowance) ? permit2Allowance[0] : permit2Allowance;
+      const p2expiration = Array.isArray(permit2Allowance) ? permit2Allowance[1] : undefined;
+      viaPermit2 = {
+        missing:
+          BigInt(p2amount as bigint) < amountInWei ||
+          (p2expiration !== undefined && Number(p2expiration) < Math.floor(Date.now() / 1000)),
+        unknown: false,
+      };
+    }
+    return {
+      aether: {
+        erc20: toPermit2.missing,
+        permit2: viaPermit2.missing,
+        unknown: toPermit2.unknown || viaPermit2.unknown,
+      },
+      api,
+    };
+  }, [
+    allowanceReadsOn,
+    amountIn,
+    tokenIn.decimals,
+    usesUniversalRouter,
+    aetherAllowance,
+    aetherAllowanceFailed,
+    urErc20Allowance,
+    urErc20AllowanceFailed,
+    permit2Allowance,
+    permit2AllowanceFailed,
+    apiRouterAllowance,
+    apiRouterAllowanceFailed,
+  ]);
+  // Approvals each venue still needs before its swap, for the auto-pick and the routes panel.
+  const approvalTxs = useMemo<VenueExtraTxs>(
+    () => ({
+      aether: Number(venueGrants.aether.erc20) + Number(venueGrants.aether.permit2),
+      api: Number(venueGrants.api.erc20),
+    }),
+    [venueGrants],
+  );
+
   // Honest best price = winner takes execution. Every venue that can execute this trade right now
   // is compared on what the wallet receives: Aether's split, the Uniswap Trading API (its own
   // calldata → Universal Router) and LI.FI (its calldata → the Diamond, output already net of
@@ -255,7 +387,9 @@ export function SwapCard() {
   }, [quote, isWrapMode, apiExecBroken, lifiExecBroken, lifiQuote]);
   const executableVenues = (Object.keys(venueOuts) as Venue[]);
   // Auto-pick waits for Aether's full scan and handicaps extra transactions (see lib/venue.ts).
-  const bestVenue = autoVenue(quote, venueOuts);
+  const bestVenue = autoVenue(quote, venueOuts, approvalTxs);
+  // A venue's allowance is still being read: its approval count, and so the pick, may change.
+  const grantsPending = venueGrants.aether.unknown || (venueOuts.api !== undefined && venueGrants.api.unknown);
   const activeVenue: Venue = pinnedVenue && venueOuts[pinnedVenue] !== undefined ? pinnedVenue : bestVenue;
   // Fast first paint is on screen and the full scan is still running.
   const refining = Boolean(quote && !quote.final && !quote.provisional && !isWrapMode);
@@ -280,15 +414,9 @@ export function SwapCard() {
   const settling = refining || (venuesAnswering && venueWaitOverRun !== quoteRun);
   const lifiActive = activeVenue === "lifi";
   const apiWins = activeVenue === "api";
-  const useUrApprovals = usesUniversalRouter || apiWins;
-  // The API's calldata runs through the Trading API's OWN router deployment, so the Permit2
-  // spender must be that router when the API wins — not our Universal Router.
-  const approvalSpender = apiWins
-    ? UNISWAP_API_ROUTER
-    : useUrApprovals
-      ? UNIVERSAL_ROUTER
-      : AETHER_AGGREGATOR;
-  const erc20ApprovalSpender = useUrApprovals ? PERMIT2 : AETHER_AGGREGATOR;
+  // Our own Universal Router build pulls through Permit2; the diamond and the API's proxy don't.
+  const useUrApprovals = usesUniversalRouter && !apiWins;
+  const erc20ApprovalSpender = apiWins ? UNISWAP_API_ROUTER : usesUniversalRouter ? PERMIT2 : AETHER_AGGREGATOR;
 
   const { data: tokenBalance, refetch: refetchTokenBalance } = useReadContract({
     address: tokenAddress,
@@ -301,119 +429,14 @@ export function SwapCard() {
     address,
     query: { enabled: Boolean(address) && isETH },
   });
-  const {
-    data: erc20Allowance,
-    isError: erc20AllowanceFailed,
-    refetch: refetchErc20Allowance,
-  } = useReadContract({
-    address: isETH ? undefined : (tokenIn.address as `0x${string}`),
-    abi: ERC20_ABI,
-    functionName: "allowance",
-    args: isETH ? undefined : [address, erc20ApprovalSpender],
-    query: { enabled: Boolean(address) && !isETH && !isWrapMode },
-  });
-  const {
-    data: permit2Allowance,
-    isError: permit2AllowanceFailed,
-    refetch: refetchPermit2Allowance,
-  } = useReadContract({
-    address: PERMIT2,
-    abi: PERMIT2_ABI,
-    functionName: "allowance",
-    args: isETH ? undefined : [address, tokenIn.address, approvalSpender],
-    query: { enabled: Boolean(address) && !isETH && !isWrapMode && useUrApprovals },
-  });
-
-  // The API's own forwarder pulls the token with a plain `transferFrom`, so it needs a
-  // DIRECT ERC-20 allowance — a Permit2 grant does nothing for it. Read separately from
-  // `erc20Allowance` (which tracks the Permit2/Aether spender) because both can be needed
-  // at once: /swap decides which target it returns only when it answers.
-  const {
-    data: apiRouterAllowance,
-    isError: apiRouterAllowanceFailed,
-    refetch: refetchApiRouterAllowance,
-  } = useReadContract({
-    address: isETH ? undefined : (tokenIn.address as `0x${string}`),
-    abi: ERC20_ABI,
-    functionName: "allowance",
-    args: isETH ? undefined : [address, UNISWAP_API_ROUTER],
-    query: { enabled: Boolean(address) && !isETH && !isWrapMode && apiWins },
-  });
 
   const wrongNetwork = isConnected && chain?.id !== SEPOLIA_ID;
 
-  /**
-   * Which grants are still missing, as separate flags so the button and the
-   * approve handler agree on what to do next instead of re-deriving it. `unknown` = an allowance
-   * is still being read: neither "approve" nor "swap" is offered until it is known. A read that
-   * failed counts as missing, so the user can still grant it.
-   */
-  const missing = useMemo(() => {
-    const none = { erc20: false, permit2: false, apiRouter: false, unknown: false };
-    // The LI.FI flow grants its own (exact-amount) allowance to the Diamond as one of its steps.
-    if (isWrapMode || isETH || !amountIn || lifiActive || !address) return none;
-
-    let amountInWei: bigint;
-    try {
-      amountInWei = parseUnits(amountIn, tokenIn.decimals);
-    } catch {
-      return none;
-    }
-
-    let unknown = false;
-
-    let erc20 = false;
-    if (erc20Allowance === undefined) {
-      if (erc20AllowanceFailed) erc20 = true;
-      else unknown = true;
-    } else {
-      erc20 = BigInt(erc20Allowance as bigint) < amountInWei;
-    }
-
-    let permit2 = false;
-    if (useUrApprovals) {
-      if (permit2Allowance === undefined) {
-        if (permit2AllowanceFailed) permit2 = true;
-        else unknown = true;
-      } else {
-        const p2amount = Array.isArray(permit2Allowance) ? permit2Allowance[0] : permit2Allowance;
-        const p2expiration = Array.isArray(permit2Allowance) ? permit2Allowance[1] : undefined;
-        permit2 =
-          BigInt(p2amount as bigint) < amountInWei ||
-          (p2expiration !== undefined && Number(p2expiration) < Math.floor(Date.now() / 1000));
-      }
-    }
-
-    let apiRouter = false;
-    if (apiWins) {
-      if (apiRouterAllowance === undefined) {
-        if (apiRouterAllowanceFailed) apiRouter = true;
-        else unknown = true;
-      } else {
-        apiRouter = BigInt(apiRouterAllowance as bigint) < amountInWei;
-      }
-    }
-
-    return { erc20, permit2, apiRouter, unknown };
-  }, [
-    address,
-    erc20Allowance,
-    erc20AllowanceFailed,
-    permit2Allowance,
-    permit2AllowanceFailed,
-    apiRouterAllowance,
-    apiRouterAllowanceFailed,
-    amountIn,
-    isETH,
-    isWrapMode,
-    tokenIn.decimals,
-    useUrApprovals,
-    apiWins,
-    lifiActive,
-  ]);
-
-  const needsApproval = missing.erc20 || missing.permit2 || missing.apiRouter;
-  const allowanceUnknown = missing.unknown;
+  // Grants the venue that executes still needs. LI.FI grants its own exact-amount allowance to
+  // its Diamond as one of its steps.
+  const missing = lifiActive ? NO_GRANTS : apiWins ? venueGrants.api : venueGrants.aether;
+  const needsApproval = missing.erc20 || missing.permit2;
+  const allowanceUnknown = missing.unknown || grantsPending;
 
   useEffect(() => {
     setPreflightError(null);
@@ -463,69 +486,35 @@ export function SwapCard() {
     // without a manual refresh. Repeat once after a short delay in case the RPC node lags a block.
     refetchTokenBalance();
     refetchNativeBalance();
-    refetchErc20Allowance();
+    refetchAllowances();
     const timer = setTimeout(() => {
       refresh();
       refetchTokenBalance();
       refetchNativeBalance();
     }, 1200);
     return () => clearTimeout(timer);
-  }, [receiptStatus, refresh, refetchTokenBalance, refetchNativeBalance, refetchErc20Allowance]);
+  }, [receiptStatus, refresh, refetchTokenBalance, refetchNativeBalance]);
 
   useEffect(() => {
     if (pendingStatus === "success") {
+      if (approvalStep === "idle") return;
       if (approvalStep === "erc20" && useUrApprovals) {
         setApprovalStep("permit2");
         writeContract({
           address: PERMIT2,
           abi: PERMIT2_ABI,
           functionName: "approve",
-          args: [tokenIn.address, approvalSpender, MAX_UINT160, PERMIT2_EXPIRATION],
+          args: [tokenIn.address, UNIVERSAL_ROUTER, MAX_UINT160, PERMIT2_EXPIRATION],
         });
-      } else if (approvalStep === "permit2" && apiWins) {
-        // /swap can answer with the API's forwarder instead of the Universal Router, and
-        // that one pulls the token itself — grant its direct allowance in the same run so
-        // the swap isn't rejected by whichever target happens to come back.
-        setApprovalStep("api-router");
-        writeContract({
-          address: tokenIn.address as `0x${string}`,
-          abi: ERC20_ABI,
-          functionName: "approve",
-          args: [UNISWAP_API_ROUTER, BigInt(MAX_UINT256)],
-        });
-      } else if (approvalStep === "erc20") {
-        setApprovalStep("idle");
-        setTimeout(() => refetchErc20Allowance(), 1000);
-      } else if (approvalStep === "permit2") {
-        setApprovalStep("idle");
-        setTimeout(() => {
-          refetchErc20Allowance();
-          refetchPermit2Allowance();
-        }, 1000);
-      } else if (approvalStep === "api-router") {
-        setApprovalStep("idle");
-        setTimeout(() => {
-          refetchErc20Allowance();
-          refetchPermit2Allowance();
-          refetchApiRouterAllowance();
-        }, 1000);
+        return;
       }
+      setApprovalStep("idle");
+      setTimeout(() => refetchAllowances(), 1000);
     } else if (pendingStatus === "error") {
       setApprovalStep("idle");
       setSwapAfterApproval(false);
     }
-  }, [
-    pendingStatus,
-    approvalStep,
-    useUrApprovals,
-    apiWins,
-    tokenIn.address,
-    approvalSpender,
-    writeContract,
-    refetchErc20Allowance,
-    refetchPermit2Allowance,
-    refetchApiRouterAllowance,
-  ]);
+  }, [pendingStatus, approvalStep, useUrApprovals, tokenIn.address, writeContract]);
 
   const handleFlip = () => {
     setTokenIn(tokenOut);
@@ -557,18 +546,7 @@ export function SwapCard() {
         address: PERMIT2,
         abi: PERMIT2_ABI,
         functionName: "approve",
-        args: [tokenIn.address, approvalSpender, MAX_UINT160, PERMIT2_EXPIRATION],
-      });
-      return;
-    }
-
-    if (missing.apiRouter) {
-      setApprovalStep("api-router");
-      writeContract({
-        address: tokenIn.address as `0x${string}`,
-        abi: ERC20_ABI,
-        functionName: "approve",
-        args: [UNISWAP_API_ROUTER, BigInt(MAX_UINT256)],
+        args: [tokenIn.address, UNIVERSAL_ROUTER, MAX_UINT160, PERMIT2_EXPIRATION],
       });
     }
   };
@@ -665,9 +643,15 @@ export function SwapCard() {
           swapper: address,
         });
         // An explicit pick is honoured as long as the API still quotes (as LI.FI's is); an
-        // automatic one must still beat the aggregator same-instant.
-        const apiPaysMore = Boolean(freshApi) && BigInt(freshApi!.amountOut) > BigInt(quote.totalAmountOut);
-        if (freshApi && (apiPaysMore || pinnedVenue === "api")) {
+        // automatic one must still win same-instant, after the same approval handicap that picked
+        // it: an approval already granted to the API's proxy isn't thrown away for a gain that
+        // doesn't cover the approval Aether would need.
+        const aetherOut = BigInt(quote.totalAmountOut);
+        const apiPaysMore = Boolean(freshApi) && BigInt(freshApi!.amountOut) > aetherOut;
+        const apiStillWins =
+          Boolean(freshApi) &&
+          handicapped(BigInt(freshApi!.amountOut), approvalTxs.api ?? 0) > handicapped(aetherOut, approvalTxs.aether ?? 0);
+        if (freshApi && (apiStillWins || pinnedVenue === "api")) {
           apiTx = await fetchUniswapApiSwap(freshApi.raw);
           // Real preflight from the user's account — reverts surface here instead of on-chain.
           await publicClient?.call({
@@ -679,7 +663,9 @@ export function SwapCard() {
           setAutoSlipNote(
             apiPaysMore
               ? `The Uniswap API route pays more right now (${freshApi.amountOutFormatted} ${tokenOut.symbol}), so the swap was sent through it.`
-              : `Sent through the Uniswap API as selected (${freshApi.amountOutFormatted} ${tokenOut.symbol}).`,
+              : pinnedVenue === "api"
+                ? `Sent through the Uniswap API as selected (${freshApi.amountOutFormatted} ${tokenOut.symbol}).`
+                : `Sent through the Uniswap API (${freshApi.amountOutFormatted} ${tokenOut.symbol}): Aether pays slightly more but needs an approval first.`,
           );
         } else if (freshApi) {
           // Move the selection to the aggregator: left on the API, the next click re-runs this same
@@ -697,7 +683,7 @@ export function SwapCard() {
         console.warn("API execution path failed, falling back to aggregator:", error);
         setApiExecBroken(true);
         if (!isETH && !usesUniversalRouter) {
-          // Approvals were pointed at Permit2/UR for the API path; the aggregator needs its own
+          // The API path's approval went to its proxy router; the aggregator needs its own
           // allowance. If it's missing, the approve button (now targeting Aether) must run first.
           const aetherAllowance = await publicClient
             ?.readContract({
@@ -1022,9 +1008,8 @@ export function SwapCard() {
       }
       // Auto-selected LI.FI must still win same-instant, after the same extra-transaction handicap
       // that picked it; an explicit pick is honoured as long as LI.FI still quotes.
-      const aetherOut = BigInt(quote.totalAmountOut);
-      const handicap = BigInt(lifiExtraTxs(fresh)) * EXTRA_TX_PENALTY_BPS;
-      if (pinnedVenue !== "lifi" && (BigInt(fresh.amountOut) * (10000n - handicap)) / 10000n <= aetherOut) {
+      const aetherScore = handicapped(BigInt(quote.totalAmountOut), approvalTxs.aether ?? 0);
+      if (pinnedVenue !== "lifi" && handicapped(BigInt(fresh.amountOut), lifiExtraTxs(fresh)) <= aetherScore) {
         // Same as the API path: select Aether, or the next click lands back here.
         setPinnedVenue("aether");
         setPriceMovedNote(
@@ -1171,11 +1156,9 @@ export function SwapCard() {
   // The grants are done and the swap is about to go out on its own.
   const startingSwap = swapAfterApproval && !isApproving;
 
-  // Aether needs one grant, the Universal Router two, and the API path a third for
-  // the forwarder's direct allowance.
-  const approvalTotal = apiWins ? 3 : useUrApprovals ? 2 : 1;
-  const approvalIndex =
-    approvalStep === "erc20" ? 1 : approvalStep === "permit2" ? 2 : 3;
+  // The diamond and the API's proxy need one grant each, our Universal Router build two.
+  const approvalTotal = useUrApprovals ? 2 : 1;
+  const approvalIndex = approvalStep === "permit2" ? 2 : 1;
 
   const balanceFormatted = useMemo(() => {
     if (!address) return null;
@@ -1216,15 +1199,16 @@ export function SwapCard() {
 
   const approvalLabel = useMemo(() => {
     if (isETH || isWrapMode) return null;
-    if (!usesUniversalRouter && erc20Allowance !== undefined) {
-      const val = Number(erc20Allowance as bigint) / 10 ** tokenIn.decimals;
+    const label = (amount: bigint) => {
+      const val = Number(amount) / 10 ** tokenIn.decimals;
       return val > 1_000_000 ? "Unlimited" : `${val.toFixed(2)} ${tokenIn.symbol}`;
-    }
+    };
+    if (apiWins) return apiRouterAllowance === undefined ? null : label(apiRouterAllowance as bigint);
+    if (!usesUniversalRouter) return aetherAllowance === undefined ? null : label(aetherAllowance as bigint);
     if (!permit2Allowance) return null;
     const [p2amount] = permit2Allowance as [bigint, number, number];
-    const val = Number(p2amount) / 10 ** tokenIn.decimals;
-    return val > 1_000_000 ? "Unlimited" : `${val.toFixed(2)} ${tokenIn.symbol}`;
-  }, [permit2Allowance, erc20Allowance, isETH, isWrapMode, tokenIn, usesUniversalRouter]);
+    return label(p2amount);
+  }, [permit2Allowance, aetherAllowance, apiRouterAllowance, apiWins, isETH, isWrapMode, tokenIn, usesUniversalRouter]);
 
   const insufficientBalance = useMemo(() => {
     if (!isConnected || !amountIn || balanceFormatted === null) return false;
@@ -1286,9 +1270,7 @@ export function SwapCard() {
   // as enough, the swap goes out on its own. The node can lag a block behind the receipt, so the
   // allowance is re-read a few times before giving up.
   const recheckAllowances = useEffectEvent(() => {
-    refetchErc20Allowance();
-    if (useUrApprovals) refetchPermit2Allowance();
-    if (apiWins) refetchApiRouterAllowance();
+    refetchAllowances();
     setAllowanceRechecks((count) => count + 1);
   });
   const sendSwapAfterApproval = useEffectEvent(() => {
@@ -1695,8 +1677,10 @@ export function SwapCard() {
           quoteLoading={quoteLoading || refining}
           amountIn={amountIn}
           activeVenue={activeVenue}
+          autoVenue={bestVenue}
           pinnedVenue={pinnedVenue && venueOuts[pinnedVenue] !== undefined ? pinnedVenue : null}
           executableVenues={executableVenues}
+          approvalTxs={approvalTxs}
           onSelectVenue={(venue) => {
             setPinnedVenue(venue);
             setPreflightError(null);

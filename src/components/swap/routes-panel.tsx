@@ -2,7 +2,7 @@
 
 import { RouteDisplay, pathRows } from "@/components/swap/route-display";
 import { formatAmount } from "@/lib/format";
-import { lifiExtraTxs } from "@/lib/venue";
+import { venueExtraTxs, type VenueExtraTxs } from "@/lib/venue";
 import type { LifiQuote, Quote, Token, Venue } from "@/swap/types";
 
 type Card = {
@@ -25,7 +25,11 @@ const LIFI_STEP_NAMES = (lifi: Extract<LifiQuote, { amountOut: string }>) => {
   return steps.length === 1 ? "1 transaction" : `${steps.length} transactions: ${steps.join(", ").toLowerCase()}`;
 };
 
-function buildCards(quote: Quote): Card[] {
+// Aether and the Uniswap API swap in one transaction, after any approval still missing.
+const APPROVE_THEN_SWAP = (approvals: number) =>
+  approvals === 0 ? "1 transaction" : `${approvals + 1} transactions: ${"approve, ".repeat(approvals)}swap`;
+
+function buildCards(quote: Quote, approvalTxs: VenueExtraTxs): Card[] {
   const cards: Card[] = [];
   const paths = pathRows(quote.routes).length;
   const shares = new Set(
@@ -46,7 +50,7 @@ function buildCards(quote: Quote): Card[] {
     amountOut: BigInt(quote.totalAmountOut),
     amountOutFormatted: quote.amountOutFormatted,
     fee: quote.aetherFeeBps ? `Fee ${(quote.aetherFeeBps / 100).toFixed(2)}%` : "No fee",
-    steps: "1 transaction",
+    steps: APPROVE_THEN_SWAP(approvalTxs.aether ?? 0),
   });
 
   if (quote.apiQuote?.amountOut) {
@@ -57,7 +61,7 @@ function buildCards(quote: Quote): Card[] {
       amountOut: BigInt(quote.apiQuote.amountOut),
       amountOutFormatted: quote.apiQuote.amountOutFormatted,
       fee: "No fee",
-      steps: "1 transaction",
+      steps: APPROVE_THEN_SWAP(approvalTxs.api ?? 0),
     });
   }
 
@@ -101,8 +105,10 @@ export function RoutesPanel({
   quoteLoading,
   amountIn,
   activeVenue,
+  autoVenue,
   pinnedVenue,
   executableVenues,
+  approvalTxs,
   onSelectVenue,
 }: {
   quote: Quote | null;
@@ -111,14 +117,21 @@ export function RoutesPanel({
   quoteLoading: boolean;
   amountIn: string;
   activeVenue: Venue;
+  /** The venue picked automatically, which is not always the best return (extra transactions). */
+  autoVenue: Venue;
   /** The user's explicit pick, or null while the selection follows the best route. */
   pinnedVenue: Venue | null;
   /** Venues that can execute right now (e.g. a venue whose execution just failed is left out). */
   executableVenues: Venue[];
+  /** Approvals Aether and the Uniswap API still need before their swap. */
+  approvalTxs: VenueExtraTxs;
   onSelectVenue: (venue: Venue | null) => void;
 }) {
   const ready = Boolean(quote && !quote.provisional);
-  const cards = ready && quote ? buildCards(quote) : [];
+  // How many more transactions one venue needs than another: why the best price may not be picked.
+  const moreTxs = (than: Card, card: Card) =>
+    venueExtraTxs(than.venue, quote, approvalTxs) - venueExtraTxs(card.venue, quote, approvalTxs);
+  const cards = ready && quote ? buildCards(quote, approvalTxs) : [];
   const best = cards.find((card) => executableVenues.includes(card.venue)) ?? cards[0];
   const lifiMissing = ready && quote?.lifiQuote?.unavailable ? quote.lifiQuote : null;
   const lifiPending = ready && quote && quote.lifiQuote == null;
@@ -170,7 +183,7 @@ export function RoutesPanel({
                   aria-checked={selected}
                   aria-label={`${card.name}: ${formatAmount(Number(card.amountOutFormatted))} ${tokenOut.symbol}${isBest ? ", best return" : ""}`}
                   disabled={!executable}
-                  onClick={() => onSelectVenue(isBest ? null : card.venue)}
+                  onClick={() => onSelectVenue(card.venue === autoVenue ? null : card.venue)}
                   className="block w-full p-3 text-left disabled:cursor-not-allowed"
                 >
                   <div className="mb-1.5 flex items-center gap-2">
@@ -200,9 +213,10 @@ export function RoutesPanel({
                   <p className="mt-1 text-[13px] text-ink-2">
                     {card.detail} · {card.fee} · {card.steps}
                   </p>
-                  {selected && !isBest && !pinnedVenue && quote.final && best?.venue === "lifi" ? (
+                  {selected && !isBest && !pinnedVenue && quote.final && best && moreTxs(best, card) > 0 ? (
                     <p className="mt-1.5 text-[13px] leading-relaxed text-ink-2">
-                      LI.FI pays {pctAhead(best.amountOut, card.amountOut)} more but needs {lifiExtraTxs(quote.lifiQuote)} more transactions.
+                      {best.name} pays {pctAhead(best.amountOut, card.amountOut)} more but needs {moreTxs(best, card)} more{" "}
+                      {moreTxs(best, card) === 1 ? "transaction" : "transactions"}.
                     </p>
                   ) : null}
                 </button>

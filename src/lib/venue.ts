@@ -3,13 +3,26 @@ import type { LifiQuote, Quote, Venue } from "@/swap/types";
 const NATIVE = "0x0000000000000000000000000000000000000000";
 
 /**
- * Auto-selection handicap per extra on-chain transaction a venue needs beyond Aether's single
- * execute(). Each one is another wallet prompt, another ~12s block wait and more gas — LI.FI on
- * Sepolia with native ETH in is wrap → approve → swap, three prompts for what Aether does in one.
- * A route must beat Aether by more than this per extra transaction to be picked automatically;
- * the user can still pick it by hand.
+ * Auto-selection handicap per on-chain transaction a venue needs before its swap: a missing
+ * approval, or LI.FI's wrap and unwrap. Each one is another wallet prompt, another ~12s block wait
+ * and more gas — LI.FI on Sepolia with native ETH in is wrap → approve → swap, three prompts for
+ * what Aether does in one. A route must beat another by more than this per extra transaction to be
+ * picked automatically; the user can still pick it by hand.
  */
 export const EXTRA_TX_PENALTY_BPS = 50n;
+
+/** Transactions a venue still needs before its swap that the quote can't know: missing approvals. */
+export type VenueExtraTxs = Partial<Record<Venue, number>>;
+
+/** What a venue's output is worth to the auto-pick after its extra transactions. */
+export function handicapped(out: bigint, extraTxs: number): bigint {
+  return (out * (10_000n - BigInt(extraTxs) * EXTRA_TX_PENALTY_BPS)) / 10_000n;
+}
+
+/** Every transaction a venue needs before its swap: the caller's count plus LI.FI's own steps. */
+export function venueExtraTxs(venue: Venue, quote: Quote | null, extraTxs: VenueExtraTxs): number {
+  return (extraTxs[venue] ?? 0) + (venue === "lifi" ? lifiExtraTxs(quote?.lifiQuote) : 0);
+}
 
 type LiveLifi = Extract<LifiQuote, { amountOut: string }>;
 
@@ -28,16 +41,19 @@ export function lifiExtraTxs(lifi: LifiQuote | null | undefined): number {
  * Venue that executes when the user hasn't picked one: the best output after the extra-transaction
  * handicap — but only once Aether's FULL scan has landed. Before that the Aether number on screen is
  * the fast first paint (routinely well below its final split), so any external quote would "win"
- * against a number that is about to be replaced.
+ * against a number that is about to be replaced. Approvals already granted cost nothing, so a venue
+ * whose approval is in place keeps the trade unless another pays enough more to cover a new one.
  */
-export function autoVenue(quote: Quote | null, outs: Partial<Record<Venue, bigint>>): Venue {
+export function autoVenue(
+  quote: Quote | null,
+  outs: Partial<Record<Venue, bigint>>,
+  extraTxs: VenueExtraTxs = {},
+): Venue {
   if (!quote?.final) return "aether";
-  const penalty = (venue: Venue) =>
-    venue === "lifi" ? BigInt(lifiExtraTxs(quote.lifiQuote)) * EXTRA_TX_PENALTY_BPS : 0n;
   let best: Venue = "aether";
   let bestScore = -1n;
   for (const [venue, out] of Object.entries(outs) as [Venue, bigint][]) {
-    const score = (out * (10_000n - penalty(venue))) / 10_000n;
+    const score = handicapped(out, venueExtraTxs(venue, quote, extraTxs));
     if (score > bestScore) {
       best = venue;
       bestScore = score;
