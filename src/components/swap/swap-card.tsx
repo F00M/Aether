@@ -1,7 +1,8 @@
 "use client";
 
 import { useConnectModal } from "@rainbow-me/rainbowkit";
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { encodeFunctionData, formatUnits, parseUnits } from "viem";
 import {
   useAccount,
@@ -24,6 +25,8 @@ import {
   UNISWAP_API_ROUTER,
   isEthWethPair,
   invalidateQuoteCache,
+  deadPoolIds,
+  rememberRouteFailures,
   withDeadRouteKeys,
 } from "@/hooks/useQuote";
 import {
@@ -45,7 +48,7 @@ import { fetchLifiQuote, LIFI_DIAMOND } from "@/swap/lifi";
 import { findRoutes } from "@/swap/pathRouter";
 import { invalidatePoolStates } from "@/swap/poolState";
 import { fetchUniswapApiQuote, fetchUniswapApiSwap } from "@/swap/quoteEngine";
-import type { Quote, Route, Token, Venue } from "@/swap/types";
+import type { LifiQuote, Quote, Route, Token, Venue } from "@/swap/types";
 
 const SEPOLIA_ID = 11155111;
 const NATIVE = "0x0000000000000000000000000000000000000000";
@@ -59,9 +62,6 @@ const SEVERE_IMPACT_PCT = 15;
 // Fly (LI.FI's Sepolia swap tool) only accepts calldata its backend signed recently. When a wrap
 // or approval ran first, the quote is re-fetched if it's older than this before the swap is sent.
 const LIFI_CALLDATA_MAX_AGE_MS = 25_000;
-// A re-fetched LI.FI quote that pays less than this share of the one the user clicked stops the
-// flow instead of silently executing a worse number.
-const LIFI_REQUOTE_MIN_BPS = 9900n;
 // Re-reads of the allowance after the last approval confirmed, 1.5 s apart, before "Approve & Swap"
 // stops waiting for it.
 const MAX_ALLOWANCE_RECHECKS = 4;
@@ -69,6 +69,9 @@ const MAX_ALLOWANCE_RECHECKS = 4;
 // up on its own after 12 s per attempt; this keeps a venue that never answers from holding the
 // swap forever.
 const VENUE_WAIT_MS = 15_000;
+// The From balance is re-read about once per Sepolia block, so a change made elsewhere (another
+// tab, a wallet) or a read that hit a node a block behind corrects itself.
+const BALANCE_REFRESH_MS = 12_000;
 const NO_GRANTS = { missing: false, unknown: false };
 
 function isUserRejection(error: unknown): boolean {
@@ -117,7 +120,7 @@ function useAmountFontSize<T extends HTMLElement>(text: string) {
 }
 
 export function SwapCard() {
-  const { address, isConnected, chain } = useAccount();
+  const { address, isConnected, isReconnecting, chain } = useAccount();
   const publicClient = usePublicClient();
   const { openConnectModal } = useConnectModal();
 
@@ -153,6 +156,7 @@ export function SwapCard() {
   // The user's explicit route pick from the routes panel; null = follow the best route.
   const [pinnedVenue, setPinnedVenue] = useState<Venue | null>(null);
   const [execSteps, setExecSteps] = useState<ExecStep[] | null>(null);
+  const keepFinishedSteps = useRef(false);
   const [isExecutingLifi, setIsExecutingLifi] = useState(false);
   // The user's explicit yes to a swap whose price impact is severe. Per pair+amount, like the rest.
   const [impactAccepted, setImpactAccepted] = useState(false);
@@ -349,21 +353,81 @@ export function SwapCard() {
   // The route the button would send is not settled yet: the swap waits for the final answer
   // instead of going out on a number that is about to change venue or amount.
   const settling = refining || (venuesAnswering && venueWaitOverRun !== quoteRun);
+  // The quote on screen answers an earlier amount: the field changed and the new quote is still in
+  // the typing debounce or on its way. Its routes carry the old amount, so it is shown but never sent.
+  const quoteForOtherAmount = Boolean(quote?.amountIn !== undefined && amountIn && quote.amountIn !== amountIn);
+  // An amount with no quote yet is one on its way, from the first render on: the loading flag only
+  // turns on once the quote hook's effect has run, 300 ms after the last keystroke.
+  const awaitingQuote =
+    quoteLoading || quoteForOtherAmount || (!quote && !quoteError && Number.parseFloat(amountIn) > 0);
   const lifiActive = activeVenue === "lifi";
   const apiWins = activeVenue === "api";
+
+  // What the wallet receives on the venue that will execute — the output field, rate and minimum
+  // follow the selection so the number on screen is never another venue's. Amounts come from the
+  // raw totals: the 6-decimal strings dropped digits from small outputs.
+  const activeOut = useMemo(() => {
+    if (!quote) return null;
+    // The quote's own amount: while a new amount is being quoted, the previous quote is still on
+    // screen, and dividing its output by the new input showed a rate that never existed.
+    const amountInNum = parseFloat(quote.amountIn ?? amountIn);
+    const fromRaw = (raw: string) => Number(formatUnits(BigInt(raw), tokenOut.decimals));
+    const rateOf = (out: number) => (amountInNum > 0 ? out / amountInNum : 0);
+    if (lifiActive && lifiQuote) {
+      const out = fromRaw(lifiQuote.amountOut);
+      return { formatted: lifiQuote.amountOutFormatted, out, min: fromRaw(lifiQuote.amountOutMin), rate: rateOf(out), via: "LI.FI" };
+    }
+    if (apiWins && quote.apiQuote) {
+      const out = fromRaw(quote.apiQuote.amountOut);
+      return { formatted: quote.apiQuote.amountOutFormatted, out, min: out * (1 - parseFloat(activeSlippage) / 100), rate: rateOf(out), via: "Uniswap" };
+    }
+    const out = fromRaw(quote.totalAmountOut);
+    return { formatted: quote.amountOutFormatted, out, min: parseFloat(quote.minOutFormatted), rate: rateOf(out), via: isWrapMode ? null : "Aether" };
+  }, [quote, lifiActive, lifiQuote, apiWins, amountIn, tokenOut.decimals, isWrapMode]);
+
+  // Price impact of the venue that executes, as a fraction; null when there is no figure for it.
+  // Aether measures its own routes against their pools' current price, bounded by what the output
+  // sells back for. LI.FI and the Uniswap API report none, so theirs is read against
+  // the same reference: what Aether's routes would pay with no impact. A venue paying more than that
+  // reference gets no figure: its pools are ones the reference doesn't cover.
+  const priceImpact = useMemo(() => {
+    if (!quote || quote.provisional || isWrapMode || !activeOut) return null;
+    if (activeVenue === "aether") return quote.impactMeasured || quote.priceImpact > 0 ? quote.priceImpact : null;
+    if (!quote.spotAmountOut) return null;
+    // LI.FI's own fee is shown on its own row; pool fees are already in the reference.
+    const paid = lifiActive && lifiQuote ? activeOut.out / (1 - lifiQuote.feePct) : activeOut.out;
+    const impact = 1 - paid / quote.spotAmountOut;
+    return impact > 0 ? impact : null;
+  }, [quote, isWrapMode, activeOut, activeVenue, lifiActive, lifiQuote]);
+  const impactPct = priceImpact === null ? 0 : priceImpact * 100;
+  const impactText = priceImpact === null ? null : impactPct < 0.01 ? "<0.01%" : `-${impactPct.toFixed(2)}%`;
   const erc20ApprovalSpender = apiWins ? UNISWAP_API_ROUTER : AETHER_AGGREGATOR;
 
-  const { data: tokenBalance, refetch: refetchTokenBalance } = useReadContract({
+  const { data: tokenBalance } = useReadContract({
     address: tokenAddress,
     abi: ERC20_ABI,
     functionName: "balanceOf",
     args: [address ?? "0x0000000000000000000000000000000000000000"],
-    query: { enabled: Boolean(address) && !isETH },
+    query: { enabled: Boolean(address) && !isETH, refetchInterval: BALANCE_REFRESH_MS },
   });
-  const { data: nativeBalance, refetch: refetchNativeBalance } = useBalance({
+  const { data: nativeBalance } = useBalance({
     address,
-    query: { enabled: Boolean(address) && isETH },
+    query: { enabled: Boolean(address) && isETH, refetchInterval: BALANCE_REFRESH_MS },
   });
+
+  // Re-reads every balance held for the wallet, not only the From one. A swap also changes the
+  // token received, whose read was last taken before the swap; without this, flipping within the
+  // 30 s stale time showed that old number (0 for a token the wallet didn't hold yet). Balances not
+  // on screen are dropped rather than kept, so one that comes back shows "…" while it loads
+  // instead of the number from before the swap.
+  const queryClient = useQueryClient();
+  const refetchBalances = useCallback(() => {
+    const predicate = ({ queryKey }: { queryKey: readonly unknown[] }) =>
+      queryKey[0] === "balance" ||
+      (queryKey[0] === "readContract" && (queryKey[1] as { functionName?: string } | undefined)?.functionName === "balanceOf");
+    queryClient.removeQueries({ predicate, type: "inactive" });
+    void queryClient.invalidateQueries({ predicate });
+  }, [queryClient]);
 
   const wrongNetwork = isConnected && chain?.id !== SEPOLIA_ID;
 
@@ -384,7 +448,11 @@ export function SwapCard() {
     setApiExecBroken(false);
     setLifiExecBroken(false);
     setPinnedVenue(null);
-    setExecSteps(null);
+    // A finished step list stays when the form empties itself after the swap, as a record of it:
+    // taking it away then moved everything under it with nothing pressed (a layout shift). It goes
+    // with the next amount or token the user picks.
+    if (keepFinishedSteps.current) keepFinishedSteps.current = false;
+    else setExecSteps(null);
     setImpactAccepted(false);
     setSwapAfterApproval(false);
   }, [tokenIn.address, tokenOut.address, amountIn]);
@@ -419,16 +487,14 @@ export function SwapCard() {
     invalidateQuoteCache();
     // Refresh balances + allowance the moment the swap confirms so the displayed balance updates
     // without a manual refresh. Repeat once after a short delay in case the RPC node lags a block.
-    refetchTokenBalance();
-    refetchNativeBalance();
+    refetchBalances();
     refetchAllowances();
     const timer = setTimeout(() => {
       refresh();
-      refetchTokenBalance();
-      refetchNativeBalance();
+      refetchBalances();
     }, 1200);
     return () => clearTimeout(timer);
-  }, [receiptStatus, refresh, refetchTokenBalance, refetchNativeBalance]);
+  }, [receiptStatus, refresh, refetchBalances]);
 
   // After a confirmed swap the form starts empty again, as on Uniswap, so the next click can't
   // resend the same amount by accident. It waits for LI.FI's last step (the unwrap) to finish,
@@ -443,8 +509,10 @@ export function SwapCard() {
     if (receiptStatus !== "success" || !sent || sent.hash !== txHash || sent.cleared) return;
     if (execSteps?.some((step) => step.status !== "done")) return;
     sent.cleared = true;
-    setAmountIn((current) => (current === sent.amount ? "" : current));
-  }, [receiptStatus, txHash, execSteps]);
+    if (amountIn !== sent.amount) return;
+    keepFinishedSteps.current = true;
+    setAmountIn("");
+  }, [receiptStatus, txHash, execSteps, amountIn]);
 
   useEffect(() => {
     if (pendingStatus === "success") {
@@ -707,7 +775,10 @@ export function SwapCard() {
             quote.routes.some((route) => route.type?.startsWith("mixed"));
           fresh = await findRoutes(tokenIn, tokenOut, totalAmountIn.toString(), {
             blockedRouteKeys: withDeadRouteKeys(tokenIn, tokenOut, blockedRouteKeys),
+            blockedPools: deadPoolIds(tokenIn, tokenOut),
             enableMixed,
+            // Only the amounts count here; the price impact shown stays the quote's.
+            resaleCheck: false,
           });
         } catch {
           fresh = null;
@@ -746,7 +817,7 @@ export function SwapCard() {
           const maxSlip = (
             parseFloat(activeSlippage) + Number(minOutLadder[minOutLadder.length - 1]) / 100
           ).toString();
-          let failing: { key: string }[] = [];
+          let failing: { key: string; label?: string; reason?: string }[] = [];
           try {
             failing = await classifyFailingRoutes({
               publicClient,
@@ -762,7 +833,12 @@ export function SwapCard() {
           } catch {
             failing = [];
           }
+          // Which routes, and why: a re-click asked for here is the one thing this flow tries to avoid.
+          if (failing.length) console.warn("Routes that cannot execute at click time:", failing);
           if (failing.length && failing.length < fresh.routes.length) {
+            // The pools only the dead routes used go too, or the rebuilt quote finds another path
+            // through the same pool.
+            rememberRouteFailures(tokenIn, tokenOut, fresh.routes, failing.map((f) => f.key));
             setBlockedRouteKeys((prev) => [...new Set([...prev, ...failing.map((f) => f.key)])]);
             setPriceMovedNote(
               `${failing.length} route cannot execute in the current pool state. The quote was rebuilt without it and your full ${tokenIn.symbol} is still allocated across the routes that work. Check the new number, then press Swap again.`,
@@ -775,9 +851,10 @@ export function SwapCard() {
         const honestFresh = BigInt(measured.result ?? 0n);
         if (honestFresh * 10000n < displayedTotal * 9900n) {
           // The real payout moved below the number on screen — never execute silently worse.
-          const freshOutNum = (Number(honestFresh) / 10 ** tokenOut.decimals).toFixed(6);
+          const shown = formatAmount(Number(formatUnits(displayedTotal, tokenOut.decimals)));
+          const now = formatAmount(Number(formatUnits(honestFresh, tokenOut.decimals)));
           setPriceMovedNote(
-            `Pool prices moved: ${quote.amountOutFormatted} ${tokenOut.symbol} is no longer available (now ~${freshOutNum}). The quote was updated — check the new price, then press Swap again.`,
+            `Pool prices moved: ${shown} ${tokenOut.symbol} is no longer available (now about ${now}). The quote was updated — check the new price, then press Swap again.`,
           );
           refresh({ keepCache: true });
           return;
@@ -844,6 +921,29 @@ export function SwapCard() {
 
     const amountInWei = parseUnits(amountIn, tokenIn.decimals);
     let steps: ExecStep[] = [];
+    const planSteps = (route: Extract<LifiQuote, { amountOut: string }>, needsApprove: boolean): ExecStep[] => {
+      const spendSymbol = route.wrapInput ? "WETH" : tokenIn.symbol;
+      return [
+        ...(route.wrapInput
+          ? [{ id: "wrap" as const, label: `Wrap ${amountIn} ETH → WETH`, status: "pending" as const }]
+          : []),
+        ...(needsApprove
+          ? [{ id: "approve" as const, label: `Approve ${amountIn} ${spendSymbol} for LI.FI`, status: "pending" as const }]
+          : []),
+        { id: "swap", label: `Swap ${spendSymbol} → ${route.unwrapOutput ? "WETH" : tokenOut.symbol} via LI.FI · ${route.tool}`, status: "pending" },
+        ...(route.unwrapOutput
+          ? [{ id: "unwrap" as const, label: "Unwrap WETH → ETH", status: "pending" as const }]
+          : []),
+      ];
+    };
+    // The list is up with the click, from the quote on screen (its approval read as needed: LI.FI
+    // is approved the exact amount each time). Set when the fresh quote landed, 1–2s later, it moved
+    // everything under it then; now the fresh quote and the allowance only correct it.
+    const stopBeforeSending = () => setExecSteps(null);
+    if (lifiQuote) {
+      steps = planSteps(lifiQuote, lifiQuote.fromToken.toLowerCase() !== NATIVE);
+      setExecSteps(steps);
+    }
     const setStep = (id: ExecStep["id"], patch: Partial<ExecStep>) => {
       steps = steps.map((step) => (step.id === id ? { ...step, ...patch } : step));
       setExecSteps(steps);
@@ -853,19 +953,32 @@ export function SwapCard() {
       if (receipt.status !== "success") throw new Error(`${what} reverted on-chain`);
     };
     let wrapped = false;
+    const fetchFresh = (slippage: string) =>
+      fetchLifiQuote({ tokenIn, tokenOut, amountRaw: amountInWei.toString(), slippage, fromAddress: address });
+    const outText = (raw: string) => `${formatAmount(Number(formatUnits(BigInt(raw), tokenOut.decimals)))} ${tokenOut.symbol}`;
+    // The minimum on screen when Swap was pressed. LI.FI's calldata carries its own minimum, from
+    // whatever it quotes at click time, and one below this let a swap pay out under the "Min
+    // received" the user saw. A fresh quote with a lower minimum is asked again with the slippage
+    // that brings it back up, as long as LI.FI still pays above it; null when it doesn't.
+    const shownMin = lifiQuote ? BigInt(lifiQuote.amountOutMin) : 0n;
+    const holdShownMin = async (candidate: Extract<LifiQuote, { amountOut: string }>) => {
+      if (BigInt(candidate.amountOutMin) >= shownMin) return candidate;
+      const out = BigInt(candidate.amountOut);
+      if (out <= shownMin) return null;
+      // Rounded down, so LI.FI's own rounding can't land a unit under the minimum.
+      const slippagePct = Math.floor((Number(out - shownMin) / Number(out)) * 1e6) / 1e4;
+      const tighter = await fetchFresh(String(slippagePct));
+      return !tighter.unavailable && BigInt(tighter.amountOutMin) >= shownMin ? tighter : null;
+    };
 
     setIsExecutingLifi(true);
     try {
+      // "Checking route…" stays up until the step list is set: between the two, the button showed
+      // "Swapping…" for a moment before anything was sent.
       setIsPreflighting(true);
-      let fresh = await fetchLifiQuote({
-        tokenIn,
-        tokenOut,
-        amountRaw: amountInWei.toString(),
-        slippage: activeSlippage,
-        fromAddress: address,
-      });
-      setIsPreflighting(false);
+      let fresh = await fetchFresh(activeSlippage);
       if (fresh.unavailable) {
+        stopBeforeSending();
         setLifiExecBroken(true);
         setPriceMovedNote(`LI.FI no longer has a route for this trade (${fresh.reason}). The next best route is selected — press Swap again.`);
         return;
@@ -875,6 +988,7 @@ export function SwapCard() {
       const aetherScore = handicapped(BigInt(quote.totalAmountOut), approvalTxs.aether ?? 0);
       if (pinnedVenue !== "lifi" && handicapped(BigInt(fresh.amountOut), lifiExtraTxs(fresh)) <= aetherScore) {
         // Same as the API path: select Aether, or the next click lands back here.
+        stopBeforeSending();
         setPinnedVenue("aether");
         setPriceMovedNote(
           "Re-checked at click time: Aether now matches or beats LI.FI. The quote is back in sync — press Swap again to execute through Aether.",
@@ -882,6 +996,16 @@ export function SwapCard() {
         refresh({ keepCache: true });
         return;
       }
+      const held = await holdShownMin(fresh);
+      if (!held) {
+        stopBeforeSending();
+        setPriceMovedNote(
+          `LI.FI's price moved below the minimum shown (now about ${outText(fresh.amountOut)}). The quote was updated — check the new price, then press Swap again.`,
+        );
+        refresh({ keepCache: true });
+        return;
+      }
+      fresh = held;
 
       const fromToken = fresh.fromToken as `0x${string}`;
       let needsApprove = false;
@@ -895,20 +1019,9 @@ export function SwapCard() {
         // A wrap is about to create the balance, so allowance is the only thing to check here.
         needsApprove = allowance < amountInWei;
       }
-      const spendSymbol = fresh.wrapInput ? "WETH" : tokenIn.symbol;
-      steps = [
-        ...(fresh.wrapInput
-          ? [{ id: "wrap" as const, label: `Wrap ${amountIn} ETH → WETH`, status: "pending" as const }]
-          : []),
-        ...(needsApprove
-          ? [{ id: "approve" as const, label: `Approve ${amountIn} ${spendSymbol} for LI.FI`, status: "pending" as const }]
-          : []),
-        { id: "swap", label: `Swap ${spendSymbol} → ${fresh.unwrapOutput ? "WETH" : tokenOut.symbol} via LI.FI · ${fresh.tool}`, status: "pending" },
-        ...(fresh.unwrapOutput
-          ? [{ id: "unwrap" as const, label: "Unwrap WETH → ETH", status: "pending" as const }]
-          : []),
-      ];
+      steps = planSteps(fresh, needsApprove);
       setExecSteps(steps);
+      setIsPreflighting(false);
 
       if (fresh.wrapInput) {
         setStep("wrap", { status: "active" });
@@ -936,20 +1049,23 @@ export function SwapCard() {
 
       setStep("swap", { status: "active" });
       if (Date.now() - fresh.at > LIFI_CALLDATA_MAX_AGE_MS) {
-        const again = await fetchLifiQuote({
-          tokenIn,
-          tokenOut,
-          amountRaw: amountInWei.toString(),
-          slippage: activeSlippage,
-          fromAddress: address,
-        });
+        const again = await fetchFresh(activeSlippage);
         if (again.unavailable) throw new Error(`LI.FI stopped quoting (${again.reason})`);
-        if (BigInt(again.amountOut) * 10000n < BigInt(fresh.amountOut) * LIFI_REQUOTE_MIN_BPS) {
-          throw new Error(
-            `the LI.FI price dropped to ${again.amountOutFormatted} ${tokenOut.symbol} (was ${fresh.amountOutFormatted})`,
+        const heldAgain = await holdShownMin(again);
+        if (!heldAgain) {
+          // What ran first (wrap, approval) is done and stays done; only the swap was held back.
+          setExecSteps(null);
+          setPriceMovedNote(
+            `LI.FI's price moved below the minimum shown (now about ${outText(again.amountOut)}), so the swap was not sent.${
+              wrapped
+                ? " Your ETH is now WETH: swap WETH → ETH to unwrap it."
+                : " The quote was updated — check the new price, then press Swap again."
+            }`,
           );
+          refresh({ keepCache: true });
+          return;
         }
-        fresh = again;
+        fresh = heldAgain;
       }
       const tx = fresh.transactionRequest;
       const readWeth = () =>
@@ -993,6 +1109,8 @@ export function SwapCard() {
         setPreflightError(`Rejected in the wallet.${wrappedNote}`);
       } else {
         if (active) setStep(active.id, { status: "error" });
+        // Failed before any step began: the list set at the click goes, and the notice tells it.
+        else if (!steps.some((step) => step.status === "done")) setExecSteps(null);
         const err = error as { shortMessage?: string; message?: string };
         const reason = isUserRejection(error) ? "Rejected in the wallet" : err?.shortMessage || err?.message || "The swap failed";
         setPreflightError(`${reason.replace(/\.$/, "")}.${wrappedNote}`);
@@ -1001,13 +1119,12 @@ export function SwapCard() {
     } finally {
       setIsPreflighting(false);
       setIsExecutingLifi(false);
-      refetchTokenBalance();
-      refetchNativeBalance();
+      refetchBalances();
     }
   };
 
   const handleSwapOrApprove = () => {
-    if (!address || !quote || swapLock.current) return;
+    if (!address || !quote || swapLock.current || awaitingQuote) return;
     if (lifiActive) void startSwap(handleLifiSwap);
     else if (needsApproval) {
       setSwapAfterApproval(true);
@@ -1079,7 +1196,7 @@ export function SwapCard() {
   const buttonLabel = () => {
     if (!isConnected) return "Connect wallet";
     if (wrongNetwork) return "Switch to Sepolia";
-    if (!amountIn) return "Enter an amount";
+    if (!(Number.parseFloat(amountIn) > 0)) return "Enter an amount";
     if (insufficientBalance) return `Insufficient ${tokenIn.symbol}`;
     if (isExecutingLifi) {
       const index = (execSteps ?? []).findIndex((step) => step.status === "active");
@@ -1087,7 +1204,7 @@ export function SwapCard() {
     }
     if (isPreflighting) return "Checking route…";
     if (swapInFlight) return isWrapMode ? (isETH ? "Wrapping…" : "Unwrapping…") : "Swapping…";
-    if (quoteLoading || settling) return "Fetching best price…";
+    if (awaitingQuote || settling) return "Fetching best price…";
     if (needsImpactConsent && !impactAccepted) return "Confirm the price impact first";
     if (isApproving) return "Step 1/1: Approving…";
     if (startingSwap) return "Step 2/2: Swapping…";
@@ -1099,11 +1216,8 @@ export function SwapCard() {
     return "Swap";
   };
 
-  const impactPct = quote ? parseFloat(quote.priceImpactPct) : 0;
-  // The impact figure describes the engine's own routes, so the gate only applies when those are
-  // what executes — the Uniswap API and LI.FI route through pools this number doesn't measure.
-  const needsImpactConsent =
-    Boolean(quote) && !quote?.provisional && !isWrapMode && !lifiActive && !apiWins && impactPct > SEVERE_IMPACT_PCT;
+  // The figure is the executing venue's own (see priceImpact), so the gate follows the selection.
+  const needsImpactConsent = Boolean(quote) && !quote?.provisional && !isWrapMode && impactPct > SEVERE_IMPACT_PCT;
 
   const isDisabled =
     isConnected &&
@@ -1116,7 +1230,7 @@ export function SwapCard() {
       startingSwap ||
       swapInFlight ||
       // A new quote is on its way; the one still on screen is about to be replaced.
-      quoteLoading ||
+      awaitingQuote ||
       settling ||
       allowanceUnknown ||
       isPreflighting ||
@@ -1170,27 +1284,6 @@ export function SwapCard() {
     isExecutingLifi,
   ]);
 
-  // What the wallet receives on the venue that will execute — the output field, rate and minimum
-  // follow the selection so the number on screen is never another venue's.
-  const activeOut = useMemo(() => {
-    if (!quote) return null;
-    // The quote's own amount: while a new amount is being quoted, the previous quote is still on
-    // screen, and dividing its output by the new input showed a rate that never existed.
-    const amountInNum = parseFloat(quote.amountIn ?? amountIn);
-    const fromRaw = (raw: string) => Number(raw) / 10 ** tokenOut.decimals;
-    const rateOf = (out: number) => (amountInNum > 0 ? out / amountInNum : 0);
-    if (lifiActive && lifiQuote) {
-      const out = fromRaw(lifiQuote.amountOut);
-      return { formatted: lifiQuote.amountOutFormatted, out, min: fromRaw(lifiQuote.amountOutMin), rate: rateOf(out), via: "LI.FI" };
-    }
-    if (apiWins && quote.apiQuote) {
-      const out = fromRaw(quote.apiQuote.amountOut);
-      return { formatted: quote.apiQuote.amountOutFormatted, out, min: out * (1 - parseFloat(activeSlippage) / 100), rate: rateOf(out), via: "Uniswap" };
-    }
-    const out = parseFloat(quote.amountOutFormatted);
-    return { formatted: quote.amountOutFormatted, out, min: parseFloat(quote.minOutFormatted), rate: rateOf(out), via: isWrapMode ? null : "Aether" };
-  }, [quote, lifiActive, lifiQuote, apiWins, amountIn, tokenOut.decimals, isWrapMode]);
-
   // What Aether keeps from this swap, in the output token. Only when Aether executes it: the
   // Uniswap API path doesn't go through the diamond, and LI.FI has its own row.
   const aetherFee = useMemo(() => {
@@ -1205,9 +1298,6 @@ export function SwapCard() {
   }, [quote, isWrapMode, lifiActive, apiWins, tokenOut.decimals]);
 
   const title = isWrapMode ? (tokenIn.address === "ETH" ? "Wrap" : "Unwrap") : "Swap";
-  // An amount with no quote yet is one on its way, from the first render on: the loading flag only
-  // turns on once the quote hook's effect has run.
-  const awaitingQuote = quoteLoading || (!quote && !quoteError && Number.parseFloat(amountIn) > 0);
   // What a details row shows while there is no quote: a pulse while one is on its way, a dash otherwise.
   const pendingValue = awaitingQuote ? (
     <span className="skeleton inline-block h-3 w-24 rounded align-middle" aria-label="Loading" />
@@ -1215,7 +1305,9 @@ export function SwapCard() {
     <span className="text-ink-3">—</span>
   );
 
-  const amountOutText = awaitingQuote && !quote ? "" : activeOut ? formatAmount(activeOut.out) : "0";
+  // A quote for an earlier amount is not shown as this amount's answer: its figures wait for the new one.
+  const outPending = quoteForOtherAmount || (awaitingQuote && !quote);
+  const amountOutText = outPending ? "" : activeOut ? formatAmount(activeOut.out) : "0";
   const [amountInRef, amountInFitSize] = useAmountFontSize<HTMLInputElement>(amountIn || "0.0");
   const [amountOutRef, amountOutFitSize] = useAmountFontSize<HTMLSpanElement>(amountOutText);
   // Both fields at one size: a smaller output read as a smaller number.
@@ -1237,7 +1329,16 @@ export function SwapCard() {
             <h2 className="text-[15px] font-semibold tracking-tight">{title}</h2>
             <button
               type="button"
-              onClick={() => refresh()}
+              onClick={() => {
+                // A new quote for the amount on screen, and the balance and allowances it is
+                // checked against.
+                refresh();
+                refetchBalances();
+                if (allowanceReadsOn) {
+                  refetchAetherAllowance();
+                  refetchApiRouterAllowance();
+                }
+              }}
               title="Refresh price"
               aria-label="Refresh price"
               className="flex size-9 items-center justify-center rounded-lg border border-line text-ink-2 transition-colors hover:border-line-2 hover:text-ink sm:size-8"
@@ -1313,8 +1414,10 @@ export function SwapCard() {
           </div>
 
           {/* Present whenever a wallet is connected, disabled until there is something to spend:
-              the row arriving with the balance used to push everything below it down. */}
-          {address ? (
+              the row arriving with the balance used to push everything below it down. It is also
+              there while the last wallet reconnects after a page load: arriving with the address
+              a moment after the page, it moved everything below 40px. */}
+          {address || isReconnecting ? (
             <div className="mt-2 flex items-center gap-2" role="group" aria-label="Use a share of the balance">
               {BALANCE_SHARES.map((share) => (
                 <button
@@ -1367,7 +1470,7 @@ export function SwapCard() {
         <div className="rounded-field border border-line bg-inset px-4 pb-3.5 pt-3">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[13px] font-medium text-ink-2">To</span>
-            {isWrapMode || !quote ? null : quote.provisional ? (
+            {isWrapMode || !quote || quoteForOtherAmount ? null : quote.provisional ? (
               <span className="text-[13px] text-ink-2">Estimate</span>
             ) : refining && !pinnedVenue ? (
               <span className="text-[13px] text-ink-2">Searching more routes…</span>
@@ -1384,7 +1487,7 @@ export function SwapCard() {
                 quote?.provisional ? "text-ink-3" : ""
               }`}
             >
-              {awaitingQuote && !quote ? (
+              {outPending ? (
                 <span className="skeleton skeleton-text align-middle" />
               ) : (
                 amountOutText
@@ -1415,14 +1518,16 @@ export function SwapCard() {
             <div className={DETAIL_ROW}>
               <dt className="shrink-0 text-ink-2">Rate</dt>
               <dd className="min-w-0">
-                {quote && activeOut ? (
+                {quote && activeOut && !quoteForOtherAmount ? (
                   <button
                     type="button"
                     onClick={() => setRateTapped((value) => !value)}
                     title="Show the rate the other way round"
-                    className="nums -my-2 block max-w-full truncate py-2 text-right hover:text-accent"
+                    // The tap area reaches past the text through ::after. Padding with a negative
+                    // margin made the row's box 16px taller whenever a rate replaced the dash.
+                    className="nums relative block max-w-full text-right after:absolute after:inset-x-0 after:-inset-y-2 after:content-[''] hover:text-accent"
                   >
-                    {rateText}
+                    <span className="block truncate">{rateText}</span>
                   </button>
                 ) : (
                   pendingValue
@@ -1440,7 +1545,7 @@ export function SwapCard() {
                 )}
               </dt>
               <dd className="nums min-w-0 truncate text-right">
-                {quote && activeOut ? `${formatAmount(activeOut.min)} ${tokenOut.symbol}` : pendingValue}
+                {quote && activeOut && !quoteForOtherAmount ? `${formatAmount(activeOut.min, { roundDown: true })} ${tokenOut.symbol}` : pendingValue}
               </dd>
             </div>
             {isWrapMode ? null : (
@@ -1448,7 +1553,7 @@ export function SwapCard() {
                 <dt className="shrink-0 text-ink-2">
                   {lifiActive && lifiQuote ? `Fee (${(lifiQuote.feePct * 100).toFixed(2)}%)` : aetherFee ? `Fee (${aetherFee.percent}%)` : "Fee"}
                 </dt>
-                {!quote || quote.provisional ? (
+                {!quote || quote.provisional || quoteForOtherAmount ? (
                   <dd className="nums text-right text-ink-2">{pendingValue}</dd>
                 ) : lifiActive && lifiQuote ? (
                   <dd className="nums min-w-0 truncate text-right text-ink-2">
@@ -1470,11 +1575,11 @@ export function SwapCard() {
               <dt className="shrink-0 text-ink-2">Price impact</dt>
               {isWrapMode ? (
                 <dd className="nums text-accent">0.00%</dd>
-              ) : !quote || quote.provisional ? (
+              ) : !quote || quote.provisional || quoteForOtherAmount ? (
                 <dd className="nums text-ink-2">{pendingValue}</dd>
-              ) : impactPct > 0 ? (
+              ) : impactText ? (
                 <dd className={`nums ${impactPct > HIGH_IMPACT_PCT ? "text-neg" : impactPct > 0.1 ? "text-warn" : "text-ink-2"}`}>
-                  -{quote.priceImpactPct}%
+                  {impactText}
                 </dd>
               ) : (
                 <dd className="nums text-ink-2">
@@ -1484,32 +1589,6 @@ export function SwapCard() {
             </div>
           </dl>
         </div>
-
-        {quoteError ? <Notice tone="neg">{quoteError}</Notice> : null}
-
-        {!isWrapMode && quote && impactPct > HIGH_IMPACT_PCT ? (
-          <Notice tone="neg">High price impact: you receive about {quote.priceImpactPct}% less than the current rate.</Notice>
-        ) : null}
-
-        {needsImpactConsent && quote ? (
-          <label className="mt-2.5 flex min-h-11 cursor-pointer items-center gap-3 rounded-field border border-neg/22 bg-neg/8 px-3.5 py-2.5 text-[13px] leading-relaxed text-neg">
-            <input
-              type="checkbox"
-              checked={impactAccepted}
-              onChange={(event) => setImpactAccepted(event.target.checked)}
-              className="size-5 shrink-0 accent-neg"
-            />
-            <span>Swap anyway, losing about {quote.priceImpactPct}%</span>
-          </label>
-        ) : null}
-
-        {/* While the step list is up, a failure is told inside it rather than a second time here. */}
-        {preflightError && !execSteps?.some((step) => step.status === "error") ? <Notice tone="warn">{preflightError}</Notice> : null}
-        {priceMovedNote ? <Notice tone="warn">{priceMovedNote}</Notice> : null}
-
-        {autoSlipNote ? (
-          <p className="mt-2.5 text-[12px] leading-relaxed text-ink-2">{autoSlipNote}</p>
-        ) : null}
 
         <button
           type="button"
@@ -1524,21 +1603,50 @@ export function SwapCard() {
           {buttonLabel()}
         </button>
 
+        {/* Warnings and notes sit under the button, as on Uniswap: they arrive with a quote or after
+            a click, and above it they pushed the button down just as it was about to be pressed. */}
+        {quoteError ? <Notice tone="neg">{quoteError}</Notice> : null}
+
+        {!isWrapMode && quote && impactPct > HIGH_IMPACT_PCT ? (
+          <Notice tone="neg">High price impact: you receive about {impactPct.toFixed(2)}% less than the current rate.</Notice>
+        ) : null}
+
+        {needsImpactConsent && quote ? (
+          <label className="mt-2.5 flex min-h-11 cursor-pointer items-center gap-3 rounded-field border border-neg/22 bg-neg/8 px-3.5 py-2.5 text-[13px] leading-relaxed text-neg">
+            <input
+              type="checkbox"
+              checked={impactAccepted}
+              onChange={(event) => setImpactAccepted(event.target.checked)}
+              className="size-5 shrink-0 accent-neg"
+            />
+            <span>Swap anyway, losing about {impactPct.toFixed(2)}%</span>
+          </label>
+        ) : null}
+
+        {/* While the step list is up, a failure is told inside it rather than a second time here. */}
+        {preflightError && !execSteps?.some((step) => step.status === "error") ? <Notice tone="warn">{preflightError}</Notice> : null}
+        {priceMovedNote ? <Notice tone="warn">{priceMovedNote}</Notice> : null}
+
+        {autoSlipNote ? (
+          <p className="mt-2.5 text-[12px] leading-relaxed text-ink-2">{autoSlipNote}</p>
+        ) : null}
+
         <ExecutionSteps steps={execSteps} error={preflightError} />
       </section>
 
       {!isWrapMode ? (
         <RoutesPanel
-          quote={quote}
+          quote={quoteForOtherAmount ? null : quote}
           tokenIn={tokenIn}
           tokenOut={tokenOut}
-          quoteLoading={quoteLoading || refining}
+          quoteLoading={awaitingQuote || refining}
           amountIn={amountIn}
           activeVenue={activeVenue}
           autoVenue={bestVenue}
           pinnedVenue={pinnedVenue && venueOuts[pinnedVenue] !== undefined ? pinnedVenue : null}
           executableVenues={executableVenues}
           approvalTxs={approvalTxs}
+          failed={Boolean(quoteError) && !quote && !quoteLoading}
           onSelectVenue={(venue) => {
             setPinnedVenue(venue);
             setPreflightError(null);

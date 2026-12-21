@@ -108,6 +108,10 @@ export type Quote = {
   fee: number;
   priceImpact: number;
   priceImpactPct: string;
+  /** The impact was measured on every route (local router), so 0 means "below 0.01%", not "unknown". */
+  impactMeasured?: boolean;
+  /** What the routes would pay with no price impact (their pools' price, bounded by what the output sells back for), in output-token units: other venues' reference. */
+  spotAmountOut?: number | null;
   slippageUsed: string;
   isSplit: boolean;
   hasV4: boolean;

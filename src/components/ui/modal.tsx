@@ -67,13 +67,11 @@ export function Modal({
     };
     document.addEventListener("keydown", onKey);
 
-    // Locking the scroll removes the scrollbar; the page is padded by its width so nothing behind
-    // the dialog jumps sideways.
-    const scrollbar = window.innerWidth - document.documentElement.clientWidth;
+    // Locking the scroll keeps the scrollbar's space: the page reserves it at all times
+    // (scrollbar-gutter in globals.css). Padding the page by its width as well, as before that
+    // rule, moved everything behind the dialog 15px sideways.
     const previousOverflow = document.body.style.overflow;
-    const previousPadding = document.body.style.paddingRight;
     document.body.style.overflow = "hidden";
-    if (scrollbar > 0) document.body.style.paddingRight = `${scrollbar}px`;
 
     // Move focus into the dialog so keyboard users aren't left behind it.
     panelRef.current?.focus();
@@ -81,7 +79,6 @@ export function Modal({
     return () => {
       document.removeEventListener("keydown", onKey);
       document.body.style.overflow = previousOverflow;
-      document.body.style.paddingRight = previousPadding;
     };
   }, [open, dismiss]);
 

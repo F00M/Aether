@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { usePublicClient } from 'wagmi'
-import { parseUnits } from 'viem'
+import { formatUnits, parseUnits } from 'viem'
 import {
   AETHER_AGGREGATOR,
   AETHER_AGGREGATOR_ABI,
@@ -23,6 +23,7 @@ import {
   findSplitRoutes,
   invalidateQuoteCache,
   isEthWethPair,
+  routeExecutionKey,
   tokenByAddress,
 } from '../swap/quoteEngine'
 
@@ -59,6 +60,13 @@ export {
   resolveCurrency,
 } from '../swap/quoteEngine'
 
+// The minimum the swap accepts, from the raw total. Rounding the output to 6 decimals first cost a
+// small output its digits (0.000103 ETH left a 1% margin instead of 0.5%) and floored a tiny one to 0.
+function minOutFormatted(totalAmountOut, slippage, tokenOut) {
+  const bps = BigInt(Math.round(Number.parseFloat(slippage) * 100))
+  return formatUnits((BigInt(totalAmountOut) * (10000n - bps)) / 10000n, tokenOut.decimals)
+}
+
 // Instant, locally-computed stand-in shown while the real scan runs. Carries
 // `provisional` so the UI can mark it as an estimate, and `routes: []` so the
 // routes panel keeps showing its "finding…" state instead of inventing a split.
@@ -70,7 +78,7 @@ function buildLocalQuote({ local, tokenIn, tokenOut, amountIn, slippage }) {
     routes: [],
     totalAmountOut: local.amountOut.toString(),
     amountOutFormatted: amountOutNum.toFixed(6),
-    minOutFormatted: (amountOutNum * (1 - slip)).toFixed(6),
+    minOutFormatted: minOutFormatted(local.amountOut, slippage, tokenOut),
     rate: (amountOutNum / parseFloat(amountIn)).toFixed(6),
     amountIn,
     fee: local.fee ?? 0,
@@ -85,15 +93,16 @@ function buildLocalQuote({ local, tokenIn, tokenOut, amountIn, slippage }) {
   }
 }
 
-function buildWrapQuote({ tokenIn, tokenOut, amountRaw }) {
+function buildWrapQuote({ tokenIn, tokenOut, amountRaw, amountIn }) {
   const amountOutNum = Number(amountRaw) / 10 ** tokenOut.decimals
 
   return {
     routes: [],
     totalAmountOut: amountRaw,
     amountOutFormatted: amountOutNum.toFixed(6),
-    minOutFormatted: amountOutNum.toFixed(6),
+    minOutFormatted: formatUnits(BigInt(amountRaw), tokenOut.decimals),
     rate: '1.000000',
+    amountIn,
     fee: 0,
     priceImpact: 0,
     priceImpactPct: '0.00',
@@ -117,6 +126,17 @@ function buildRouteQuote({ split, apiQuote, lifiQuote, tokenIn, tokenOut, amount
   const amountOutNum = Number(split.totalAmountOut) / 10 ** tokenOut.decimals
   const slip = parseFloat(slippage) / 100
   const priceImpact = split.priceImpact ?? 0
+  // The local router measures every route against its pools' current prices (bounded by what the
+  // output sells back for), so its impact is a real figure even when it rounds to 0. The quoter
+  // engine leaves some routes at 0 for "unknown".
+  const impactMeasured = split.splitMode === 'local'
+  // What the routes would pay with no price impact, pool fees still taken: the reference the other
+  // venues' payouts are read against for their own price impact. From the engine's own total, which
+  // its impact describes, not the simulated one.
+  const engineOutNum = Number(split.engineAmountOut ?? split.totalAmountOut) / 10 ** tokenOut.decimals
+  const referenceOutNum = split.referenceAmountOut > 0
+    ? split.referenceAmountOut / 10 ** tokenOut.decimals
+    : priceImpact < 1 ? engineOutNum / (1 - priceImpact) : null
   // A mixed route or path counts only when one of its pools is V4: a V3→V3 bridge is pure V3.
   const hasV4 = split.routes.some(route =>
     route.type === 'v4_direct' ||
@@ -128,7 +148,7 @@ function buildRouteQuote({ split, apiQuote, lifiQuote, tokenIn, tokenOut, amount
     routes: split.routes,
     totalAmountOut: split.totalAmountOut.toString(),
     amountOutFormatted: amountOutNum.toFixed(6),
-    minOutFormatted: (amountOutNum * (1 - slip)).toFixed(6),
+    minOutFormatted: minOutFormatted(split.totalAmountOut, slippage, tokenOut),
     rate: (amountOutNum / parseFloat(amountIn)).toFixed(6),
     amountIn,
     fee: split.routes.length > 0
@@ -136,6 +156,8 @@ function buildRouteQuote({ split, apiQuote, lifiQuote, tokenIn, tokenOut, amount
       : 0,
     priceImpact,
     priceImpactPct: (priceImpact * 100).toFixed(2),
+    impactMeasured,
+    spotAmountOut: impactMeasured ? referenceOutNum : null,
     slippageUsed: (slip * 100).toFixed(2),
     isSplit: split.routes.length > 1,
     hasV4,
@@ -240,17 +262,38 @@ async function simulateExecutedTotal({ publicClient, swapper, split, tokenIn, to
 const DEAD_ROUTE_TTL_MS = 10 * 60_000
 // Loose on purpose: only a route that can't deliver even 10% under its own quote counts as dead.
 const DEAD_ROUTE_SCREEN_SLIPPAGE = '10'
+const DEAD_ROUTE_SCREEN_ROUNDS = 3
 const deadRoutesByPair = new Map()
+// Pools only the failing routes used, per pair, kept the same way. Blocking just the route let the
+// re-quote take another path through the same pool and fail again: a token that arrives short
+// (one taxed on transfer) made a V2 pair revert with "K" on path after path.
+const deadPoolsByPair = new Map()
 
 const pairKey = (tokenIn, tokenOut) => `${tokenIn.address}>${tokenOut.address}`.toLowerCase()
 
-function deadRouteKeys(tokenIn, tokenOut) {
-  const entry = deadRoutesByPair.get(pairKey(tokenIn, tokenOut))
+function liveKeys(byPair, tokenIn, tokenOut) {
+  const entry = byPair.get(pairKey(tokenIn, tokenOut))
   if (!entry) return []
   const now = Date.now()
   for (const [key, at] of entry) if (now - at > DEAD_ROUTE_TTL_MS) entry.delete(key)
   return [...entry.keys()]
 }
+
+function rememberKeys(byPair, tokenIn, tokenOut, keys) {
+  const key = pairKey(tokenIn, tokenOut)
+  const entry = byPair.get(key) ?? new Map()
+  for (const value of keys) entry.set(value, Date.now())
+  byPair.set(key, entry)
+}
+
+const deadRouteKeys = (tokenIn, tokenOut) => liveKeys(deadRoutesByPair, tokenIn, tokenOut)
+
+export const deadPoolIds = (tokenIn, tokenOut) => liveKeys(deadPoolsByPair, tokenIn, tokenOut)
+
+const routePools = route =>
+  (route.legs?.length ? route.legs.map(leg => leg.poolId ?? leg.address) : [route.poolId ?? route.address])
+    .filter(Boolean)
+    .map(id => String(id).toLowerCase())
 
 // For re-quotes outside the hook (the click-time fresh scan): the caller's blocks plus this pair's
 // known-dead routes, so it never rebuilds a set the hook already screened out.
@@ -258,11 +301,14 @@ export function withDeadRouteKeys(tokenIn, tokenOut, keys = []) {
   return [...new Set([...keys, ...deadRouteKeys(tokenIn, tokenOut)])]
 }
 
-function rememberDeadRoutes(tokenIn, tokenOut, keys) {
-  const key = pairKey(tokenIn, tokenOut)
-  const entry = deadRoutesByPair.get(key) ?? new Map()
-  for (const routeKey of keys) entry.set(routeKey, Date.now())
-  deadRoutesByPair.set(key, entry)
+// Remembers routes of `routes` that failed on their own (`failingKeys`), and the pools that only
+// those used: a pool a working route also went through is not the cause.
+export function rememberRouteFailures(tokenIn, tokenOut, routes, failingKeys) {
+  const failing = new Set(failingKeys)
+  const failed = routes.filter(route => failing.has(routeExecutionKey(route)))
+  const working = new Set(routes.filter(route => !failing.has(routeExecutionKey(route))).flatMap(routePools))
+  rememberKeys(deadRoutesByPair, tokenIn, tokenOut, failingKeys)
+  rememberKeys(deadPoolsByPair, tokenIn, tokenOut, failed.flatMap(routePools).filter(id => !working.has(id)))
 }
 
 // Solo-simulates each route of a set that reverted as a whole. Returns the keys of the routes that
@@ -310,10 +356,16 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
     // "0", "0.", "0.00" while typing are all zero: quoting them fired a full scan plus LI.FI and
     // Uniswap requests for nothing and surfaced "No liquidity pool found".
     if (!tokenIn || !tokenOut || !amountIn || !(Number.parseFloat(amountIn) > 0)) {
+      // Nothing to quote, so nothing for refresh() to re-run: the previous run still held the old
+      // pair and amount, and refreshing after a swap cleared the form put that quote back on screen.
+      runRef.current = null
       setQuote(null)
       setError(null)
       return
     }
+    // An error answers the input that produced it; through the typing debounce the new input is
+    // "on its way", not failed.
+    setError(null)
 
     const run = async () => {
       const runSeq = ++runSeqRef.current
@@ -327,7 +379,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         const amountRaw = parseUnits(amountIn, tokenIn.decimals).toString()
 
         if (isEthWethPair(tokenIn, tokenOut)) {
-          if (!cancelRef.current) setQuote(buildWrapQuote({ tokenIn, tokenOut, amountRaw }))
+          if (!cancelRef.current) setQuote(buildWrapQuote({ tokenIn, tokenOut, amountRaw, amountIn }))
           return
         }
 
@@ -418,6 +470,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         }
 
         const blockedKeys = () => withDeadRouteKeys(tokenIn, tokenOut, blockedRouteKeys)
+        const blocks = () => ({ blockedRouteKeys: blockedKeys(), blockedPools: deadPoolIds(tokenIn, tokenOut) })
 
         // One cached read, started alongside the scan so it never adds to the wait.
         const feeLoaded = loadAetherFee(publicClient)
@@ -427,7 +480,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         // feed exists, or no priceable path).
         let local = null
         try {
-          local = await findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys: blockedKeys() })
+          local = await findLocalRoutes(tokenIn, tokenOut, amountRaw, blocks())
         } catch (error) {
           console.warn('Local router failed:', error)
         }
@@ -465,7 +518,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         const tradeValueUsd = stableIn ? amountInNum : stableOut ? fastScanOut : 0
         const enableMixed = fastScanImpact > 0.02 || tradeValueUsd >= 50000
         const requote = () => (usedLocal
-          ? findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys: blockedKeys() })
+          ? findLocalRoutes(tokenIn, tokenOut, amountRaw, blocks())
           : findSplitRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys: blockedKeys(), enableMixed }))
         let fullSplit = usedLocal ? local : await requote()
         if (!isCurrentRun()) return
@@ -473,27 +526,28 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         // summed estimate with what the contract actually pays for this exact set right now.
         let executed = await simulateExecutedTotal({ publicClient, swapper, split: fullSplit, tokenIn, tokenOut })
         if (!isCurrentRun()) return
-        if (executed.routeRevert) {
-          // The set can't execute: find the dead route(s) now and re-quote without them, so the
-          // number that goes final is one Swap can send — instead of the click finding out and
-          // asking for a second click.
+        // The set can't execute: find the dead route(s) now and re-quote without them, so the
+        // number that goes final is one Swap can send — instead of the click finding out and
+        // asking for a second click. The rebuilt set can hold another dead route, so this repeats
+        // a few times rather than letting an unchecked set go final.
+        for (let round = 0; executed.routeRevert && round < DEAD_ROUTE_SCREEN_ROUNDS; round++) {
           const dead = await screenDeadRoutes({ publicClient, swapper, split: fullSplit, tokenIn, tokenOut })
           if (!isCurrentRun()) return
-          if (dead.length) {
-            rememberDeadRoutes(tokenIn, tokenOut, dead)
-            fullSplit = (await requote()) ?? fullSplit
-            if (!isCurrentRun()) return
-            executed = await simulateExecutedTotal({ publicClient, swapper, split: fullSplit, tokenIn, tokenOut })
-            if (!isCurrentRun()) return
-          }
+          if (!dead.length) break
+          rememberRouteFailures(tokenIn, tokenOut, fullSplit.routes, dead)
+          fullSplit = (await requote()) ?? fullSplit
+          if (!isCurrentRun()) return
+          executed = await simulateExecutedTotal({ publicClient, swapper, split: fullSplit, tokenIn, tokenOut })
+          if (!isCurrentRun()) return
         }
         await feeLoaded
         if (!isCurrentRun()) return
         const executedTotal = executed.total
         // execute() returns what the recipient gets, so a simulated total is already net of the fee.
+        const engineAmountOut = fullSplit.totalAmountOut
         const finalSplit = executedTotal
-          ? { ...fullSplit, totalAmountOut: executedTotal, executedTotalSimulated: true, aetherFeeBps: Number(aetherFeeBps()) }
-          : netSplit(fullSplit)
+          ? { ...fullSplit, engineAmountOut, totalAmountOut: executedTotal, executedTotalSimulated: true, aetherFeeBps: Number(aetherFeeBps()) }
+          : netSplit({ ...fullSplit, engineAmountOut })
         showSplit(finalSplit, { final: true })
         // Teach the local estimator what this direction actually pays, so the next
         // keystroke can be answered instantly instead of waiting for another scan.
@@ -515,7 +569,20 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
       } catch (e) {
         console.error('Quote error:', e)
         if (runSeq === runSeqRef.current && !cancelRef.current && !hadDisplay) {
-          setError(e.message?.includes('revert') ? 'No liquidity pool for this pair' : e.message)
+          let message = e.message?.includes('revert') ? 'No liquidity pool for this pair' : e.message
+          // Discovery counts a pool it cannot read as no pool, so "no pool" can also mean the RPC is
+          // unreachable: one fresh read tells the two apart before blaming the pair.
+          if (/no liquidity pool|http request failed|failed to fetch|fetch failed|took too long/i.test(message ?? '')) {
+            const reachable = publicClient
+              ? await publicClient.getBlockNumber({ cacheTime: 0 }).then(() => true, () => false)
+              : true
+            if (!reachable) message = "Can't reach the Sepolia network. Check your connection, then try again."
+          }
+          if (runSeq === runSeqRef.current && !cancelRef.current) {
+            setError(message)
+            // The quote still up answers the previous amount; next to this error it read as this one's.
+            setQuote(null)
+          }
         }
         // The full scan failed after the fast one painted: what's on screen is all there will be
         // for this run, so treat it as final rather than leaving the venue choice locked.

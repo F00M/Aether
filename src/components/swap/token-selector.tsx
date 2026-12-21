@@ -75,7 +75,7 @@ export function TokenSelector({
             });
             results[t.address] = formatUnits(bal as bigint, t.decimals);
           } catch {
-            results[t.address] = "0";
+            // A read that failed shows no balance rather than a 0 the wallet may not have.
           }
         }),
       );

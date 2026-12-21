@@ -35,6 +35,8 @@ export type SplitResult = {
   totalAmountOut: bigint;
   totalAmountIn?: string;
   priceImpact?: number;
+  /** Local router: what the routes would pay with no price impact (their pools' price, bounded by what the output sells back for), in raw output units. */
+  referenceAmountOut?: number;
   splitMode?: string;
   balancedRejected?: boolean;
 };

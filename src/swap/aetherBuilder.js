@@ -1049,8 +1049,13 @@ async function classifyFailingRoutes({
   }
   const results = await Promise.allSettled(quote.routes.map(soloSimulate))
   return quote.routes
-    .filter((_, index) => results[index].status === 'rejected')
-    .map(route => ({ key: routeExecutionKey(route), label: routeDebugLabel(route) }))
+    .map((route, index) => ({ route, result: results[index] }))
+    .filter(({ result }) => result.status === 'rejected')
+    .map(({ route, result }) => ({
+      key: routeExecutionKey(route),
+      label: routeDebugLabel(route),
+      reason: result.reason?.shortMessage ?? result.reason?.message ?? String(result.reason),
+    }))
 }
 
 function collectDustTokens(routes, tokenIn, tokenOut) {

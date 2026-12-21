@@ -79,7 +79,9 @@ export function Toaster() {
           role="status"
           className="animate-rise pointer-events-auto flex w-full max-w-[340px] items-center gap-3 rounded-2xl border border-line bg-surface py-2.5 pl-3.5 pr-2 shadow-pop sm:w-[340px]"
         >
-          <StatusMark status={toast.status} />
+          {/* Keyed by state: the tick is a new mark, not the spinner's node restyled, which
+              registered as a 20px layout shift. */}
+          <StatusMark key={toast.status} status={toast.status} />
           <div className="min-w-0 flex-1">
             <p className="truncate text-[13px] font-medium text-ink">{toast.title}</p>
             {toast.detail ? <p className="nums truncate text-[12px] text-ink-2">{toast.detail}</p> : null}

@@ -56,6 +56,16 @@
 
 html {
   color-scheme: light;
+  /* The scrollbar's space is always kept. Typing an amount grows the swap card past the viewport
+     on short screens, and a scrollbar appearing then moved the whole page 15px sideways. */
+  scrollbar-gutter: stable;
+}
+
+/* RainbowKit's dialogs lock the scroll through react-remove-scroll, which adds the scrollbar's
+   width as a body margin. The gutter above already keeps that space, so the margin narrowed the
+   page by 16px behind the dialog. */
+html body[data-scroll-locked] {
+  margin-right: 0 !important;
 }
 
 /* The same roles for the dark theme. A script in <head> sets data-theme before the first paint:

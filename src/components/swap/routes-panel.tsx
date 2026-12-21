@@ -1,5 +1,6 @@
 "use client";
 
+import { formatUnits } from "viem";
 import { AetherMark } from "@/components/brand";
 import { RouteDisplay, pathRows } from "@/components/swap/route-display";
 import { formatAmount } from "@/lib/format";
@@ -11,7 +12,6 @@ type Card = {
   name: string;
   detail: string;
   amountOut: bigint;
-  amountOutFormatted: string;
   fee: string;
   steps: string;
 };
@@ -49,7 +49,6 @@ function buildCards(quote: Quote, approvalTxs: VenueExtraTxs): Card[] {
     name: "Aether",
     detail: `${paths === 1 ? "1 path" : `${paths} paths`} · ${pools}`,
     amountOut: BigInt(quote.totalAmountOut),
-    amountOutFormatted: quote.amountOutFormatted,
     fee: quote.aetherFeeBps ? `Fee ${(quote.aetherFeeBps / 100).toFixed(2)}%` : "No fee",
     steps: APPROVE_THEN_SWAP(approvalTxs.aether ?? 0),
   });
@@ -60,7 +59,6 @@ function buildCards(quote: Quote, approvalTxs: VenueExtraTxs): Card[] {
       name: "Uniswap",
       detail: "Uniswap routing",
       amountOut: BigInt(quote.apiQuote.amountOut),
-      amountOutFormatted: quote.apiQuote.amountOutFormatted,
       fee: "No fee",
       steps: APPROVE_THEN_SWAP(approvalTxs.api ?? 0),
     });
@@ -73,7 +71,6 @@ function buildCards(quote: Quote, approvalTxs: VenueExtraTxs): Card[] {
       name: "LI.FI",
       detail: `via ${lifi.tool}`,
       amountOut: BigInt(lifi.amountOut),
-      amountOutFormatted: lifi.amountOutFormatted,
       fee: `Fee ${(lifi.feePct * 100).toFixed(2)}%`,
       steps: LIFI_STEP_NAMES(lifi),
     });
@@ -111,6 +108,7 @@ export function RoutesPanel({
   executableVenues,
   approvalTxs,
   onSelectVenue,
+  failed = false,
 }: {
   quote: Quote | null;
   tokenIn: Token;
@@ -127,6 +125,8 @@ export function RoutesPanel({
   /** Approvals Aether and the Uniswap API still need before their swap. */
   approvalTxs: VenueExtraTxs;
   onSelectVenue: (venue: Venue | null) => void;
+  /** The quote for this amount failed (the reason is shown in the swap card). */
+  failed?: boolean;
 }) {
   const ready = Boolean(quote && !quote.provisional);
   // How many more transactions one venue needs than another: why the best price may not be picked.
@@ -153,7 +153,9 @@ export function RoutesPanel({
 
       {!amountIn ? <p className="mt-1 text-[13px] text-ink-2">Enter an amount to see routes.</p> : null}
 
-      {amountIn && !ready ? (
+      {amountIn && !ready && failed ? <p className="mt-1 text-[13px] text-ink-2">No routes to show.</p> : null}
+
+      {amountIn && !ready && !failed ? (
         <div className="flex flex-col gap-2.5">
           {[112, 76, 76].map((h, i) => (
             <div key={i} className="skeleton rounded-field" style={{ height: h }} />
@@ -182,7 +184,7 @@ export function RoutesPanel({
                   type="button"
                   role="radio"
                   aria-checked={selected}
-                  aria-label={`${card.name}: ${formatAmount(Number(card.amountOutFormatted))} ${tokenOut.symbol}${isBest ? ", best return" : ""}`}
+                  aria-label={`${card.name}: ${formatAmount(Number(formatUnits(card.amountOut, tokenOut.decimals)))} ${tokenOut.symbol}${isBest ? ", best return" : ""}`}
                   disabled={!executable}
                   onClick={() => onSelectVenue(card.venue === autoVenue ? null : card.venue)}
                   className="block w-full p-3 text-left disabled:cursor-not-allowed"
@@ -208,7 +210,7 @@ export function RoutesPanel({
                   </div>
 
                   <p className="nums text-[22px] leading-tight tracking-[-0.02em]">
-                    {formatAmount(Number(card.amountOutFormatted))}{" "}
+                    {formatAmount(Number(formatUnits(card.amountOut, tokenOut.decimals)))}{" "}
                     <span className="text-[13px] text-ink-2">{tokenOut.symbol}</span>
                   </p>
                   <p className="mt-1 text-[13px] text-ink-2">

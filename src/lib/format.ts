@@ -44,15 +44,21 @@ const SUBSCRIPT_DIGITS = "₀₁₂₃₄₅₆₇₈₉";
  * of the number: 155,590.94 · 21.0722 · 0.4221 · 0.0₇1764. The last form counts the zeros after
  * the point instead of writing them out, so a tiny price neither rounds to 0 nor runs off the row.
  */
-export function formatAmount(value: number): string {
+/**
+ * `roundDown` cuts the digits that don't fit instead of rounding them: a minimum that is guaranteed
+ * must not read as more than it is.
+ */
+export function formatAmount(value: number, { roundDown = false }: { roundDown?: boolean } = {}): string {
   if (!Number.isFinite(value) || value === 0) return "0";
   const abs = Math.abs(value);
   if (abs >= 1e15) return value.toExponential(2);
-  if (abs >= 1000) return value.toLocaleString("en-US", { maximumFractionDigits: 2 });
-  if (abs >= 1) return value.toLocaleString("en-US", { maximumFractionDigits: 4 });
-  if (abs >= 0.0001) return value.toLocaleString("en-US", { maximumSignificantDigits: 4 });
+  const rounding: Intl.NumberFormatOptions = roundDown ? { roundingMode: "trunc" } : {};
+  if (abs >= 1000) return value.toLocaleString("en-US", { maximumFractionDigits: 2, ...rounding });
+  if (abs >= 1) return value.toLocaleString("en-US", { maximumFractionDigits: 4, ...rounding });
+  if (abs >= 0.0001) return value.toLocaleString("en-US", { maximumSignificantDigits: 4, ...rounding });
 
-  const [mantissa, exponent] = abs.toExponential(3).split("e");
+  const [wide, exponent] = abs.toExponential(roundDown ? 8 : 3).split("e");
+  const mantissa = roundDown ? wide.slice(0, 5) : wide;
   const zeros = -Number(exponent) - 1;
   const digits = mantissa.replace(".", "").replace(/0+$/, "");
   const count = [...String(zeros)].map((digit) => SUBSCRIPT_DIGITS[Number(digit)]).join("");

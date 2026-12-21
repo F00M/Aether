@@ -73,7 +73,7 @@ export function classifyFailingRoutes(args: {
   recipient: `0x${string}`;
   deadline: bigint;
   slippage: string;
-}): Promise<{ key: string }[]>;
+}): Promise<{ key: string; label: string; reason: string }[]>;
 
 export function buildSwapCalldata(args: {
   routes: Route[];

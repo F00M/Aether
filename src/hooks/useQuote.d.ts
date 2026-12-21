@@ -1,4 +1,4 @@
-import type { Quote, Token } from "@/swap/types";
+import type { Quote, Route, Token } from "@/swap/types";
 
 /**
  * Hand-written types for the ported (plain JS) quote hook. Without this,
@@ -25,6 +25,9 @@ export type UseQuoteResult = {
 export function useQuote(args: UseQuoteArgs): UseQuoteResult;
 
 export function withDeadRouteKeys(tokenIn: Token, tokenOut: Token, keys?: string[]): string[];
+/** Pools this pair's failing routes alone went through, still within their block time. */
+export function deadPoolIds(tokenIn: Token, tokenOut: Token): string[];
+export function rememberRouteFailures(tokenIn: Token, tokenOut: Token, routes: Route[], failingKeys: string[]): void;
 export function invalidateQuoteCache(): void;
 export function isEthWethPair(tokenIn: Token, tokenOut: Token): boolean;
 export function routeExecutionKey(route: unknown): string;

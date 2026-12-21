@@ -7,7 +7,7 @@ export function findLocalRoutes(
   tokenIn: Token,
   tokenOut: Token,
   amountRaw: string,
-  options?: { blockedRouteKeys?: string[] },
+  options?: { blockedRouteKeys?: string[]; blockedPools?: string[]; resaleCheck?: boolean; quick?: boolean },
 ): Promise<SplitResult | null>;
 
 /** The local router, falling back to the quoter-based engine when it has no answer. */
@@ -15,5 +15,5 @@ export function findRoutes(
   tokenIn: Token,
   tokenOut: Token,
   amountRaw: string,
-  options?: { fast?: boolean; blockedRouteKeys?: string[]; enableMixed?: boolean },
+  options?: { fast?: boolean; blockedRouteKeys?: string[]; blockedPools?: string[]; enableMixed?: boolean; resaleCheck?: boolean },
 ): Promise<SplitResult | null>;

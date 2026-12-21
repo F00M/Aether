@@ -18,6 +18,7 @@ import { loadPoolFeed } from './poolFeed'
 import { getTokenNeighbors, hasNeighborHistory } from './poolIndex'
 import { loadStates, loadTicks } from './poolState'
 import { primeScreenStates, serverCorePairs } from './poolSnapshot'
+import { isTaxed, probeTransferTax } from './transferTax'
 import { ETH_ADDRESS, WETH } from './quoteConfig'
 import { findSplitRoutes, routeExecutionKey } from './quoteEngine'
 import { MAX_SQRT_RATIO, MIN_SQRT_RATIO, directionFee, spotRate, swapPool } from './swapMath'
@@ -46,9 +47,20 @@ const GAS_BUDGET = 9_000_000
 const MARGIN_PASSES = 3
 const MARGIN_BUDGET_MS = 2_500
 const MARGIN_MIN_GAIN_BPS = 5n
+// A route that fails in execute() order hands its share on up to this many times; past that the
+// split is made again without its path, up to SPLIT_RETRIES times.
+const REPLAY_REPAIRS = 6
+const SPLIT_RETRIES = 3
 // Candidates are found on state up to this old; anything priced is re-read first.
 const SCREEN_MAX_AGE_MS = 5 * 60_000
 const FEED_TIMEOUT_MS = 8_000
+// How long the first search waits for transit tokens to be checked for a transfer tax.
+const TAX_PROBE_TIMEOUT_MS = 2_000
+// Above this price impact the output is also priced by selling it back (see the end of
+// findLocalRoutes), within this time. The resale is a quick search, without the margin passes: any
+// resale that executes bounds the output's value, and a cold one took 9.9s in full (3s cut it off).
+const RESALE_CHECK_IMPACT = 0.03
+const RESALE_CHECK_MS = 5_000
 const NEIGHBOR_TIMEOUT_MS = 2_500
 
 const V3_SPACING = { 100: 1, 500: 10, 3000: 60, 10000: 200 }
@@ -400,39 +412,98 @@ function allocate(paths, amountIn) {
   return allocation
 }
 
-/** Executes a set in order on fresh state, as execute() will; null if any route can't fill. */
-function replay(entries) {
+const byAmountIn = (a, b) => (b.amountIn > a.amountIn ? 1 : b.amountIn < a.amountIn ? -1 : 0)
+const totalOut = routes => routes.reduce((sum, r) => sum + r.amountOut, 0n)
+
+/** Runs a set in order on fresh state, as execute() will: its routes, or the first that can't fill. */
+function runInOrder(entries) {
   const moved = new Map()
   const stateOf = edge => moved.get(edge) ?? edge.full
-  const out = []
-  for (const { path, amountIn } of entries) {
+  const routes = []
+  for (const [i, { path, amountIn }] of entries.entries()) {
     const sim = simulatePath(path, amountIn, stateOf)
-    if (!sim) return null
+    if (!sim) return { failed: i }
     for (const [edge, state] of sim.next) moved.set(edge, state)
-    out.push({ path, amountIn, amountOut: sim.amountOut, steps: sim.steps })
+    routes.push({ path, amountIn, amountOut: sim.amountOut, steps: sim.steps })
   }
-  out.after = moved
-  return out
+  routes.after = moved
+  return { routes }
+}
+
+/**
+ * The set without the entry at `index`, its share added to each other entry in turn: the merged set
+ * that fills completely and pays most, else the one that fills the most routes before one fails.
+ */
+function mergeShare(entries, index) {
+  const moving = entries[index]
+  let best = null
+  for (const recipient of entries) {
+    if (recipient === moving) continue
+    const merged = entries
+      .filter(entry => entry !== moving)
+      .map(entry => (entry === recipient ? { ...entry, amountIn: entry.amountIn + moving.amountIn } : entry))
+      .sort(byAmountIn)
+    const run = runInOrder(merged)
+    const better = !best || (run.routes
+      ? !best.run.routes || totalOut(run.routes) > totalOut(best.run.routes)
+      : !best.run.routes && run.failed > best.run.failed)
+    if (better) best = { entries: merged, run }
+  }
+  return best
+}
+
+/**
+ * Executes a split in order, as execute() will. The split places chunks one at a time, so a route
+ * can fail here though each of its chunks filled: run after the larger routes, it reaches a pool
+ * they filled to the end of its read ticks with more than its chunks carried. 0.5 and 1.25 USDC →
+ * ETH lost their whole split that way and fell back to one path. A route that fails gives its share
+ * to the route that pays most with it, as often as it takes. Returns the routes, or the path that
+ * still can't fill.
+ */
+function replay(entries) {
+  let current = entries
+  for (let repair = 0; ; repair++) {
+    const run = runInOrder(current)
+    if (run.routes) return run
+    if (repair === REPLAY_REPAIRS || current.length < 2) return { failedPath: current[run.failed].path }
+    const merged = mergeShare(current, run.failed)
+    debug(`replay: route ${run.failed + 1}/${current.length} can't fill in order, its share moved${merged.run.routes ? `, out ${totalOut(merged.run.routes)}` : ''}`)
+    if (merged.run.routes) return merged.run
+    current = merged.entries
+  }
 }
 
 function bestSplit(paths, amountIn) {
   let pool = paths
+  let dropped = 0
   for (;;) {
     const allocation = allocate(pool, amountIn)
     if (!allocation) return null
-    const entries = pool
+    let entries = pool
       .map((path, k) => ({ path, amountIn: allocation[k] }))
       .filter(entry => entry.amountIn > 0n)
-      .sort((a, b) => (b.amountIn > a.amountIn ? 1 : -1))
-    const replayed = replay(entries)
-    if (!replayed) return null
-    const gas = replayed.reduce((sum, r) => sum + routeGas(r.path, r.steps), 150_000)
-    if (gas <= GAS_BUDGET || replayed.length <= 1) {
-      return { routes: replayed, gas, after: replayed.after, out: replayed.reduce((sum, r) => sum + r.amountOut, 0n) }
+      .sort(byAmountIn)
+    let leaveOut = null
+    while (!leaveOut) {
+      const replayed = replay(entries)
+      if (!replayed.routes) {
+        // Still a route that can't fill: split again without its path.
+        if (++dropped > SPLIT_RETRIES) return null
+        leaveOut = replayed.failedPath
+        break
+      }
+      const { routes } = replayed
+      const gas = routes.reduce((sum, r) => sum + routeGas(r.path, r.steps), 150_000)
+      if (gas <= GAS_BUDGET || routes.length <= 1) {
+        return { routes, gas, after: routes.after, out: totalOut(routes) }
+      }
+      // Too heavy for one transaction: the smallest route's share goes to the route that pays most
+      // with it, or the split is made again without that route.
+      const merged = mergeShare(routes, routes.length - 1)
+      if (merged.run.routes) entries = merged.entries
+      else leaveOut = routes[routes.length - 1].path
     }
-    // Too heavy for one transaction: give up the smallest route and split again without it.
-    const smallest = replayed[replayed.length - 1].path
-    pool = pool.filter(path => path !== smallest)
+    pool = pool.filter(path => path !== leaveOut)
   }
 }
 
@@ -485,6 +556,7 @@ function toRoute({ path, amountIn, amountOut }, totalIn, tokenOut) {
     amountOutNum: Number(amountOut) / 10 ** tokenOut.decimals,
     percent: Number((amountIn * 100n) / totalIn),
     priceImpact,
+    spotOut: spot,
   }
 }
 
@@ -556,7 +628,7 @@ async function pricePaths(paths) {
   return { priced: unpriced.size, widened: narrow.size }
 }
 
-export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys = [] } = {}) {
+export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys = [], blockedPools = [], resaleCheck = true, quick = false } = {}) {
   const startedAt = Date.now()
   const amountIn = BigInt(amountRaw)
   const inNode = tokenNode(tokenIn)
@@ -579,8 +651,13 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   const primedAt = Date.now()
   const states = await loadStates(pools, { maxAge: SCREEN_MAX_AGE_MS })
   const statesAt = Date.now()
-  const graph = buildGraph(pools, states)
   const blocked = new Set(blockedRouteKeys)
+  const blockedPoolIds = new Set(blockedPools.map(id => String(id).toLowerCase()))
+  // Pools that cannot execute are left out of the graph itself, not only filtered from the result:
+  // the search keeps a few paths per token, and paths through them would take those places.
+  const graph = buildGraph(pools.filter(desc =>
+    !blockedPoolIds.has(String(desc.id ?? desc.address).toLowerCase()) &&
+    ![desc.node0, desc.node1].some(node => node !== inNode && node !== outNode && isTaxed(node))), states)
   debug(`universe ${pools.length}, live ${graph.edges.size} (${Date.now() - startedAt}ms: feed ${feedAt - startedAt}, ` +
     `core ${coreAt - feedAt} more, snapshot ${primedAt - coreAt} more, screen reads ${statesAt - primedAt}, graph ${Date.now() - statesAt})`)
 
@@ -604,11 +681,24 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
     return found
   }
   // Only exactly priced paths that aren't blocked go on to the split.
-  const usable = path => path.hops.every(hop => hop.edge.priced && !hop.edge.dead) &&
+  const usable = path => path.hops.every(hop => hop.edge.priced && !hop.edge.dead &&
+      !blockedPoolIds.has(String(hop.edge.desc.id ?? hop.edge.desc.address).toLowerCase())) &&
+    !path.nodes.slice(1, -1).some(isTaxed) &&
     !blocked.has(routeExecutionKey(toRoute({ path, amountIn, amountOut: 1n }, amountIn, tokenOut)))
+  // Tokens a path only passes through must arrive whole. Ones not checked yet are checked from the
+  // pool that hands them on (once per token, then cached); the app's own tokens are not.
+  const appTokens = new Set(coreTokens())
+  const screenTransit = (paths, timeoutMs) => probeTransferTax(paths.flatMap(path =>
+    path.nodes.slice(1, -1).flatMap((node, i) => {
+      if (appTokens.has(node)) return []
+      const { desc } = path.hops[i].edge
+      return [{ token: node, holder: String(desc.address ?? '').toLowerCase(), v4: desc.kind === 'v4' }]
+    })), timeoutMs)
 
   const exact = new Map()
-  for (const path of await search([amountIn, amountIn / 8n].filter(amount => amount > 0n), 'first', REFINE_ROUNDS)) {
+  const firstFound = await search([amountIn, amountIn / 8n].filter(amount => amount > 0n), 'first', REFINE_ROUNDS)
+  await screenTransit(firstFound.filter(usable), TAX_PROBE_TIMEOUT_MS)
+  for (const path of firstFound) {
     if (usable(path)) exact.set(pathKey(path), path)
   }
   if (!exact.size) {
@@ -624,7 +714,7 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   // reads it started finish into the caches for the next quote.
   const slice = amountIn / BigInt(SPLIT_CHUNKS)
   const marginEnd = splitAt + MARGIN_BUDGET_MS
-  for (let pass = 0; split && slice > 0n && pass < MARGIN_PASSES; pass++) {
+  for (let pass = 0; !quick && split && slice > 0n && pass < MARGIN_PASSES; pass++) {
     const left = marginEnd - Date.now()
     if (left <= 0) break
     const after = split.after
@@ -635,7 +725,9 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
       debug(`margin ${pass}: out of time`)
       break
     }
-    const fresh = searched.filter(path => !exact.has(pathKey(path)) && usable(path))
+    const unseen = searched.filter(path => !exact.has(pathKey(path)) && usable(path))
+    await screenTransit(unseen, Math.max(0, marginEnd - Date.now()))
+    const fresh = unseen.filter(usable)
     if (!fresh.length) break
     for (const path of fresh) exact.set(pathKey(path), path)
     const t0 = Date.now()
@@ -662,9 +754,26 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   const sumPercent = routes.reduce((sum, route) => sum + route.percent, 0)
   if (sumPercent !== 100) routes[0].percent += 100 - sumPercent
   const totalAmountOut = chosen.reduce((sum, r) => sum + r.amountOut, 0n)
-  const priceImpact = routes.reduce((sum, route) => sum + (route.priceImpact * Number(route.amountIn)) / Number(amountIn), 0)
   debug(`${routes.length} routes, out ${totalAmountOut} (${Date.now() - startedAt}ms)`, routes.map(r => `${r.percent}% ${r.label}`).join(' | '))
-  return { routes, totalAmountOut, totalAmountIn: amountIn.toString(), priceImpact, splitMode: 'local' }
+  // Price impact is measured against the routes' own pools at their current price, pool fees
+  // taken. On testnet a thin pool can be priced far from every other pool: 1 USDC → LINK was shown
+  // losing 99.63% against one while paying more than any other route, and selling the LINK back
+  // returned 41 USDC. So a high figure is checked against what the output sells back for at the
+  // same size: the reference is never more than the output that resale implies. Where pools agree
+  // the resale returns less than the input, that bound sits above the pools' price, and the figure
+  // stands.
+  const spotAmountOut = routes.reduce((sum, route) => sum + route.spotOut, 0)
+  let referenceAmountOut = spotAmountOut
+  if (resaleCheck && spotAmountOut > 0 && 1 - Number(totalAmountOut) / spotAmountOut > RESALE_CHECK_IMPACT) {
+    const resale = await withDeadline(
+      findLocalRoutes(tokenOut, tokenIn, totalAmountOut.toString(), { resaleCheck: false, quick: true }), RESALE_CHECK_MS, null)
+    const back = resale ? Number(resale.totalAmountOut) : 0
+    if (back > 0) referenceAmountOut = Math.min(spotAmountOut, (Number(totalAmountOut) * Number(amountIn)) / back)
+    debug(`resale: ${totalAmountOut} back to ${back || 'none'} (input ${amountIn}), reference ${spotAmountOut} -> ${referenceAmountOut}`)
+  }
+  const priceImpact = referenceAmountOut > 0 ? Math.max(0, 1 - Number(totalAmountOut) / referenceAmountOut) : 0
+  debug(`impact ${(priceImpact * 100).toFixed(2)}% (pools' price ${(Math.max(0, 1 - Number(totalAmountOut) / spotAmountOut) * 100).toFixed(2)}%)`)
+  return { routes, totalAmountOut, totalAmountIn: amountIn.toString(), priceImpact, referenceAmountOut, splitMode: 'local' }
 }
 
 /**
