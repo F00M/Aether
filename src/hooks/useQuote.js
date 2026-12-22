@@ -355,12 +355,15 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
 
     // "0", "0.", "0.00" while typing are all zero: quoting them fired a full scan plus LI.FI and
     // Uniswap requests for nothing and surfaced "No liquidity pool found".
-    if (!tokenIn || !tokenOut || !amountIn || !(Number.parseFloat(amountIn) > 0)) {
+    // So is an amount smaller than the token's last decimal.
+    if (!tokenIn || !tokenOut || !amountIn || !(Number.parseFloat(amountIn) > 0) || parseUnits(amountIn, tokenIn.decimals) === 0n) {
       // Nothing to quote, so nothing for refresh() to re-run: the previous run still held the old
       // pair and amount, and refreshing after a swap cleared the form put that quote back on screen.
       runRef.current = null
       setQuote(null)
       setError(null)
+      // A run cut short by this change leaves the flag up, as it no longer reports its end.
+      setLoading(false)
       return
     }
     // An error answers the input that produced it; through the typing debounce the new input is
@@ -485,7 +488,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
           console.warn('Local router failed:', error)
         }
         if (!isCurrentRun()) return
-        const usedLocal = Boolean(local?.routes?.length)
+        let usedLocal = Boolean(local?.routes?.length)
 
         let fastScanImpact = 0
         let fastScanOut = 0
@@ -520,6 +523,14 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         const requote = () => (usedLocal
           ? findLocalRoutes(tokenIn, tokenOut, amountRaw, blocks())
           : findSplitRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys: blockedKeys(), enableMixed }))
+        if (!usedLocal) {
+          // Nothing the first time is usually a read that failed or a pool list that came too late,
+          // and the quoter engine finds far less than the router does: ask it again before that
+          // engine's answer goes final.
+          local = await findLocalRoutes(tokenIn, tokenOut, amountRaw, blocks()).catch(() => null)
+          if (!isCurrentRun()) return
+          usedLocal = Boolean(local?.routes?.length)
+        }
         let fullSplit = usedLocal ? local : await requote()
         if (!isCurrentRun()) return
         // Honest total for multi-route sets: one real execute() simulation replaces the engine's
@@ -601,12 +612,14 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
   }, [tokenIn, tokenOut, amountIn, slippage, swapper, blockedRouteKeys, blockedRouteSignature, publicClient])
 
   const refresh = useCallback((options = {}) => {
-    if (!runRef.current) return
-    cancelRef.current = false
     // keepCache: the caller just ran a fresh scan itself (cache is warm and current, quotes
     // expire via TTL anyway) and only needs the displayed quote re-synced — invalidating here
     // would re-fire the whole RPC burst for nothing.
     if (options.keepCache !== true) { invalidateQuoteCache(); invalidateLocalState(); invalidatePoolStates() }
+    // After the caches: a swap empties the form, and the next amount typed must not be priced on
+    // the pools as they were before it.
+    if (!runRef.current) return
+    cancelRef.current = false
     runRef.current()
   }, [])
 

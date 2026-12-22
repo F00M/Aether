@@ -319,7 +319,10 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
                   <input
                     aria-label={`${symbol} amount`}
                     value={needs[side] ? shownAmount(side) : ""}
-                    onChange={(event) => setFixed({ side, text: sanitizeAmount(event.target.value) })}
+                    onChange={(event) => {
+                      const text = sanitizeAmount(event.target.value);
+                      if (text !== null) setFixed({ side, text });
+                    }}
                     disabled={!needs[side]}
                     placeholder="0.0"
                     inputMode="decimal"
@@ -398,7 +401,10 @@ function PriceField({
         <input
           value={draft ?? shown}
           onFocus={() => setDraft(unbounded ? "" : String(Number(value.toPrecision(8))))}
-          onChange={(event) => setDraft(sanitizeAmount(event.target.value))}
+          onChange={(event) => {
+            const text = sanitizeAmount(event.target.value);
+            if (text !== null) setDraft(text);
+          }}
           onBlur={commit}
           onKeyDown={(event) => {
             if (event.key === "Enter") event.currentTarget.blur();

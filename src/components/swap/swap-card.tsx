@@ -43,7 +43,8 @@ import {
 } from "@/swap/aetherBuilder";
 import { sanitizeAmount } from "@/lib/amount-input";
 import { formatAmount } from "@/lib/format";
-import { autoVenue, handicapped, lifiExtraTxs, type VenueExtraTxs } from "@/lib/venue";
+import { autoVenue, type VenueExtraTxs } from "@/lib/venue";
+import { RefreshButton } from "@/components/ui/refresh-button";
 import { fetchLifiQuote, LIFI_DIAMOND } from "@/swap/lifi";
 import { findRoutes } from "@/swap/pathRouter";
 import { invalidatePoolStates } from "@/swap/poolState";
@@ -62,6 +63,10 @@ const SEVERE_IMPACT_PCT = 15;
 // Fly (LI.FI's Sepolia swap tool) only accepts calldata its backend signed recently. When a wrap
 // or approval ran first, the quote is re-fetched if it's older than this before the swap is sent.
 const LIFI_CALLDATA_MAX_AGE_MS = 25_000;
+// Pause before a LI.FI quote that fell short at click time is asked for again.
+const LIFI_RETRY_MS = 1_000;
+// A refresh stops waiting for the wallet's reads after this long; they still land when they answer.
+const REFRESH_WAIT_MS = 10_000;
 // Re-reads of the allowance after the last approval confirmed, 1.5 s apart, before "Approve & Swap"
 // stops waiting for it.
 const MAX_ALLOWANCE_RECHECKS = 4;
@@ -160,6 +165,8 @@ export function SwapCard() {
   const [isExecutingLifi, setIsExecutingLifi] = useState(false);
   // The user's explicit yes to a swap whose price impact is severe. Per pair+amount, like the rest.
   const [impactAccepted, setImpactAccepted] = useState(false);
+  // A press on refresh is still re-reading the balance and allowances.
+  const [refreshing, setRefreshing] = useState(false);
   // The user's tap on the rate, which shows it the other way round.
   const [rateTapped, setRateTapped] = useState(false);
 
@@ -356,10 +363,13 @@ export function SwapCard() {
   // The quote on screen answers an earlier amount: the field changed and the new quote is still in
   // the typing debounce or on its way. Its routes carry the old amount, so it is shown but never sent.
   const quoteForOtherAmount = Boolean(quote?.amountIn !== undefined && amountIn && quote.amountIn !== amountIn);
+  // An amount below the token's last decimal is 0 on chain, so no quote is coming for it.
+  const amountTooSmall = Number.parseFloat(amountIn) > 0 && parseUnits(amountIn, tokenIn.decimals) === 0n;
   // An amount with no quote yet is one on its way, from the first render on: the loading flag only
   // turns on once the quote hook's effect has run, 300 ms after the last keystroke.
   const awaitingQuote =
-    quoteLoading || quoteForOtherAmount || (!quote && !quoteError && Number.parseFloat(amountIn) > 0);
+    quoteLoading ||
+    (!amountTooSmall && (quoteForOtherAmount || (!quote && !quoteError && Number.parseFloat(amountIn) > 0)));
   const lifiActive = activeVenue === "lifi";
   const apiWins = activeVenue === "api";
 
@@ -426,7 +436,7 @@ export function SwapCard() {
       queryKey[0] === "balance" ||
       (queryKey[0] === "readContract" && (queryKey[1] as { functionName?: string } | undefined)?.functionName === "balanceOf");
     queryClient.removeQueries({ predicate, type: "inactive" });
-    void queryClient.invalidateQueries({ predicate });
+    return queryClient.invalidateQueries({ predicate });
   }, [queryClient]);
 
   const wrongNetwork = isConnected && chain?.id !== SEPOLIA_ID;
@@ -630,24 +640,27 @@ export function SwapCard() {
       let apiTx = null;
       try {
         setIsPreflighting(true);
-        const freshApi = await fetchUniswapApiQuote({
-          tokenIn,
-          tokenOut,
-          amountRaw: totalAmountIn.toString(),
-          slippage: activeSlippage,
-          swapper: address,
-        });
-        // An explicit pick is honoured as long as the API still quotes (as LI.FI's is); an
-        // automatic one must still win same-instant, after the same approval handicap that picked
-        // it: an approval already granted to the API's proxy isn't thrown away for a gain that
-        // doesn't cover the approval Aether would need.
-        const aetherOut = BigInt(quote.totalAmountOut);
-        const apiPaysMore = Boolean(freshApi) && BigInt(freshApi!.amountOut) > aetherOut;
-        const apiStillWins =
-          Boolean(freshApi) &&
-          handicapped(BigInt(freshApi!.amountOut), approvalTxs.api ?? 0) > handicapped(aetherOut, approvalTxs.aether ?? 0);
-        if (freshApi && (apiStillWins || pinnedVenue === "api")) {
-          apiTx = await fetchUniswapApiSwap(freshApi.raw);
+        const fetchApiQuote = (slippage: string) =>
+          fetchUniswapApiQuote({ tokenIn, tokenOut, amountRaw: totalAmountIn.toString(), slippage, swapper: address });
+        const freshApi = await fetchApiQuote(activeSlippage);
+        if (!freshApi) throw new Error("Uniswap API quote unavailable at click time");
+        // It goes out while it still pays the minimum that was on screen, even if Aether's quote has
+        // edged ahead since: switching asked for a second click over a difference smaller than the
+        // slippage already accepted.
+        const minAt = (out: string, slippage: string) =>
+          (BigInt(out) * (10_000n - BigInt(Math.round(parseFloat(slippage) * 100)))) / 10_000n;
+        const shownMin = quote.apiQuote ? minAt(quote.apiQuote.amountOut, activeSlippage) : 0n;
+        let held: typeof freshApi | null = freshApi;
+        if (minAt(freshApi.amountOut, activeSlippage) < shownMin) {
+          // Asked again with the slippage that brings its minimum back up to the one shown.
+          const out = Number(freshApi.amountOut);
+          const tighter = (Math.floor(((out - Number(shownMin)) / out) * 1e4) / 100).toFixed(2);
+          held = Number(tighter) > 0 ? await fetchApiQuote(tighter) : null;
+          if (held && minAt(held.amountOut, tighter) < shownMin) held = null;
+        }
+        if (held) {
+          const apiPaysMore = BigInt(held.amountOut) > BigInt(quote.totalAmountOut);
+          apiTx = await fetchUniswapApiSwap(held.raw);
           // Real preflight from the user's account — reverts surface here instead of on-chain.
           await publicClient?.call({
             account: address,
@@ -657,22 +670,15 @@ export function SwapCard() {
           });
           setAutoSlipNote(
             apiPaysMore
-              ? `The Uniswap API route pays more right now (${freshApi.amountOutFormatted} ${tokenOut.symbol}), so the swap was sent through it.`
-              : pinnedVenue === "api"
-                ? `Sent through the Uniswap API as selected (${freshApi.amountOutFormatted} ${tokenOut.symbol}).`
-                : `Sent through the Uniswap API (${freshApi.amountOutFormatted} ${tokenOut.symbol}): Aether pays slightly more but needs an approval first.`,
+              ? `The Uniswap API route pays more right now (${held.amountOutFormatted} ${tokenOut.symbol}), so the swap was sent through it.`
+              : `Sent through the Uniswap API${pinnedVenue === "api" ? " as selected" : ""} (${held.amountOutFormatted} ${tokenOut.symbol}).`,
           );
-        } else if (freshApi) {
-          // Move the selection to the aggregator: left on the API, the next click re-runs this same
-          // check against the same numbers and never reaches the wallet.
-          setPinnedVenue("aether");
+        } else {
           setPriceMovedNote(
-            "Re-checked at click time: the aggregator route now matches or beats the API. The quote is back in sync — press Swap again to execute through the aggregator.",
+            `Uniswap's price moved below the minimum shown (now about ${freshApi.amountOutFormatted} ${tokenOut.symbol}). The quote was updated — check the new price, then press Swap again.`,
           );
           refresh({ keepCache: true });
           return;
-        } else {
-          throw new Error("Uniswap API quote unavailable at click time");
         }
       } catch (error) {
         console.warn("API execution path failed, falling back to aggregator:", error);
@@ -970,42 +976,43 @@ export function SwapCard() {
       const tighter = await fetchFresh(String(slippagePct));
       return !tighter.unavailable && BigInt(tighter.amountOutMin) >= shownMin ? tighter : null;
     };
+    // LI.FI's answers move between two requests a second apart (0.1173 and 0.1407 LINK for the same
+    // trade), so one that falls short is asked for once more before the click is given up.
+    const quoteAtShownMin = async () => {
+      const ask = async () => {
+        const latest = await fetchFresh(activeSlippage);
+        return { latest, held: latest.unavailable ? null : await holdShownMin(latest) };
+      };
+      const first = await ask();
+      if (first.held) return first;
+      await new Promise((resolve) => setTimeout(resolve, LIFI_RETRY_MS));
+      const second = await ask();
+      // An answer that came once is worth more than none the second time.
+      return second.latest.unavailable ? first : second;
+    };
 
     setIsExecutingLifi(true);
     try {
       // "Checking route…" stays up until the step list is set: between the two, the button showed
       // "Swapping…" for a moment before anything was sent.
       setIsPreflighting(true);
-      let fresh = await fetchFresh(activeSlippage);
-      if (fresh.unavailable) {
+      // As on the Uniswap path: it goes out while it still pays the minimum that was on screen.
+      const { latest, held } = await quoteAtShownMin();
+      if (latest.unavailable) {
         stopBeforeSending();
         setLifiExecBroken(true);
-        setPriceMovedNote(`LI.FI no longer has a route for this trade (${fresh.reason}). The next best route is selected — press Swap again.`);
+        setPriceMovedNote(`LI.FI no longer has a route for this trade (${latest.reason}). The next best route is selected — press Swap again.`);
         return;
       }
-      // Auto-selected LI.FI must still win same-instant, after the same extra-transaction handicap
-      // that picked it; an explicit pick is honoured as long as LI.FI still quotes.
-      const aetherScore = handicapped(BigInt(quote.totalAmountOut), approvalTxs.aether ?? 0);
-      if (pinnedVenue !== "lifi" && handicapped(BigInt(fresh.amountOut), lifiExtraTxs(fresh)) <= aetherScore) {
-        // Same as the API path: select Aether, or the next click lands back here.
-        stopBeforeSending();
-        setPinnedVenue("aether");
-        setPriceMovedNote(
-          "Re-checked at click time: Aether now matches or beats LI.FI. The quote is back in sync — press Swap again to execute through Aether.",
-        );
-        refresh({ keepCache: true });
-        return;
-      }
-      const held = await holdShownMin(fresh);
       if (!held) {
         stopBeforeSending();
         setPriceMovedNote(
-          `LI.FI's price moved below the minimum shown (now about ${outText(fresh.amountOut)}). The quote was updated — check the new price, then press Swap again.`,
+          `LI.FI's price moved below the minimum shown (now about ${outText(latest.amountOut)}). The quote was updated — check the new price, then press Swap again.`,
         );
         refresh({ keepCache: true });
         return;
       }
-      fresh = held;
+      let fresh = held;
 
       const fromToken = fresh.fromToken as `0x${string}`;
       let needsApprove = false;
@@ -1049,9 +1056,8 @@ export function SwapCard() {
 
       setStep("swap", { status: "active" });
       if (Date.now() - fresh.at > LIFI_CALLDATA_MAX_AGE_MS) {
-        const again = await fetchFresh(activeSlippage);
+        const { latest: again, held: heldAgain } = await quoteAtShownMin();
         if (again.unavailable) throw new Error(`LI.FI stopped quoting (${again.reason})`);
-        const heldAgain = await holdShownMin(again);
         if (!heldAgain) {
           // What ran first (wrap, approval) is done and stays done; only the swap was held back.
           setExecSteps(null);
@@ -1137,6 +1143,33 @@ export function SwapCard() {
   // The grants are done and the swap is about to go out on its own.
   const startingSwap = swapAfterApproval && !isApproving;
 
+  const quotePending = awaitingQuote || settling;
+  const canRefresh =
+    (Boolean(address) || Number.parseFloat(amountIn) > 0) &&
+    !(isApproving || startingSwap || swapInFlight || isPreflighting || isExecutingLifi);
+  // A new quote for the amount on screen, and the balance and allowances it is checked against.
+  // What the last quote left behind goes with it: its notices, the yes to its price impact, and the
+  // venues set aside because they failed on it. A route the user picked by hand stays picked.
+  const handleRefresh = async () => {
+    setPreflightError(null);
+    setPriceMovedNote(null);
+    setAutoSlipNote(null);
+    setApiExecBroken(false);
+    setLifiExecBroken(false);
+    setImpactAccepted(false);
+    if (execSteps?.some((step) => step.status === "error")) setExecSteps(null);
+    setRefreshing(true);
+    refresh();
+    await Promise.race([
+      Promise.allSettled([
+        refetchBalances(),
+        ...(allowanceReadsOn ? [refetchAetherAllowance(), refetchApiRouterAllowance()] : []),
+      ]),
+      new Promise((resolve) => setTimeout(resolve, REFRESH_WAIT_MS)),
+    ]);
+    setRefreshing(false);
+  };
+
 
   const balanceFormatted = useMemo(() => {
     if (!address) return null;
@@ -1172,8 +1205,8 @@ export function SwapCard() {
     if (!address) return "0";
     if (balanceFormatted === null) return "…";
     const val = parseFloat(balanceFormatted);
-    return `${Number.isNaN(val) ? "0" : formatAmount(val)} ${tokenIn.symbol}`;
-  }, [balanceFormatted, tokenIn.symbol, address]);
+    return Number.isNaN(val) ? "0" : formatAmount(val);
+  }, [balanceFormatted, address]);
 
   const approvalLabel = useMemo(() => {
     if (isETH || isWrapMode) return null;
@@ -1197,6 +1230,7 @@ export function SwapCard() {
     if (!isConnected) return "Connect wallet";
     if (wrongNetwork) return "Switch to Sepolia";
     if (!(Number.parseFloat(amountIn) > 0)) return "Enter an amount";
+    if (amountTooSmall) return "Amount too small";
     if (insufficientBalance) return `Insufficient ${tokenIn.symbol}`;
     if (isExecutingLifi) {
       const index = (execSteps ?? []).findIndex((step) => step.status === "active");
@@ -1327,45 +1361,12 @@ export function SwapCard() {
         <header className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <h2 className="text-[15px] font-semibold tracking-tight">{title}</h2>
-            <button
-              type="button"
-              onClick={() => {
-                // A new quote for the amount on screen, and the balance and allowances it is
-                // checked against.
-                refresh();
-                refetchBalances();
-                if (allowanceReadsOn) {
-                  refetchAetherAllowance();
-                  refetchApiRouterAllowance();
-                }
-              }}
-              title="Refresh price"
-              aria-label="Refresh price"
-              className="flex size-9 items-center justify-center rounded-lg border border-line text-ink-2 transition-colors hover:border-line-2 hover:text-ink sm:size-8"
-            >
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path
-                  d="M1 4s1-3 7-3a7 7 0 0 1 7 7M15 12s-1 3-7 3a7 7 0 0 1-7-7"
-                  stroke="currentColor"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                />
-                <polyline
-                  points="1,1 1,4 4,4"
-                  stroke="currentColor"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <polyline
-                  points="15,15 15,12 12,12"
-                  stroke="currentColor"
-                  strokeWidth="1.8"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </button>
+            <RefreshButton
+              busy={refreshing || quotePending}
+              disabled={!canRefresh}
+              label="Refresh price and balance"
+              onClick={() => void handleRefresh()}
+            />
           </div>
           {wrongNetwork ? (
             <span className="rounded-md border border-neg/25 bg-neg/8 px-2 py-1 text-[12px] font-medium text-neg">
@@ -1388,9 +1389,11 @@ export function SwapCard() {
                 type="button"
                 onClick={() => fillBalanceShare(100)}
                 // The padding is tap area only; the negative margin keeps the row's height.
-                className="nums -my-2.5 py-2.5 text-[13px] text-ink-2 transition-colors hover:text-accent"
+                className="nums -my-2.5 whitespace-nowrap py-2.5 text-[13px] text-ink-2 transition-colors hover:text-accent"
               >
                 Balance: {balanceLabel}
+                {/* On a phone a long balance and its symbol broke the row in two; the token is named below it. */}
+                {address && balanceFormatted !== null ? <span className="max-sm:hidden"> {tokenIn.symbol}</span> : null}
               </button>
             </div>
           </div>
@@ -1401,7 +1404,10 @@ export function SwapCard() {
             <input
               id="amount-in"
               value={amountIn}
-              onChange={(e) => setAmountIn(sanitizeAmount(e.target.value))}
+              onChange={(e) => {
+                const next = sanitizeAmount(e.target.value);
+                if (next !== null) setAmountIn(next);
+              }}
               placeholder="0.0"
               inputMode="decimal"
               autoComplete="off"
@@ -1640,7 +1646,8 @@ export function SwapCard() {
           tokenIn={tokenIn}
           tokenOut={tokenOut}
           quoteLoading={awaitingQuote || refining}
-          amountIn={amountIn}
+          // "0", or less than the token can carry, gets no routes: its placeholders never filled in.
+          amountIn={Number.parseFloat(amountIn) > 0 && !amountTooSmall ? amountIn : ""}
           activeVenue={activeVenue}
           autoVenue={bestVenue}
           pinnedVenue={pinnedVenue && venueOuts[pinnedVenue] !== undefined ? pinnedVenue : null}

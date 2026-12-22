@@ -241,6 +241,25 @@ input:not([type="checkbox"]):not([type="radio"]):focus-visible {
   background-color: var(--color-inset-2);
   animation: skeleton-pulse 1.4s ease-in-out infinite;
 }
+/* One iteration of the refresh icon: it looks the same every half turn. */
+@keyframes half-turn {
+  to {
+    transform: rotate(180deg);
+  }
+}
+.animate-half-turn {
+  animation: half-turn 500ms linear infinite;
+}
+@keyframes half-fade {
+  50% {
+    opacity: 0.3;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-half-turn {
+    animation-name: half-fade;
+  }
+}
 .skeleton-text {
   display: inline-block;
   width: 92px;
