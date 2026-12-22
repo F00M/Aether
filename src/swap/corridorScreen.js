@@ -10,14 +10,13 @@
 // Screening only ORDERS candidates. The winners still go through the real quoter and the
 // execute() simulation, so an optimistic local number can cost a few quote calls but can never
 // reach the screen or the chain.
-import { FEE_TIERS, ETH_ADDRESS, POOL_FACTORY, QUOTER_V2, V2_FACTORY, V4_QUOTER, WETH } from './quoteConfig'
+import { FEE_TIERS, ETH_ADDRESS, POOL_FACTORY, QUOTER_V2, STATE_VIEW, V2_FACTORY, V4_QUOTER, WETH } from './quoteConfig'
 import { client, overRouteGasBudget } from './quoteProviders'
 import { quoterAbi, v4QuoterAbi } from './quoteAbis'
 import { v2AmountOut, v3AmountOut, v4PoolIdOf } from './localQuote'
 import { feedV2Pair, feedV3Pools, feedV4PoolsFor } from './poolFeed'
 import { addressWord, readCalls, resultWord, selector, uintWord } from './multicall3'
 
-const STATE_VIEW = '0xE1Dd9c3fA50EDB962E442f60DfBc432e24537E4C'
 // The reads the screen makes by the thousand (see multicall3.js), and how many 32-byte words each
 // answers with — a shorter answer is not that contract and is treated as a failed call.
 const GET_PAIR = selector('function getPair(address,address)')

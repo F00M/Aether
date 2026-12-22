@@ -25,7 +25,6 @@ export const ERC20_ABI: Abi;
 export const PERMIT2_ABI: Abi;
 export const WETH_ABI: Abi;
 export const AETHER_AGGREGATOR_ABI: Abi;
-export const UNIVERSAL_ROUTER_ABI: Abi;
 
 export type AetherParams = {
   amountIn: bigint;
@@ -74,16 +73,3 @@ export function classifyFailingRoutes(args: {
   deadline: bigint;
   slippage: string;
 }): Promise<{ key: string; label: string; reason: string }[]>;
-
-export function buildSwapCalldata(args: {
-  routes: Route[];
-  tokenIn: Token;
-  tokenOut: Token;
-  totalAmountIn: bigint;
-  totalAmountOutMin: bigint;
-  recipient: `0x${string}`;
-}): {
-  commands: `0x${string}`;
-  inputs: readonly `0x${string}`[];
-  value: bigint;
-};

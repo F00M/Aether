@@ -9,6 +9,7 @@
 import { keccak256, toFunctionSelector } from 'viem'
 
 import { client } from './quoteProviders'
+import { readPools } from './poolReader'
 import { decodeState, readCalls as readCallsWith, readPoolStates, readSlots as readSlotsWith, shortKey, signed, v4StateSlot, word, wordAt } from './poolReads'
 
 const TICK_BITMAP = toFunctionSelector('function tickBitmap(int16)')
@@ -86,9 +87,9 @@ function fresh(key, maxAge) {
   const since = maxAge > STATE_TTL_MS ? 0 : pricesFrom
   const usable = entry => entry && entry.at >= since && Date.now() - entry.at < maxAge
   const hit = states.get(key)
-  if (usable(hit)) return hit
   const seed = seeded.get(shortKey(key))
-  return usable(seed) ? seed : null
+  const newest = !hit || seed?.at > hit.at ? seed : hit
+  return usable(newest) ? newest : null
 }
 
 /**
@@ -140,17 +141,18 @@ export async function loadStates(pools, { includeDead = false, maxAge = STATE_TT
     todo[kind].forEach((pool, i) => {
       const state = read[kind][i]
       if (state === undefined) return            // read failed: say nothing about this pool
-      states.set(pool.key, { at: now, state })
-      if (state) {
-        out.set(pool.key, state)
-        if (deadPools().delete(shortKey(pool.key))) persistDead()
-      } else {
-        deadPools().set(shortKey(pool.key), now)
-        persistDead()
-      }
+      keepState(pool, state, now)
+      if (state) out.set(pool.key, state)
     })
   }
   return out
+}
+
+function keepState(pool, state, now) {
+  states.set(pool.key, { at: now, state })
+  if (!state) deadPools().set(shortKey(pool.key), now)
+  else if (!deadPools().delete(shortKey(pool.key))) return
+  persistDead()
 }
 
 // ------------------------------------------------------------------ ticks
@@ -171,11 +173,13 @@ const compress = (tick, spacing) => {
   return compressed
 }
 
+const centreWord = (tick, spacing) => compress(tick, spacing) >> 8
+
 function cachedTicks(pool, state, span) {
   const hit = tickCache.get(pool.key)
   if (!hit || Date.now() - hit.at > TICKS_TTL_MS || hit.span < span) return null
   // Still useful only while the price sits inside the words that were read.
-  const centre = compress(state.tick, pool.tickSpacing) >> 8
+  const centre = centreWord(state.tick, pool.tickSpacing)
   return hit.words.has(centre) ? hit : null
 }
 
@@ -197,7 +201,7 @@ export async function loadTicks(entries) {
 
   // Round one: bitmap words around the price.
   const wordPlan = todo.map(({ pool, state, span }) => {
-    const centre = compress(state.tick, pool.tickSpacing) >> 8
+    const centre = centreWord(state.tick, pool.tickSpacing)
     const reach = wordSpan(pool.tickSpacing) * span
     const words = []
     for (let w = centre - reach; w <= centre + reach; w++) words.push(w)
@@ -262,6 +266,47 @@ async function readByKind(todo, plan, describe) {
     if (data === null || data === undefined) return null
     return item.ticks ? signed(wordAt(data, 1), 256) : wordAt(data, 0)
   }))
+}
+
+/**
+ * State and ticks of `entries` ({ pool, span }) as they are now, in one trip to the RPC: see
+ * poolReader.js. Returns Map(key -> { state, ticks }), with a null state for a pool that cannot
+ * trade; a pool whose read failed is left out. What loadStates or loadTicks would answer from
+ * their caches is not read again.
+ */
+export async function loadPools(entries) {
+  const out = new Map()
+  const todo = []
+  for (const { pool, span = 1 } of entries) {
+    const held = fresh(pool.key, STATE_TTL_MS)
+    if (isDeadPool(pool.key) || (held && !held.state)) {
+      out.set(pool.key, { state: null })
+      continue
+    }
+    const last = held ?? states.get(pool.key) ?? seeded.get(shortKey(pool.key))
+    const ticks = pool.kind !== 'v2' && last?.state ? cachedTicks(pool, last.state, span) : null
+    if (held && (ticks || pool.kind === 'v2')) {
+      out.set(pool.key, { state: held.state, ticks })
+      continue
+    }
+    const reach = pool.kind === 'v2' || ticks ? undefined : wordSpan(pool.tickSpacing) * span
+    todo.push({ pool, span, reach })
+  }
+  if (!todo.length) return out
+
+  const now = Date.now()
+  const answers = await readPools(todo, request => client.request(request), centreWord)
+  todo.forEach(({ pool, span, reach }, i) => {
+    const answer = answers[i]
+    if (!answer) return
+    keepState(pool, answer.state, now)
+    if (!answer.state) return void out.set(pool.key, { state: null })
+    if (reach !== undefined) tickCache.set(pool.key, { at: now, span, words: answer.words, net: answer.net })
+    // The price may have left the words read earlier: then its ticks are still to be read.
+    const ticks = pool.kind === 'v2' ? null : cachedTicks(pool, answer.state, span)
+    if (ticks || pool.kind === 'v2') out.set(pool.key, { state: answer.state, ticks })
+  })
+  return out
 }
 
 /** When the state of `key` was read (ms epoch), or 0 if it never was. */

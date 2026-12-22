@@ -246,6 +246,7 @@ let indexing = null   // the stored copy being indexed; null once `snapshot` hol
 let persistedTo = 0
 let inflight = null
 let lastRefreshAt = 0
+let caughtUpAt = 0   // when the feed was last known to reach the newest block
 let askedForOld = false   // the server's feed was asked for on this page
 
 function ensureLoaded() {
@@ -275,6 +276,7 @@ async function refreshFeed() {
   ensureLoaded()
   // New rows are merged into the same arrays the index is being built from: let it finish first.
   if (indexing) await indexing
+  const startedAt = Date.now()
   const latest = await getLatestBlockNumber()
   if (latest === 0n) return snapshot
   // A copy without the older V2/V3 pools (stored before the server listed them, or scanned here
@@ -286,7 +288,10 @@ async function refreshFeed() {
   }
   const recentFloor = latest > FEED_LOOKBACK ? latest - FEED_LOOKBACK : 0n
   const fromBlock = raw.to > 0 ? BigInt(raw.to) + 1n : null
-  if (fromBlock !== null && fromBlock > latest) return snapshot
+  if (fromBlock !== null && fromBlock > latest) {
+    caughtUpAt = startedAt
+    return snapshot
+  }
 
   const [v4, v3, v2] = await Promise.all([
     scanRange(POOL_MANAGER, TOPIC_V4_INITIALIZE, fromBlock ?? V4_DEPLOY_BLOCK, latest),
@@ -299,7 +304,10 @@ async function refreshFeed() {
   // instead of becoming a permanent hole.
   const added = await mergeLogs({ v4Logs: v4.logs, v3Logs: v3.logs, v2Logs: v2.logs })
   const complete = v4.complete && v3.complete && v2.complete
-  if (complete) raw.to = Number(latest)
+  if (complete) {
+    raw.to = Number(latest)
+    caughtUpAt = startedAt
+  }
 
   // Nearly every refresh finds no new pool. Re-indexing ~17k pools and rewriting the stored copy
   // for those was a 100ms+ hitch every 15s while a quote was on screen; now the watermark just
@@ -350,9 +358,10 @@ function withDeadline(promise, ms, fallback) {
 /**
  * Brings the feed up to date (throttled, in-flight deduped) and returns the freshest snapshot the
  * deadline allows. Past the deadline the previous snapshot (or null on a cold first load) comes
- * back while the scan keeps running and lands for the next quote.
+ * back while the scan keeps running and lands for the next quote. A caller that can do without the
+ * pools of the last `maxAgeMs` gets a feed that recent at once, and the scan runs behind it.
  */
-export function loadPoolFeed({ timeoutMs = 8_000 } = {}) {
+export function loadPoolFeed({ timeoutMs = 8_000, maxAgeMs = 0 } = {}) {
   ensureLoaded()
   const now = Date.now()
   if (!inflight && now - lastRefreshAt >= FEED_REFRESH_MS) {
@@ -361,6 +370,7 @@ export function loadPoolFeed({ timeoutMs = 8_000 } = {}) {
       .catch(() => snapshot)
       .finally(() => { inflight = null })
   }
+  if (snapshot && now - caughtUpAt < maxAgeMs) return Promise.resolve(snapshot)
   if (!inflight) return indexing ? withDeadline(indexing.then(() => snapshot), timeoutMs, () => snapshot) : Promise.resolve(snapshot)
   return withDeadline(inflight, timeoutMs, () => snapshot)
 }

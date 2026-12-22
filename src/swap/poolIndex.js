@@ -76,9 +76,26 @@ function loadStore() {
 
 const store = loadStore()  // token -> { to: number, n: { neighbor: [v2Count, v3Count] } }
 
-/** Whether this token's pool history has been scanned here before (a later scan only catches up). */
-export function hasNeighborHistory(address) {
-  return Boolean(store[address.toLowerCase()])
+// How long a scanned history stands before it is caught up (the pool feed carries the newest pools),
+// and how long after a scan that failed or missed a range it is tried again.
+const HISTORY_REFRESH_MS = 10 * 60_000
+const HISTORY_RETRY_MS = 2 * 60_000
+const catchUpAt = new Map()   // token -> when its history is next scanned
+
+/**
+ * The tokens this one was ever pooled with, as far as they are known here: { neighbor: [v2Count,
+ * v3Count] }, or null when its history was never scanned. Answers at once; a history not looked at
+ * lately (or never) is caught up behind it, for the next quote. The scan's log queries can take
+ * seconds, which every first quote of a token used to wait for.
+ */
+export function knownNeighbors(address) {
+  const key = address.toLowerCase()
+  if (Date.now() >= (catchUpAt.get(key) ?? 0)) {
+    catchUpAt.set(key, Infinity)
+    const next = wait => catchUpAt.set(key, Date.now() + wait)
+    getTokenNeighbors(key).then(({ complete }) => next(complete ? HISTORY_REFRESH_MS : HISTORY_RETRY_MS), () => next(HISTORY_RETRY_MS))
+  }
+  return store[key]?.n ?? null
 }
 
 function persistStore() {
