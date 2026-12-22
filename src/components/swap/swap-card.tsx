@@ -217,19 +217,23 @@ export function SwapCard() {
   const isWrapMode = isEthWethPair(tokenIn, tokenOut) as boolean;
   const tokenAddress = (isETH ? WETH_ADDRESS : tokenIn.address) as `0x${string}`;
 
-  // One small notice per transaction, in the corner: sent, then confirmed or failed. It keeps the
-  // description it was first given, so editing the form afterwards doesn't relabel a sent swap.
-  const action = isWrapMode ? (isETH ? "Wrap" : "Unwrap") : "Swap";
+  // What the click asked for. The form can show another pair by the time the swap confirms, so the
+  // notice and the busy button name the swap that was sent, not the one on screen.
+  const [started, setStarted] = useState({ action: "Swap", detail: "" });
+  const sentNotice = useRef<{ hash: string; action: string; detail: string } | null>(null);
+  // One small notice per transaction, in the corner: sent, then confirmed or failed.
   useEffect(() => {
     if (!txHash) return;
+    if (sentNotice.current?.hash !== txHash) sentNotice.current = { hash: txHash, ...started };
+    const { action, detail } = sentNotice.current;
     notify({
       id: txHash,
       hash: txHash,
       status: receiptStatus === "success" ? "success" : receiptStatus === "error" ? "error" : "pending",
       title: `${action} ${receiptStatus === "success" ? "confirmed" : receiptStatus === "error" ? "failed" : "submitted"}`,
-      detail: `${amountIn} ${tokenIn.symbol} → ${tokenOut.symbol}`,
+      detail,
     });
-  }, [txHash, receiptStatus, action, amountIn, tokenIn.symbol, tokenOut.symbol]);
+  }, [txHash, receiptStatus, started]);
   useEffect(() => {
     if (!pendingTxHash) return;
     notify({
@@ -588,6 +592,10 @@ export function SwapCard() {
   const startSwap = async (run: () => Promise<void>) => {
     if (swapLock.current) return;
     swapLock.current = true;
+    setStarted({
+      action: isWrapMode ? (isETH ? "Wrap" : "Unwrap") : "Swap",
+      detail: `${amountIn} ${tokenIn.symbol} → ${tokenOut.symbol}`,
+    });
     setSwapStarting(true);
     try {
       await run();
@@ -1237,7 +1245,7 @@ export function SwapCard() {
       if (index >= 0 && execSteps) return `Step ${index + 1}/${execSteps.length}: ${execSteps[index].label}…`;
     }
     if (isPreflighting) return "Checking route…";
-    if (swapInFlight) return isWrapMode ? (isETH ? "Wrapping…" : "Unwrapping…") : "Swapping…";
+    if (swapInFlight) return started.action === "Swap" ? "Swapping…" : `${started.action}ping…`;
     if (awaitingQuote || settling) return "Fetching best price…";
     if (needsImpactConsent && !impactAccepted) return "Confirm the price impact first";
     if (isApproving) return "Step 1/1: Approving…";
