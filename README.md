@@ -1,6 +1,6 @@
 # Aether
 
-DEX aggregator on Sepolia: [aether-testnet.vercel.app](https://aether-testnet.vercel.app)
+Aggregator on Sepolia: [aether-testnet.vercel.app](https://aether-testnet.vercel.app)
 
 ## Concept
 
