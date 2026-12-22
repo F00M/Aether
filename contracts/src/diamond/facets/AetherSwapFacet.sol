@@ -7,10 +7,7 @@ import { LibPoolSwap } from "../libraries/LibPoolSwap.sol";
 contract AetherSwapFacet {
     using SafeTransferV2 for IERC20V2;
 
-    string public constant VERSION = "3.2.0";
-
-    uint160 private constant MAX_UINT160 = type(uint160).max;
-    uint48 private constant PERMIT2_EXPIRATION = type(uint48).max;
+    string public constant VERSION = "3.3.0";
 
     enum LegType {
         V3_SINGLE,
@@ -59,6 +56,14 @@ contract AetherSwapFacet {
         uint256 deadline;
         Route[] routes;
         address[] dustTokens;
+    }
+
+    struct Balances {
+        uint256 native;
+        uint256 weth;
+        uint256 input;
+        uint256 output;
+        uint256[] dust;
     }
 
     event UniversalRouterCall(address indexed target, address indexed tokenIn, uint256 amountIn, uint256 value);
@@ -110,15 +115,16 @@ contract AetherSwapFacet {
     function execute(SwapParams calldata params) external payable nonReentrant returns (uint256 amountOut) {
         if (LibAether.store().paused) revert Paused();
         if (block.timestamp > params.deadline) revert DeadlineExpired();
-        if (params.recipient == address(0)) revert InvalidRecipient();
+        if (params.recipient == address(0) || params.recipient == address(this)) revert InvalidRecipient();
         if (params.amountIn == 0 || params.routes.length == 0) revert InvalidAmount();
+        if (params.tokenIn == params.tokenOut) revert InvalidRoute();
 
         address inputToken = _normalizeToken(params.tokenIn);
         address outputToken = _normalizeToken(params.tokenOut);
-        address outputAsset = params.tokenOut;
         _checkTokenAllowed(inputToken);
         _checkTokenAllowed(outputToken);
 
+        Balances memory start = _balancesBefore(params);
         if (params.tokenIn == address(0)) {
             if (msg.value != params.amountIn) revert InvalidAmount();
         } else {
@@ -126,58 +132,120 @@ contract AetherSwapFacet {
             IERC20V2(inputToken).safeTransferFrom(msg.sender, address(this), params.amountIn);
         }
 
-        uint256 totalRouteInput;
-        uint256 outputBefore = _balanceOfAsset(outputAsset);
+        _runRoutes(params, start.output);
+
+        uint256 feeAmount;
+        (amountOut, feeAmount) = _payOut(params, start.output);
+        uint256 unspent = _refund(params, start, inputToken);
+        uint256 spent = unspent < params.amountIn ? params.amountIn - unspent : 0;
+
+        emit SwapExecuted(msg.sender, params.recipient, inputToken, outputToken, spent, amountOut, feeAmount);
+    }
+
+    function _balancesBefore(SwapParams calldata params) internal view returns (Balances memory start) {
+        start.native = address(this).balance - msg.value;
+        start.weth = _balanceOfAsset(LibAether.store().weth);
+        start.input = params.tokenIn == address(0) ? start.native : _balanceOfAsset(params.tokenIn);
+        start.output = params.tokenOut == address(0) ? start.native : _balanceOfAsset(params.tokenOut);
+        start.dust = new uint256[](params.dustTokens.length);
+        for (uint256 i = 0; i < params.dustTokens.length; i++) {
+            if (params.dustTokens[i] != address(0)) start.dust[i] = _balanceOfAsset(params.dustTokens[i]);
+        }
+    }
+
+    function _runRoutes(SwapParams calldata params, uint256 outputBalance) internal {
+        uint256 inputLeft = params.amountIn;
 
         for (uint256 i = 0; i < params.routes.length; i++) {
             Route calldata route = params.routes[i];
             if (route.amountIn == 0 || route.legs.length == 0) revert InvalidRoute();
-            totalRouteInput += route.amountIn;
+            if (route.amountIn > inputLeft) revert InvalidAmount();
+            inputLeft -= route.amountIn;
 
-            uint256 routeOutputBefore = _balanceOfAsset(outputAsset);
+            _runLegs(i, route, params.tokenIn, params.tokenOut);
 
-            for (uint256 j = 0; j < route.legs.length; j++) {
-                Leg calldata leg = route.legs[j];
-                uint256 legAmountIn = leg.amountIn;
-                if (legAmountIn == 0) {
-                    legAmountIn = j == 0 ? route.amountIn : _balanceOfAsset(leg.tokenIn);
-                }
-                uint256 legAmountOut = _executeLeg(leg, legAmountIn);
-                emit LegExecuted(i, j, leg.legType, leg.tokenIn, leg.tokenOut, legAmountIn, legAmountOut);
-            }
-
-            uint256 routeAmountOut = _balanceOfAsset(outputAsset) - routeOutputBefore;
+            uint256 outputAfter = _balanceOfAsset(params.tokenOut);
+            if (outputAfter < outputBalance) revert InsufficientOutput();
+            uint256 routeAmountOut = outputAfter - outputBalance;
             if (routeAmountOut < route.minAmountOut) revert InsufficientOutput();
+            outputBalance = outputAfter;
             emit RouteExecuted(i, route.amountIn, routeAmountOut);
         }
+    }
 
-        if (totalRouteInput > params.amountIn) revert InvalidAmount();
+    function _runLegs(uint256 routeIndex, Route calldata route, address tokenIn, address tokenOut) internal {
+        address held = _normalizeToken(tokenIn);
+        uint256 available = route.amountIn;
 
-        uint256 grossOut = _balanceOfAsset(outputAsset) - outputBefore;
-        uint256 feeAmount = _takeFee(outputAsset, grossOut);
+        for (uint256 j = 0; j < route.legs.length; j++) {
+            Leg calldata leg = route.legs[j];
+            if (_normalizeToken(leg.tokenIn) != held) revert InvalidRoute();
+            uint256 legAmountIn = leg.amountIn == 0 ? available : leg.amountIn;
+            if (legAmountIn > available) revert InvalidAmount();
+
+            available = _executeLeg(leg, legAmountIn);
+            held = _normalizeToken(leg.tokenOut);
+            emit LegExecuted(routeIndex, j, leg.legType, leg.tokenIn, leg.tokenOut, legAmountIn, available);
+        }
+
+        if (held != _normalizeToken(tokenOut)) revert InvalidRoute();
+    }
+
+    function _payOut(
+        SwapParams calldata params,
+        uint256 outputBefore
+    ) internal returns (uint256 amountOut, uint256 feeAmount) {
+        uint256 grossOut = _balanceOfAsset(params.tokenOut) - outputBefore;
+        feeAmount = _takeFee(params.tokenOut, grossOut);
         amountOut = grossOut - feeAmount;
-        if (amountOut < params.minAmountOut) revert InsufficientOutput();
 
         if (params.tokenOut == address(0)) {
             _sendNative(params.recipient, amountOut);
         } else if (params.unwrapWeth) {
             address weth = LibAether.store().weth;
-            if (outputToken != weth) revert InvalidRoute();
+            if (params.tokenOut != weth) revert InvalidRoute();
             IWETH9V2(weth).withdraw(amountOut);
             _sendNative(params.recipient, amountOut);
         } else {
-            IERC20V2(outputToken).safeTransfer(params.recipient, amountOut);
+            uint256 recipientBefore = IERC20V2(params.tokenOut).balanceOf(params.recipient);
+            IERC20V2(params.tokenOut).safeTransfer(params.recipient, amountOut);
+            uint256 received = IERC20V2(params.tokenOut).balanceOf(params.recipient) - recipientBefore;
+            if (received < amountOut) amountOut = received;
         }
 
-        _refundDustAsset(params.tokenIn, msg.sender);
+        if (amountOut == 0 || amountOut < params.minAmountOut) revert InsufficientOutput();
+    }
+
+    function _refund(
+        SwapParams calldata params,
+        Balances memory start,
+        address inputToken
+    ) internal returns (uint256 unspent) {
+        address weth = LibAether.store().weth;
+        uint256 nativeLeft = _gained(address(0), start.native);
+        uint256 wethLeft = _gained(weth, start.weth);
+
+        if (inputToken == weth) {
+            unspent = nativeLeft + wethLeft;
+            _sendAsset(address(0), msg.sender, nativeLeft);
+            _sendAsset(weth, msg.sender, wethLeft);
+        } else {
+            unspent = _gained(inputToken, start.input);
+            _sendAsset(inputToken, msg.sender, unspent);
+            _refundOutput(address(0), nativeLeft);
+            _refundOutput(weth, wethLeft);
+        }
+
         for (uint256 i = 0; i < params.dustTokens.length; i++) {
-            address dustToken = _normalizeToken(params.dustTokens[i]);
-            if (params.tokenOut == address(0) || dustToken != outputToken) {
-                _refundDustAsset(params.dustTokens[i], msg.sender);
-            }
+            address token = params.dustTokens[i];
+            if (token == address(0) || token == weth || token == inputToken) continue;
+            _refundOutput(token, _gained(token, start.dust[i]));
         }
+    }
 
-        emit SwapExecuted(msg.sender, params.recipient, inputToken, outputToken, params.amountIn, amountOut, feeAmount);
+    function _refundOutput(address asset, uint256 amount) internal {
+        if (amount == 0) return;
+        _sendAsset(asset, msg.sender, amount - _takeFee(asset, amount));
     }
 
     function _executeLeg(Leg calldata leg, uint256 amountIn) internal returns (uint256 amountOut) {
@@ -190,6 +258,7 @@ contract AetherSwapFacet {
         address weth = LibAether.store().weth;
 
         if (leg.legType == LegType.WRAP_ETH) {
+            if (tokenIn != weth || tokenOut != weth) revert InvalidRoute();
             if (address(this).balance < amountIn) revert InvalidAmount();
             uint256 beforeWeth = IERC20V2(weth).balanceOf(address(this));
             IWETH9V2(weth).deposit{ value: amountIn }();
@@ -199,7 +268,7 @@ contract AetherSwapFacet {
         }
 
         if (leg.legType == LegType.UNWRAP_WETH) {
-            if (tokenIn != weth) revert InvalidRoute();
+            if (tokenIn != weth || tokenOut != weth) revert InvalidRoute();
             uint256 beforeNative = address(this).balance;
             IWETH9V2(weth).withdraw(amountIn);
             amountOut = address(this).balance - beforeNative;
@@ -224,7 +293,7 @@ contract AetherSwapFacet {
                 })
             );
         } else if (leg.legType == LegType.V3_PATH) {
-            if (leg.path.length == 0) revert InvalidRoute();
+            if (leg.path.length < 43 || address(bytes20(leg.path[:20])) != tokenIn) revert InvalidRoute();
             address v3Router = LibAether.store().v3Router;
             IERC20V2(tokenIn).forceApprove(v3Router, amountIn);
             IV3SwapRouterV2(v3Router).exactInput(
@@ -262,37 +331,43 @@ contract AetherSwapFacet {
         LibAether.Storage storage s = LibAether.store();
         if (!s.allowedExternalTarget[target]) revert InvalidTarget();
 
-        bool nativeInput = leg.tokenIn == address(0);
-
-        if (nativeInput) {
-            if (leg.value != amountIn || address(this).balance < leg.value) revert InvalidAmount();
-        } else if (tokenIn == s.weth && leg.value > 0) {
-            if (leg.value > amountIn) revert InvalidAmount();
+        uint256 tokenAmount = amountIn;
+        if (leg.tokenIn == address(0)) {
+            if (leg.value != amountIn) revert InvalidAmount();
+            tokenAmount = 0;
+        } else if (leg.value > 0) {
+            if (tokenIn != s.weth || leg.value > amountIn) revert InvalidAmount();
             IWETH9V2(s.weth).withdraw(leg.value);
-        } else if (leg.value > 0 && address(this).balance < leg.value) {
-            revert InvalidAmount();
+            tokenAmount = amountIn - leg.value;
         }
 
-        if (!nativeInput && amountIn > 0) {
-            IERC20V2(tokenIn).ensureAllowance(s.permit2, amountIn);
-            IPermit2V2(s.permit2).approve(tokenIn, target, MAX_UINT160, PERMIT2_EXPIRATION);
-            IERC20V2(tokenIn).forceApprove(target, amountIn);
+        bool viaPermit2 = target == s.universalRouter;
+        if (tokenAmount > 0) {
+            if (viaPermit2) {
+                if (tokenAmount > type(uint160).max) revert InvalidAmount();
+                IERC20V2(tokenIn).ensureAllowance(s.permit2, tokenAmount);
+                IPermit2V2(s.permit2).approve(tokenIn, target, uint160(tokenAmount), 0);
+            } else {
+                IERC20V2(tokenIn).forceApprove(target, tokenAmount);
+            }
         }
 
         (bool ok, bytes memory reason) = target.call{ value: leg.value }(leg.callData);
         if (!ok) revert ExternalCallFailed(reason);
+
+        if (tokenAmount > 0) {
+            if (viaPermit2) {
+                IPermit2V2(s.permit2).approve(tokenIn, target, 0, 0);
+            } else {
+                IERC20V2(tokenIn).clearAllowance(target);
+            }
+        }
     }
 
-    function _takeFee(address outputAsset, uint256 amountOut) internal returns (uint256 feeAmount) {
+    function _takeFee(address asset, uint256 amount) internal returns (uint256 feeAmount) {
         LibAether.Storage storage s = LibAether.store();
-        if (s.feeBps == 0 || amountOut == 0) return 0;
-        feeAmount = amountOut * s.feeBps / 10000;
-        if (feeAmount == 0) return 0;
-        if (outputAsset == address(0)) {
-            _sendNative(s.feeRecipient, feeAmount);
-        } else {
-            IERC20V2(_normalizeToken(outputAsset)).safeTransfer(s.feeRecipient, feeAmount);
-        }
+        feeAmount = amount * s.feeBps / 10000;
+        _sendAsset(asset, s.feeRecipient, feeAmount);
     }
 
     function _normalizeToken(address token) internal view returns (address) {
@@ -308,17 +383,17 @@ contract AetherSwapFacet {
         if (s.strictTokenList && !s.allowedToken[token]) revert TokenNotAllowed(token);
     }
 
-    function _refundDust(address token, address to) internal {
-        uint256 dust = IERC20V2(token).balanceOf(address(this));
-        if (dust > 0) IERC20V2(token).safeTransfer(to, dust);
+    function _gained(address asset, uint256 before) internal view returns (uint256) {
+        uint256 current = _balanceOfAsset(asset);
+        if (current < before) revert InvalidAmount();
+        return current - before;
     }
 
-    function _refundDustAsset(address token, address to) internal {
-        if (token == address(0)) {
-            uint256 dust = address(this).balance;
-            if (dust > 0) _sendNative(to, dust);
+    function _sendAsset(address asset, address to, uint256 amount) internal {
+        if (asset == address(0)) {
+            _sendNative(to, amount);
         } else {
-            _refundDust(_normalizeToken(token), to);
+            IERC20V2(asset).safeTransfer(to, amount);
         }
     }
 

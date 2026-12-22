@@ -77,10 +77,17 @@ library SafeTransferV2 {
     }
 
     function ensureAllowance(IERC20V2 token, address spender, uint256 amount) internal {
+        if (_allowance(token, spender) < amount) forceApprove(token, spender, amount);
+    }
+
+    function clearAllowance(IERC20V2 token, address spender) internal {
+        if (_allowance(token, spender) > 0) forceApprove(token, spender, 0);
+    }
+
+    function _allowance(IERC20V2 token, address spender) private view returns (uint256) {
         (bool ok, bytes memory data) = address(token).staticcall(
             abi.encodeWithSelector(token.allowance.selector, address(this), spender)
         );
-        if (ok && data.length >= 32 && abi.decode(data, (uint256)) >= amount) return;
-        forceApprove(token, spender, amount);
+        return ok && data.length >= 32 ? abi.decode(data, (uint256)) : 0;
     }
 }
