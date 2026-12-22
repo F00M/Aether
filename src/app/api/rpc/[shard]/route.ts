@@ -15,7 +15,11 @@ import { serverRpcUrls } from "@/lib/rpc-upstreams";
  * lanes without telling it which providers are behind them. A shard whose upstream fails over to
  * the next one in the list.
  */
-const PER_MINUTE = 1200;
+// Calls, not requests: a batch counts as many times as it has calls. The app sends eight at most in
+// one. Peaks measured: swaps made back to back 460 calls a minute, a first visit without the server's
+// pool snapshot 258.
+const CALLS_PER_MINUTE = 2000;
+const MAX_BATCH_CALLS = 40;
 const MAX_BODY_BYTES = 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 20_000;
 const TOTAL_BUDGET_MS = 25_000;
@@ -58,15 +62,12 @@ const ALLOWED_METHODS = new Set([
 
 type RpcCall = { method?: unknown; id?: unknown };
 
-function methodsAllowed(payload: unknown): boolean {
-  const calls: RpcCall[] = Array.isArray(payload) ? payload : [payload as RpcCall];
-  if (!calls.length) return false;
-  return calls.every((call) => typeof call?.method === "string" && ALLOWED_METHODS.has(call.method));
+function methodsAllowed(calls: RpcCall[]): boolean {
+  return calls.length > 0 && calls.every((call) => typeof call?.method === "string" && ALLOWED_METHODS.has(call.method));
 }
 
 export async function POST(request: Request, { params }: { params: Promise<{ shard: string }> }) {
   if (isCrossSite(request)) return json({ error: "cross_site" }, 403);
-  if (isRateLimited(request, "rpc", PER_MINUTE)) return json({ error: "rate_limited" }, 429);
   if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) {
     return json({ error: "payload_too_large" }, 413);
   }
@@ -80,7 +81,12 @@ export async function POST(request: Request, { params }: { params: Promise<{ sha
   } catch {
     return json({ error: "invalid_json" }, 400);
   }
-  if (!methodsAllowed(payload)) return json({ error: "method_not_allowed" }, 403);
+  const calls: RpcCall[] = Array.isArray(payload) ? payload : [payload as RpcCall];
+  if (isRateLimited(request, "rpc", CALLS_PER_MINUTE, Math.max(1, calls.length))) {
+    return json({ error: "rate_limited" }, 429);
+  }
+  if (calls.length > MAX_BATCH_CALLS) return json({ error: "batch_too_large" }, 413);
+  if (!methodsAllowed(calls)) return json({ error: "method_not_allowed" }, 403);
 
   const endpoints = serverRpcUrls(process.env);
   const { shard } = await params;

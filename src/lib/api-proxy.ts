@@ -61,8 +61,9 @@ function clientIp(request: Request): string {
 
 // Fixed-window counter per (scope, IP). In-memory, so it's per server instance — enough to stop a
 // runaway loop or a scraper from draining the upstream quota; use the host's limiter for more.
+// `cost` is how much of the budget this request takes: a batch counts as the calls it carries.
 const buckets = new Map<string, { count: number; resetAt: number }>();
-export function isRateLimited(request: Request, scope: string, perMinute: number): boolean {
+export function isRateLimited(request: Request, scope: string, perMinute: number, cost = 1): boolean {
   const now = Date.now();
   if (buckets.size > 5_000) {
     for (const [key, bucket] of buckets) if (bucket.resetAt <= now) buckets.delete(key);
@@ -70,10 +71,10 @@ export function isRateLimited(request: Request, scope: string, perMinute: number
   const key = `${scope}|${clientIp(request)}`;
   const bucket = buckets.get(key);
   if (!bucket || bucket.resetAt <= now) {
-    buckets.set(key, { count: 1, resetAt: now + RATE_WINDOW_MS });
-    return false;
+    buckets.set(key, { count: cost, resetAt: now + RATE_WINDOW_MS });
+    return cost > perMinute;
   }
-  bucket.count += 1;
+  bucket.count += cost;
   return bucket.count > perMinute;
 }
 

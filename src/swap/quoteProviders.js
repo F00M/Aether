@@ -270,6 +270,9 @@ function shardedTransport() {
         // wider than 10 blocks with 400 while serving eth_call fine (and fast), so benching on it
         // would throw away healthy capacity.
         const text = await res.text().catch(() => '')
+        // The app's own proxy counts every shard against one budget: the next shard would refuse too,
+        // and asking all of them turned one refusal into dozens of requests. Nor is the endpoint at fault.
+        if (res.status === 429 && text.includes('"rate_limited"')) throw Object.assign(new Error('HTTP 429'), { final: true })
         if (res.status !== 400) strikeUrl(url, { dead: res.status === 401 || res.status === 403 || DEAD_RE.test(text) })
         throw new Error(`HTTP ${res.status}`)
       }
@@ -313,6 +316,7 @@ function shardedTransport() {
       const t0 = Date.now()
       try { responses = await postBatch(url, remaining.map(it => it.payload)) } catch (e) {
         if (globalThis.__AETHER_DEBUG) console.log(`[dbg] getLogs-failover FAIL ${new URL(url).host} n=${remaining.length} ${Date.now() - t0}ms: ${e?.message ?? e}`)
+        if (e?.final) break
         continue
       }
       const byId = new Map(responses.map(r => [r.id, r]))
@@ -581,6 +585,19 @@ export async function getLatestBlockNumber() {
   return client.getBlockNumber().catch(() => 0n)
 }
 
+// Reads `ranges` side by side, once the first of them has been served. Where no endpoint serves such
+// a range, every window was refused by every endpoint in turn: a newly imported token's history
+// (~270 windows) cost thousands of calls that way and had the quote beside it refused for its rate.
+async function readWindows(ranges, query) {
+  if (!ranges.length) return { logs: [], complete: true }
+  let failed = 0
+  const read = ([from, to]) => query(from, to).then(logs => logs ?? []).catch(() => { failed++; return [] })
+  const first = await read(ranges[0])
+  if (failed) return { logs: [], complete: false }
+  const rest = await Promise.all(ranges.slice(1).map(read))
+  return { logs: [first, ...rest].flat(), complete: failed === 0 }
+}
+
 // Generic resilient event fetch, shared by V4 Initialize discovery and the pool-index factory
 // scans. Fast path is ONE query over [fromBlock, toBlock] for capable RPCs; providers that cap
 // getLogs ranges get parallel windows instead — but only back to `windowFloor` (a full-history
@@ -599,13 +616,8 @@ export async function fetchEventLogs({ address, event, args, fromBlock, toBlock,
       const from = to - V4_LOG_WINDOW > floor ? to - V4_LOG_WINDOW : floor
       ranges.push([from, to])
     }
-    let failed = 0
-    const results = await Promise.all(ranges.map(([from, to]) =>
-      client.getLogs({ address, event, args, fromBlock: from, toBlock: to })
-        .catch(() => { failed++; return [] })
-    ))
     // The windowed fallback only covers back to `windowFloor`: complete relative to that floor.
-    return { logs: results.flat(), complete: failed === 0 }
+    return readWindows(ranges, (from, to) => client.getLogs({ address, event, args, fromBlock: from, toBlock: to }))
   }
 }
 
@@ -631,11 +643,7 @@ export async function fetchRawLogs({ address, topic0, topics = [], fromBlock, to
       const from = to - V4_LOG_WINDOW > floor ? to - V4_LOG_WINDOW : floor
       ranges.push([from, to])
     }
-    let failed = 0
-    const results = await Promise.all(ranges.map(([from, to]) =>
-      query(from, to).then(logs => logs ?? []).catch(() => { failed++; return [] })
-    ))
-    return { logs: results.flat(), complete: failed === 0 }
+    return readWindows(ranges, query)
   }
 }
 
