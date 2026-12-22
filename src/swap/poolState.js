@@ -87,7 +87,8 @@ function fresh(key, maxAge) {
   const since = maxAge > STATE_TTL_MS ? 0 : pricesFrom
   const usable = entry => entry && entry.at >= since && Date.now() - entry.at < maxAge
   const hit = states.get(key)
-  const seed = seeded.get(shortKey(key))
+  // Never a price from the server's copy: on a device whose clock runs behind, it always looks new.
+  const seed = maxAge > STATE_TTL_MS ? seeded.get(shortKey(key)) : null
   const newest = !hit || seed?.at > hit.at ? seed : hit
   return usable(newest) ? newest : null
 }

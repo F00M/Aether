@@ -14,7 +14,7 @@ import {
 import { aetherFeeBps, loadAetherFee, netOfAetherFee } from '../swap/aetherFee'
 import { calibrateLocal, invalidateLocalState, localEstimate } from '../swap/localQuote'
 import { fetchLifiQuote } from '../swap/lifi'
-import { findLocalRoutes } from '../swap/pathRouter'
+import { findLocalRoutes, taxedTradeError, tradesTaxedToken } from '../swap/pathRouter'
 import { invalidatePoolStates } from '../swap/poolState'
 import {
   API_QUOTE_REFRESH_AGE_MS,
@@ -174,6 +174,7 @@ function buildRouteQuote({ split, apiQuote, lifiQuote, tokenIn, tokenOut, amount
     lifiQuote: compareLifi(lifiQuote, split.totalAmountOut, tokenOut),
     sharedPoolsMerged: split.sharedPoolsMerged ?? 0,
     aetherFeeBps: split.aetherFeeBps ?? 0,
+    tokenTax: split.tokenTax ?? null,
   }
 }
 
@@ -228,7 +229,10 @@ function isFundingRevert(error) {
 // likely dead, which is worth screening before the quote goes final.
 async function simulateExecutedTotal({ publicClient, swapper, split, tokenIn, tokenOut }) {
   if (!publicClient || !swapper) return { total: null }
-  if (!split?.routes || split.routes.length <= 1) return { total: null }
+  // One route has nothing to move its pools before it: its own figure is exact, unless the token
+  // keeps part of its transfers, which only the contract's own run settles.
+  const taxed = split?.tokenTax?.in > 0 || split?.tokenTax?.out > 0
+  if (!split?.routes?.length || (split.routes.length === 1 && !taxed)) return { total: null }
   if (!quoteCanUseAether({ routes: split.routes })) return { total: null }
   try {
     const params = buildAetherParams({
@@ -260,8 +264,6 @@ async function simulateExecutedTotal({ publicClient, swapper, split, tokenIn, to
 // Routes that failed a solo simulation, remembered per pair so every keystroke's re-quote skips
 // them without re-screening. Expire: a pool that was drained can be refilled.
 const DEAD_ROUTE_TTL_MS = 10 * 60_000
-// Loose on purpose: only a route that can't deliver even 10% under its own quote counts as dead.
-const DEAD_ROUTE_SCREEN_SLIPPAGE = '10'
 const DEAD_ROUTE_SCREEN_ROUNDS = 3
 const deadRoutesByPair = new Map()
 // Pools only the failing routes used, per pair, kept the same way. Blocking just the route let the
@@ -325,7 +327,6 @@ async function screenDeadRoutes({ publicClient, swapper, split, tokenIn, tokenOu
       totalAmountIn: splitAmountIn(split),
       recipient: swapper,
       deadline: BigInt(Math.floor(Date.now() / 1000) + 1800),
-      slippage: DEAD_ROUTE_SCREEN_SLIPPAGE,
     })
     return failing.length > 0 && failing.length < split.routes.length ? failing.map(route => route.key) : []
   } catch {
@@ -489,6 +490,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         }
         if (!isCurrentRun()) return
         let usedLocal = Boolean(local?.routes?.length)
+        if (!usedLocal && tradesTaxedToken(tokenIn, tokenOut)) throw taxedTradeError(tokenIn, tokenOut)
 
         let fastScanImpact = 0
         let fastScanOut = 0

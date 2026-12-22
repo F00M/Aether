@@ -41,6 +41,8 @@ export type SplitResult = {
   impactCheck?: Promise<{ priceImpact: number; referenceAmountOut: number }> | null;
   splitMode?: string;
   balancedRejected?: boolean;
+  /** Local router: the share of every transfer each end's token keeps for itself, 0 to 1. */
+  tokenTax?: { in: number; out: number };
 };
 
 export function findSplitRoutes(

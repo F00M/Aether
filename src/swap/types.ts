@@ -131,6 +131,8 @@ export type Quote = {
   executedTotalSimulated?: boolean;
   /** Aether's protocol fee in bps, already taken out of `totalAmountOut`. 0 when none applies. */
   aetherFeeBps?: number;
+  /** The share of every transfer each end's token keeps for itself, 0 to 1; the amounts count it already. */
+  tokenTax?: { in: number; out: number } | null;
   /** Locally computed stand-in shown before the engine's first real split lands. */
   provisional?: boolean;
   /** Set once the FULL scan has landed (the fast first paint and local estimates are not final). */

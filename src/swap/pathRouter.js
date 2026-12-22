@@ -18,7 +18,7 @@ import { loadPoolFeed } from './poolFeed'
 import { knownNeighbors } from './poolIndex'
 import { isDeadPool, loadPools, loadStates, loadTicks } from './poolState'
 import { primeScreenStates, serverCorePairs } from './poolSnapshot'
-import { isTaxed, probeTransferTax } from './transferTax'
+import { afterTransfers, contractSellsTaxed, isTaxed, probeTransferTax, transferTax } from './transferTax'
 import { ETH_ADDRESS, WETH } from './quoteConfig'
 import { findSplitRoutes, routeExecutionKey } from './quoteEngine'
 import { MAX_SQRT_RATIO, MIN_SQRT_RATIO, directionFee, spotRate, swapPool } from './swapMath'
@@ -75,7 +75,7 @@ const FEED_TIMEOUT_MS = 8_000
 // A pool list this recent is searched as it is while the blocks since are read: waiting for those
 // took 0.9-1.3s of nearly every quote, and they rarely hold a new pool.
 const FEED_MAX_AGE_MS = 2 * 60_000
-// How long the first search waits for transit tokens to be checked for a transfer tax.
+// How long the first search waits for tokens to be checked for a transfer tax.
 const TAX_PROBE_TIMEOUT_MS = 2_000
 // Above this price impact the output is also priced by selling it back (see the end of
 // findLocalRoutes), within this time. The resale is a quick search, without the margin passes, and
@@ -84,6 +84,9 @@ const TAX_PROBE_TIMEOUT_MS = 2_000
 // the limit left a trade that pays 30 times the other venues marked as losing 94.73%.
 const RESALE_CHECK_IMPACT = 0.03
 const RESALE_CHECK_MS = 5_000
+
+// For how many pairs the last split is remembered (see lastSplits).
+const REMEMBERED_PAIRS = 30
 
 const V3_SPACING = { 100: 1, 500: 10, 3000: 60, 10000: 200 }
 
@@ -386,6 +389,11 @@ function enumeratePaths(graph, inNode, outNode, amountIn, limit, { stateOf = nul
   return results.slice(0, limit).map(({ prefix, edge, step }) => extend(prefix, edge, outNode, step))
 }
 
+// Liquidity is the root of the reserves' product, so pools of every kind compare within a pair.
+function depthOf({ desc, state }) {
+  return desc.kind === 'v2' ? Math.sqrt(Number(state.reserve0) * Number(state.reserve1)) : Number(state.liquidity)
+}
+
 /** The deepest pools joining either token of the trade to the other or to a core token. */
 function deepPools(graph, inNode, outNode) {
   const hubs = new Set(coreTokens())
@@ -394,9 +402,7 @@ function deepPools(graph, inNode, outNode) {
     for (const edge of graph.adjacency.get(node) ?? []) {
       const other = otherNode(edge.desc, node)
       if (other !== inNode && other !== outNode && !hubs.has(other)) continue
-      // Liquidity is the root of the reserves' product, so pools of every kind compare within a pair.
-      const { liquidity, reserve0, reserve1 } = edge.state
-      const depth = edge.desc.kind === 'v2' ? Math.sqrt(Number(reserve0) * Number(reserve1)) : Number(liquidity)
+      const depth = depthOf(edge)
       const pair = pairKey(node, other)
       const list = byPair.get(pair)
       if (list) list.set(edge, depth)
@@ -432,6 +438,46 @@ function routeGas(path, steps) {
   const pools = kinds.reduce((sum, kind) => sum + POOL_GAS[kind], 0)
   const v4Runs = kinds.filter((kind, i) => kind === 'v4' && kinds[i - 1] !== 'v4').length
   return 30_000 + pools + v4Runs * 50_000 + Math.max(0, steps - path.hops.length) * 20_000
+}
+
+// Two searches of one pair don't end alike: which pools come up depends on what was read before, and
+// more paths to choose from can make a poorer split. At one block 2 USDC → ETH came out up to 3%
+// apart, so asking again could show less than the quote just before it. The pair's last split is
+// therefore tried again on the pools as they are now, and only a better one takes its place. Each
+// pool's reach of tick words comes along: read at the usual width again, some could no longer fill.
+const lastSplits = new Map()   // "in>out" -> { amountIn, routes: [{ nodes, hops: [{ key, zeroForOne, span }], amountIn }] }
+
+function rememberSplit(pair, amountIn, routes) {
+  lastSplits.delete(pair)
+  lastSplits.set(pair, {
+    amountIn,
+    routes: routes.map(({ path, amountIn: share }) => ({
+      nodes: path.nodes,
+      hops: path.hops.map(({ edge, zeroForOne }) => ({ key: edge.desc.key, zeroForOne, span: edge.span ?? 1 })),
+      amountIn: share,
+    })),
+  })
+  if (lastSplits.size > REMEMBERED_PAIRS) lastSplits.delete(lastSplits.keys().next().value)
+}
+
+/** The pair's last split on this search's pools, its shares scaled to `amountIn`; [] when a pool is gone. */
+function recallSplit(graph, pair, amountIn) {
+  const last = lastSplits.get(pair)
+  if (!last) return []
+  let left = amountIn
+  const entries = last.routes.map(({ nodes, hops, amountIn: share }, i) => {
+    const amount = i === last.routes.length - 1 ? left : (share * amountIn) / last.amountIn
+    left -= amount
+    return { path: { nodes, hops: hops.map(({ key, zeroForOne }) => ({ edge: graph.edges.get(key), zeroForOne })) }, amountIn: amount }
+  })
+  if (!entries.every(entry => entry.amountIn > 0n && entry.path.hops.every(hop => hop.edge))) return []
+  for (const { hops } of last.routes) {
+    for (const { key, span } of hops) {
+      const edge = graph.edges.get(key)
+      edge.span = Math.max(edge.span ?? 1, span)
+    }
+  }
+  return entries
 }
 
 // ------------------------------------------------------------------ split
@@ -549,6 +595,8 @@ function replay(entries) {
   }
 }
 
+const splitGas = routes => routes.reduce((sum, r) => sum + routeGas(r.path, r.steps), 150_000)
+
 function splitOver(paths, amountIn, openingBps) {
   let pool = paths
   let dropped = 0
@@ -571,7 +619,7 @@ function splitOver(paths, amountIn, openingBps) {
         break
       }
       const { routes } = replayed
-      const gas = routes.reduce((sum, r) => sum + routeGas(r.path, r.steps), 150_000)
+      const gas = splitGas(routes)
       if (gas <= GAS_BUDGET || routes.length <= 1) {
         return { routes, gas, after: routes.after, out: totalOut(routes), limited }
       }
@@ -745,18 +793,32 @@ async function priceEdges(edges) {
 }
 
 /**
+ * Whether the trade is one the quoter engine would price wrong: it knows nothing of a token that
+ * keeps part of its transfers.
+ */
+export const tradesTaxedToken = (tokenIn, tokenOut) =>
+  transferTax(tokenNode(tokenIn)) > 0 || transferTax(tokenNode(tokenOut)) > 0
+
+export function taxedTradeError(tokenIn, tokenOut) {
+  const token = transferTax(tokenNode(tokenIn)) > 0 ? tokenIn : tokenOut
+  const kept = Number((transferTax(tokenNode(token)) * 100).toFixed(2))
+  return new Error(`${token.symbol} keeps ${kept}% of every transfer, and no route can ${token === tokenIn ? 'sell' : 'buy'} it right now`)
+}
+
+/**
  * Best split for tokenIn → tokenOut, priced locally. Returns the same shape as the engine's
  * findSplitRoutes ({ routes, totalAmountOut, priceImpact, splitMode }), or null when no path
  * could be priced (no feed yet, no liquidity) so the caller can fall back. With `enough`, the
  * search stops at the first path that pays that much instead of looking for the best. A high price
  * impact comes with `impactCheck`, a promise of the checked { priceImpact, referenceAmountOut }.
+ * `valueOnly` asks what the pools would pay, whether or not the contract could make the trade.
  */
-export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys = [], blockedPools = [], resaleCheck = true, quick = false, enough = null } = {}) {
+export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys = [], blockedPools = [], resaleCheck = true, quick = false, enough = null, valueOnly = false } = {}) {
   const startedAt = Date.now()
-  const amountIn = BigInt(amountRaw)
+  const paidIn = BigInt(amountRaw)
   const inNode = tokenNode(tokenIn)
   const outNode = tokenNode(tokenOut)
-  if (amountIn <= 0n || inNode === outNode) return null
+  if (paidIn <= 0n || inNode === outNode) return null
 
   // The pool list, the factory lookups and the server's screening states load side by side.
   const primed = primeScreenStates()
@@ -783,6 +845,23 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
     ![desc.node0, desc.node1].some(node => node !== inNode && node !== outNode && isTaxed(node))), states)
   debug(`universe ${pools.length}, live ${graph.edges.size} (${Date.now() - startedAt}ms: feed ${feedAt - startedAt}, ` +
     `core ${coreAt - feedAt} more, snapshot ${primedAt - coreAt} more, screen reads ${statesAt - primedAt}, graph ${Date.now() - statesAt})`)
+
+  // Tokens must arrive whole where a path passes through them, and where the trade starts or ends its
+  // amounts are what arrives. Ones not checked yet are checked from a pool that holds them (once per
+  // token, then cached); the app's own tokens are not.
+  const appTokens = new Set(coreTokens())
+  const heldBy = (token, { desc }) => ({ token, holder: String(desc.address ?? '').toLowerCase(), v4: desc.kind === 'v4' })
+  await probeTransferTax([inNode, outNode].filter(node => !appTokens.has(node)).flatMap(node => {
+    const deepest = (graph.adjacency.get(node) ?? []).reduce((best, edge) => (!best || depthOf(edge) > depthOf(best) ? edge : best), null)
+    return deepest ? [heldBy(node, deepest)] : []
+  }), TAX_PROBE_TIMEOUT_MS)
+  const amountIn = afterTransfers(paidIn, inNode)
+  if (amountIn <= 0n) return null
+  if (transferTax(inNode) > 0 && !valueOnly) {
+    if (!(await contractSellsTaxed())) return null
+    // A V3 pool names what it must be paid and reverts when less arrives, so none can come first.
+    graph.adjacency.set(inNode, (graph.adjacency.get(inNode) ?? []).filter(edge => edge.desc.kind !== 'v3'))
+  }
 
   // Find candidates, then read fresh state and ticks for every pool they use; repeat until the
   // best candidates are all priced exactly (a pool that only looked good inside its current
@@ -812,19 +891,15 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
       !blockedPoolIds.has(String(hop.edge.desc.id ?? hop.edge.desc.address).toLowerCase())) &&
     !path.nodes.slice(1, -1).some(isTaxed) &&
     !blocked.has(routeExecutionKey(toRoute({ path, amountIn, amountOut: 1n }, amountIn, tokenOut)))
-  // Tokens a path only passes through must arrive whole. Ones not checked yet are checked from the
-  // pool that hands them on (once per token, then cached); the app's own tokens are not.
-  const appTokens = new Set(coreTokens())
   const screenTransit = (paths, timeoutMs) => probeTransferTax(paths.flatMap(path =>
-    path.nodes.slice(1, -1).flatMap((node, i) => {
-      if (appTokens.has(node)) return []
-      const { desc } = path.hops[i].edge
-      return [{ token: node, holder: String(desc.address ?? '').toLowerCase(), v4: desc.kind === 'v4' }]
-    })), timeoutMs)
+    path.nodes.slice(1, -1).flatMap((node, i) => (appTokens.has(node) ? [] : [heldBy(node, path.hops[i].edge)]))), timeoutMs)
 
   const exact = new Map()
+  const pair = `${inNode}>${outNode}`
+  const earlier = recallSplit(graph, pair, amountIn)
   const firstFound = await search([amountIn, amountIn / 8n].filter(amount => amount > 0n), 'first', REFINE_ROUNDS,
-    { extra: deepPools(graph, inNode, outNode) })
+    { extra: [...deepPools(graph, inNode, outNode), ...earlier.flatMap(({ path }) => path.hops.map(({ edge }) => edge))] })
+  firstFound.push(...earlier.map(({ path }) => path))
   // The last round may still have turned up pools nobody had read: ranked by their price alone, a
   // nearly empty one looks best until it is read, and on testnet each round can find more of them.
   // USDC → LINK ended with 95 paths that could not fill, the good ones of earlier rounds pushed
@@ -853,6 +928,13 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   const splitAt = Date.now()
   let split = bestSplit([...exact.values()], amountIn)
   debug(`first split over ${exact.size} paths: ${split?.routes.length ?? 0} routes (${Date.now() - splitAt}ms)`)
+  if (earlier.length && earlier.every(({ path }) => usable(path))) {
+    const { routes } = runInOrder(earlier)
+    if (routes && totalOut(routes) > (split?.out ?? 0n) && splitGas(routes) <= GAS_BUDGET) {
+      debug(`the last split still pays more: ${split?.out ?? 'none'} -> ${totalOut(routes)}`)
+      split = { routes, gas: splitGas(routes), after: routes.after, out: totalOut(routes), limited: false }
+    }
+  }
   // Search again on the pools as the split leaves them, for the slices still to place.
   // The budget also bounds a pass still waiting on the RPC: the split so far is kept, and the
   // reads it started finish into the caches for the next quote.
@@ -893,11 +975,29 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
     chosen = [{ path: single.path, amountIn, amountOut: single.sim.amountOut, steps: single.sim.steps }]
   }
   if (!chosen?.length) return null
+  rememberSplit(pair, amountIn, chosen)
 
   const routes = chosen.map(entry => toRoute(entry, amountIn, tokenOut))
   const sumPercent = routes.reduce((sum, route) => sum + route.percent, 0)
   if (sumPercent !== 100) routes[0].percent += 100 - sumPercent
-  const totalAmountOut = chosen.reduce((sum, r) => sum + r.amountOut, 0n)
+  if (amountIn !== paidIn) {
+    // Each route's share of what the wallet pays; the contract takes the same share of what arrives.
+    let left = paidIn
+    routes.forEach((route, i) => {
+      const share = i === routes.length - 1 ? left : (BigInt(route.amountIn) * paidIn) / amountIn
+      route.amountIn = share.toString()
+      left -= share
+    })
+  }
+  if (transferTax(outNode) > 0) {
+    // The price impact stays the pools' own: their price is taken after the same transfers.
+    for (const route of routes) {
+      route.amountOut = afterTransfers(route.amountOut, outNode)
+      route.amountOutNum = Number(route.amountOut) / 10 ** tokenOut.decimals
+      route.spotOut *= (1 - transferTax(outNode)) ** 2
+    }
+  }
+  const totalAmountOut = routes.reduce((sum, route) => sum + route.amountOut, 0n)
   debug(`${routes.length} routes, out ${totalAmountOut} (${Date.now() - startedAt}ms)`, routes.map(r => `${r.percent}% ${r.label}`).join(' | '))
   // Price impact is measured against the routes' own pools at their current price, pool fees
   // taken. On testnet a thin pool can be priced far from every other pool: 1 USDC → LINK was shown
@@ -916,11 +1016,14 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
       findLocalRoutes(tokenOut, tokenIn, totalAmountOut.toString(), {
         resaleCheck: false,
         quick: true,
-        enough: amountIn,
+        enough: paidIn,
+        valueOnly: true,
       }), RESALE_CHECK_MS, null)
-    const back = resale ? Number(resale.totalAmountOut) : 0
-    const checked = impactAgainst(back > 0 ? Math.min(spotAmountOut, (Number(totalAmountOut) * Number(amountIn)) / back) : spotAmountOut)
-    debug(`resale: ${totalAmountOut} back to ${back || 'none'} (input ${amountIn}), reference ${spotAmountOut} -> ${checked.referenceAmountOut}, ` +
+    // What the tokens keep of their transfers, on the way there and back, is no price impact.
+    const kept = ((1 - transferTax(inNode)) * (1 - transferTax(outNode))) ** 4
+    const back = resale ? Number(resale.totalAmountOut) / kept : 0
+    const checked = impactAgainst(back > 0 ? Math.min(spotAmountOut, (Number(totalAmountOut) * Number(paidIn)) / back) : spotAmountOut)
+    debug(`resale: ${totalAmountOut} back to ${back || 'none'} (input ${paidIn}), reference ${spotAmountOut} -> ${checked.referenceAmountOut}, ` +
       `impact ${(checked.priceImpact * 100).toFixed(2)}%`)
     return checked
   }
@@ -929,7 +1032,8 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   return {
     routes,
     totalAmountOut,
-    totalAmountIn: amountIn.toString(),
+    totalAmountIn: paidIn.toString(),
+    tokenTax: { in: transferTax(inNode), out: transferTax(outNode) },
     ...impact,
     impactCheck: resaleCheck && impact.priceImpact > RESALE_CHECK_IMPACT ? checkImpact() : null,
     splitMode: 'local',
@@ -947,5 +1051,6 @@ export async function findRoutes(tokenIn, tokenOut, amountRaw, options = {}) {
   } catch (error) {
     debug('local router failed', error)
   }
+  if (tradesTaxedToken(tokenIn, tokenOut)) throw taxedTradeError(tokenIn, tokenOut)
   return findSplitRoutes(tokenIn, tokenOut, amountRaw, options)
 }

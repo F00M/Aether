@@ -23,12 +23,8 @@ const AETHER_PREFLIGHT_TIMEOUT_MS = 9000
 // swap card rebuilds the split without it; the send uses our own estimate, padded, under the cap.
 const AETHER_GAS_BUDGET = 12_000_000n
 const TX_GAS_CAP = 16_777_216n
-// Auto-slippage (mirrors Uniswap's "Auto"): preflight tries the user's min-out first, then
-// progressively looser levels, executing at the FIRST that actually simulates. A swap that is
-// executable at a higher tolerance (high price impact, thin/imbalanced pools, tiny rounding-
-// fragile amounts) goes through instead of failing at a tight default. Trades that simulate at
-// the user's slippage on the first try (extraBps = 0) are never widened, so best price is kept.
-const AUTO_SLIPPAGE_EXTRA_BPS = [0n, 75n, 200n, 400n, 700n]
+// How far below its own quote a route may pay, on its own, before it counts as unable to execute.
+const DEAD_ROUTE_SLIPPAGE = '10'
 
 const ERC20_ABI = [
   { name: 'approve',   type: 'function', stateMutability: 'nonpayable',
@@ -135,14 +131,9 @@ const AETHER_AGGREGATOR_ABI = [
     inputs: [AETHER_EXECUTE_PARAMS],
     outputs: [{ name: 'amountOut', type: 'uint256' }],
   },
-  { name: 'v3Router', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'address' }] },
-  { name: 'permit2', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'address' }] },
-  { name: 'universalRouter', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'address' }] },
   { name: 'weth', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'address' }] },
   // Every custom error the diamond's facets can revert with, so viem decodes reverts by name.
-  { name: 'ApproveFailed', type: 'error', inputs: [] },
   { name: 'DeadlineExpired', type: 'error', inputs: [] },
-  { name: 'ExternalCallFailed', type: 'error', inputs: [{ name: 'reason', type: 'bytes' }] },
   { name: 'InsufficientOutput', type: 'error', inputs: [] },
   { name: 'InvalidAmount', type: 'error', inputs: [] },
   { name: 'InvalidRecipient', type: 'error', inputs: [] },
@@ -219,9 +210,10 @@ function tokenForRouteAddress(address, fallbackSymbol = 'TOKEN') {
 
 // The hops of a path as the aggregator's own pool legs. Consecutive V4 pools share one V4_POOL leg
 // (legType 8), so the tokens between them never leave the PoolManager. A V4 pool holds either native
-// ETH or WETH, so a wrap or unwrap leg goes in where the next pool needs the other one. The first
-// leg takes the exact input; each later one spends what the previous produced (amountIn 0).
-function buildPoolLegs({ hops, tokenIn, amountIn, outputAddress, amountOutMin }) {
+// ETH or WETH, so a wrap or unwrap leg goes in where the next pool needs the other one. Every leg
+// spends all there is (amountIn 0): the first what arrived of the route's input, each later one what
+// the previous produced.
+function buildPoolLegs({ hops, tokenIn, outputAddress, amountOutMin }) {
   const weth = WETH_ADDRESS.toLowerCase()
   const legs = []
   let held = tokenIn.address === 'ETH' ? ETH_ADDRESS : tokenIn.address.toLowerCase()
@@ -230,7 +222,7 @@ function buildPoolLegs({ hops, tokenIn, amountIn, outputAddress, amountOutMin })
       legType,
       tokenIn: held,
       tokenOut: currencyOut,
-      amountIn: legs.length ? 0n : amountIn,
+      amountIn: 0n,
       minAmountOut: 0n,
       target: ETH_ADDRESS,
       path: '0x',
@@ -313,7 +305,7 @@ function buildAetherRoute({ route, tokenIn, tokenOut, amountOutMin }) {
   const hops = route.type === 'path' ? route.legs : engineRouteHops(route, tokenIn, tokenOut)
   const amountIn = BigInt(route.amountIn)
   const outputAddress = resolveAddress(tokenOut).toLowerCase()
-  return { amountIn, minAmountOut: BigInt(amountOutMin), legs: buildPoolLegs({ hops, tokenIn, amountIn, outputAddress, amountOutMin }) }
+  return { amountIn, minAmountOut: BigInt(amountOutMin), legs: buildPoolLegs({ hops, tokenIn, outputAddress, amountOutMin }) }
 }
 
 function buildAetherParams({ routes, tokenIn, tokenOut, totalAmountIn, totalAmountOutMin, recipient, deadline }) {
@@ -336,7 +328,7 @@ function buildAetherParams({ routes, tokenIn, tokenOut, totalAmountIn, totalAmou
       // execute() move each other's pools (many share a hop), so later routes land under their
       // own quote even when the TOTAL is fine — per-route minimums then revert whale splits
       // ("Too little received") that the user would happily take. Value only shifts BETWEEN
-      // routes; the total check (ladder-controlled) is what the displayed number promises.
+      // routes; the total check is what the displayed number promises.
       const amountOutMin = routes.length === 1 ? totalAmountOutMin : 0n
       return buildAetherRoute({ route, tokenIn, tokenOut: outputToken, amountOutMin })
     }),
@@ -350,7 +342,7 @@ function slippageBps(slippageValue) {
   return BigInt(Math.round(parsed * 100))
 }
 
-function subsetMinOut(routes, tokenOut, slippageValue) {
+function subsetMinOut(routes, slippageValue) {
   // The contract checks the minimum against what the recipient gets, after the protocol fee.
   const totalOut = netOfAetherFee(routes.reduce((sum, route) => sum + BigInt(route.amountOut ?? 0), 0n))
   const bps = slippageBps(slippageValue)
@@ -416,8 +408,8 @@ async function findExecutableAetherParams({
 
 // Solo-simulate every route of a quote in parallel and report the ones that revert on their own.
 // Used when the full set can't execute even fresh: the caller blocks these keys and re-quotes so
-// the WHOLE input is reallocated across live routes — never a reduced-subset execution. Call with
-// a loose slippage (ladder max) so only genuinely dead routes get blocked, not tight-min-out ones.
+// the WHOLE input is reallocated across live routes — never a reduced-subset execution. The minimum
+// is loose, so that only genuinely dead routes get blocked.
 async function classifyFailingRoutes({
   publicClient,
   account,
@@ -427,7 +419,6 @@ async function classifyFailingRoutes({
   totalAmountIn,
   recipient,
   deadline,
-  slippage,
 }) {
   if (!publicClient) throw new Error('Public client unavailable')
   const soloSimulate = async route => {
@@ -436,7 +427,7 @@ async function classifyFailingRoutes({
       tokenIn,
       tokenOut,
       totalAmountIn,
-      totalAmountOutMin: subsetMinOut([route], tokenOut, slippage),
+      totalAmountOutMin: subsetMinOut([route], DEAD_ROUTE_SLIPPAGE),
       recipient,
       deadline,
     })
@@ -501,7 +492,6 @@ export {
   MAX_UINT256,
   MAX_UINT160,
   PERMIT2_EXPIRATION,
-  AUTO_SLIPPAGE_EXTRA_BPS,
   ERC20_ABI,
   PERMIT2_ABI,
   WETH_ABI,

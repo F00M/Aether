@@ -19,7 +19,6 @@ export const MAX_UINT256: string;
 export const MAX_UINT160: bigint;
 export const PERMIT2_EXPIRATION: number;
 /** Ladder of extra basis points the preflight walks before giving up. */
-export const AUTO_SLIPPAGE_EXTRA_BPS: bigint[];
 
 export const ERC20_ABI: Abi;
 export const PERMIT2_ABI: Abi;
@@ -71,5 +70,4 @@ export function classifyFailingRoutes(args: {
   totalAmountIn: bigint;
   recipient: `0x${string}`;
   deadline: bigint;
-  slippage: string;
 }): Promise<{ key: string; label: string; reason: string }[]>;

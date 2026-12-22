@@ -7,8 +7,11 @@ export function findLocalRoutes(
   tokenIn: Token,
   tokenOut: Token,
   amountRaw: string,
-  options?: { blockedRouteKeys?: string[]; blockedPools?: string[]; resaleCheck?: boolean; quick?: boolean; enough?: bigint },
+  options?: { blockedRouteKeys?: string[]; blockedPools?: string[]; resaleCheck?: boolean; quick?: boolean; enough?: bigint; valueOnly?: boolean },
 ): Promise<SplitResult | null>;
+
+export function tradesTaxedToken(tokenIn: Token, tokenOut: Token): boolean;
+export function taxedTradeError(tokenIn: Token, tokenOut: Token): Error;
 
 /** The local router, falling back to the quoter-based engine when it has no answer. */
 export function findRoutes(

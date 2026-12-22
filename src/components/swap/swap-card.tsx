@@ -34,7 +34,6 @@ import {
   TX_GAS_CAP,
   WETH_ADDRESS,
   MAX_UINT256,
-  AUTO_SLIPPAGE_EXTRA_BPS,
   ERC20_ABI,
   WETH_ABI,
   AETHER_AGGREGATOR_ABI,
@@ -144,7 +143,7 @@ export function SwapCard() {
   // The quote run whose wait for the outside venues ran out (VENUE_WAIT_MS).
   const [venueWaitOverRun, setVenueWaitOverRun] = useState<number | null>(null);
   const [preflightError, setPreflightError] = useState<string | null>(null);
-  const [autoSlipNote, setAutoSlipNote] = useState<string | null>(null);
+  const [venueNote, setVenueNote] = useState<string | null>(null);
   // Set when a swap click discovers the displayed quote is a stale pool snapshot (price moved
   // down). Kept in its own state so the auto-clear on quote change doesn't wipe it before the
   // user can read why their swap did not execute.
@@ -170,7 +169,8 @@ export function SwapCard() {
   // The user's tap on the rate, which shows it the other way round.
   const [rateTapped, setRateTapped] = useState(false);
 
-  const activeSlippage = "0.5"; // base floor; the auto-slippage ladder widens this up to +7% at execution
+  // Percent. No swap is ever sent with a minimum below the one this puts on screen.
+  const activeSlippage = "0.5";
   const {
     quote,
     loading: quoteLoading,
@@ -453,7 +453,7 @@ export function SwapCard() {
 
   useEffect(() => {
     setPreflightError(null);
-    setAutoSlipNote(null);
+    setVenueNote(null);
   }, [quote?.totalAmountOut, quote?.routes?.length]);
 
   useEffect(() => {
@@ -608,7 +608,7 @@ export function SwapCard() {
   const handleSwap = async () => {
     if (!quote || !address) return;
     setPreflightError(null);
-    setAutoSlipNote(null);
+    setVenueNote(null);
     setPriceMovedNote(null);
     const totalAmountIn = parseUnits(amountIn, tokenIn.decimals);
 
@@ -639,7 +639,6 @@ export function SwapCard() {
 
     const deadline = BigInt(Math.floor(Date.now() / 1000) + 1800);
     const totalAmountOutMin = parseUnits(quote.minOutFormatted, tokenOut.decimals);
-    const minOutLadder = AUTO_SLIPPAGE_EXTRA_BPS as bigint[];
 
     // Winner takes execution. The displayed comparison says the API pays more — verify it
     // same-instant at click time (one fresh /quote), and only if it STILL beats our split, send
@@ -676,7 +675,7 @@ export function SwapCard() {
             data: apiTx.data,
             value: apiTx.value,
           });
-          setAutoSlipNote(
+          setVenueNote(
             apiPaysMore
               ? `The Uniswap API route pays more right now (${held.amountOutFormatted} ${tokenOut.symbol}), so the swap was sent through it.`
               : `Sent through the Uniswap API${pinnedVenue === "api" ? " as selected" : ""} (${held.amountOutFormatted} ${tokenOut.symbol}).`,
@@ -730,48 +729,30 @@ export function SwapCard() {
     }
 
     let executable;
-    let usedExtraBps = 0n;
 
-    // One ladder pass: preflight at the user's min-out first, then progressively looser levels
-    // (Uniswap "Auto" style), executing at the FIRST that simulates. Always the FULL route set.
-    const tryLadder = async (
-      routesQuote: Quote | { routes: Route[] },
-      baseMinOut: bigint,
-    ) => {
-      let lastError;
-      for (const extraBps of minOutLadder) {
-        const minOut = (baseMinOut * (10000n - extraBps)) / 10000n;
-        try {
-          const result = await findExecutableAetherParams({
-            publicClient,
-            account: address,
-            quote: routesQuote,
-            tokenIn,
-            tokenOut,
-            totalAmountIn,
-            totalAmountOutMin: minOut,
-            recipient: address,
-            deadline,
-          });
-          usedExtraBps = extraBps;
-          return result;
-        } catch (e) {
-          lastError = e;
-        }
-      }
-      throw lastError ?? new Error("Preflight failed");
-    };
+    // Preflights the full route set with this minimum.
+    const preflight = (routesQuote: Quote | { routes: Route[] }, minOut: bigint) =>
+      findExecutableAetherParams({
+        publicClient,
+        account: address,
+        quote: routesQuote,
+        tokenIn,
+        tokenOut,
+        totalAmountIn,
+        totalAmountOutMin: minOut,
+        recipient: address,
+        deadline,
+      });
 
     try {
       setIsPreflighting(true);
 
-      // Pass 1 — the displayed split, full set; only widen min-out. Preserves the aggregator
-      // edge (the bridge routes that beat Uniswap) whenever the full split can execute.
+      // Pass 1 — the displayed split, at the minimum on screen.
       try {
-        executable = await tryLadder(quote, totalAmountOutMin);
+        executable = await preflight(quote, totalAmountOutMin);
       } catch {
-        // The displayed split can't execute even at +7% — on Sepolia that usually means the
-        // quote is a STALE pool snapshot, not that the routes are bad. Re-quote fresh.
+        // It no longer pays that minimum. On Sepolia that usually means the quote is a STALE pool
+        // snapshot, not that the routes are bad. Re-quote fresh.
         invalidateQuoteCache();
         invalidatePoolStates();
         let fresh = null;
@@ -814,23 +795,10 @@ export function SwapCard() {
         // move each other's pools, so the engine's summed total overshoots at whale size.
         let measured;
         try {
-          measured = await findExecutableAetherParams({
-            publicClient,
-            account: address,
-            quote: freshQuote,
-            tokenIn,
-            tokenOut,
-            totalAmountIn,
-            totalAmountOutMin: 1n,
-            recipient: address,
-            deadline,
-          });
+          measured = await preflight(freshQuote, 1n);
         } catch (freshError) {
           // Even the CURRENT pool state can't execute this full split — some route is dead.
           // Identify the dead ones, BLOCK them, and rebuild so the WHOLE input is reallocated.
-          const maxSlip = (
-            parseFloat(activeSlippage) + Number(minOutLadder[minOutLadder.length - 1]) / 100
-          ).toString();
           let failing: { key: string; label?: string; reason?: string }[] = [];
           try {
             failing = await classifyFailingRoutes({
@@ -842,7 +810,6 @@ export function SwapCard() {
               totalAmountIn,
               recipient: address,
               deadline,
-              slippage: maxSlip,
             });
           } catch {
             failing = [];
@@ -863,8 +830,8 @@ export function SwapCard() {
         }
 
         const honestFresh = BigInt(measured.result ?? 0n);
-        if (honestFresh * 10000n < displayedTotal * 9900n) {
-          // The real payout moved below the number on screen — never execute silently worse.
+        if (honestFresh < totalAmountOutMin) {
+          // The real payout moved below the minimum on screen — never execute silently worse.
           const shown = formatAmount(Number(formatUnits(displayedTotal, tokenOut.decimals)));
           const now = formatAmount(Number(formatUnits(honestFresh, tokenOut.decimals)));
           setPriceMovedNote(
@@ -873,17 +840,11 @@ export function SwapCard() {
           refresh({ keepCache: true });
           return;
         }
-        // Executes and pays at least the displayed number: send it in this same click, with
-        // the min anchored to the MEASURED payout.
-        const freshMinBase =
+        // It still pays the minimum on screen: send it in this same click, with the minimum taken
+        // from the measured payout when that is higher.
+        const measuredMin =
           (honestFresh * (10000n - BigInt(Math.round(parseFloat(activeSlippage) * 100)))) / 10000n;
-        executable = await tryLadder(freshQuote, freshMinBase);
-      }
-
-      if (usedExtraBps > 0n) {
-        setAutoSlipNote(
-          `Slippage was raised automatically by +${Number(usedExtraBps) / 100}% so the swap could execute (like Uniswap's "Auto").`,
-        );
+        executable = await preflight(freshQuote, measuredMin > totalAmountOutMin ? measuredMin : totalAmountOutMin);
       }
     } catch (error) {
       console.error("Aether preflight failed:", error);
@@ -894,7 +855,9 @@ export function SwapCard() {
       setPreflightError(
         /reverted|InsufficientOutput|CurrencyNotSettled|InvalidAmount/i.test(raw)
           ? "The swap cannot execute in the current pool state. Try again shortly — prices may have just moved."
-          : raw || "Aether preflight failed",
+          : /HTTP request failed|HTTP \d{3}|failed to fetch|timed out/i.test(raw)
+            ? "The network didn't answer, so nothing was sent. Try again in a moment."
+            : raw || "Aether preflight failed",
       );
       return;
     } finally {
@@ -930,7 +893,7 @@ export function SwapCard() {
   const handleLifiSwap = async () => {
     if (!quote || !address || !publicClient) return;
     setPreflightError(null);
-    setAutoSlipNote(null);
+    setVenueNote(null);
     setPriceMovedNote(null);
 
     const amountInWei = parseUnits(amountIn, tokenIn.decimals);
@@ -1161,7 +1124,7 @@ export function SwapCard() {
   const handleRefresh = async () => {
     setPreflightError(null);
     setPriceMovedNote(null);
-    setAutoSlipNote(null);
+    setVenueNote(null);
     setApiExecBroken(false);
     setLifiExecBroken(false);
     setImpactAccepted(false);
@@ -1338,6 +1301,14 @@ export function SwapCard() {
       amount: formatAmount(Number(formatUnits(taken, tokenOut.decimals))),
     };
   }, [quote, isWrapMode, lifiActive, apiWins, tokenOut.decimals]);
+
+  // Tokens that keep part of every transfer, on either side of the trade.
+  const taxedEnds = [
+    { symbol: tokenIn.symbol, tax: quote?.tokenTax?.in ?? 0 },
+    { symbol: tokenOut.symbol, tax: quote?.tokenTax?.out ?? 0 },
+  ]
+    .filter(({ tax }) => tax > 0 && !quoteForOtherAmount)
+    .map(({ symbol, tax }) => ({ symbol, kept: Number((tax * 100).toFixed(2)) }));
 
   const title = isWrapMode ? (tokenIn.address === "ETH" ? "Wrap" : "Unwrap") : "Swap";
   // What a details row shows while there is no quote: a pulse while one is on its way, a dash otherwise.
@@ -1517,7 +1488,7 @@ export function SwapCard() {
             <div className="mb-2.5 flex items-center justify-between">
               <span className="text-[13px] text-ink-2">Slippage</span>
               <span
-                title="Adjusted automatically so the swap succeeds at the best price (max 7%)"
+                title={`The swap fails rather than pay less than the minimum shown, ${activeSlippage}% below the quote`}
                 className="flex items-center gap-1.5 text-[13px] font-medium text-accent"
               >
                 <span className="size-1.5 rounded-full bg-accent" />
@@ -1585,6 +1556,12 @@ export function SwapCard() {
                 )}
               </div>
             )}
+            {taxedEnds.map(({ symbol, kept }) => (
+              <div key={symbol} className={DETAIL_ROW} title={`${symbol} takes this from every transfer. The amounts shown already count it.`}>
+                <dt className="shrink-0 text-ink-2">{symbol} transfer fee</dt>
+                <dd className="nums min-w-0 truncate text-right">{kept}%</dd>
+              </div>
+            ))}
             <div className={DETAIL_ROW}>
               <dt className="shrink-0 text-ink-2">Price impact</dt>
               {isWrapMode ? (
@@ -1641,8 +1618,8 @@ export function SwapCard() {
         {preflightError && !execSteps?.some((step) => step.status === "error") ? <Notice tone="warn">{preflightError}</Notice> : null}
         {priceMovedNote ? <Notice tone="warn">{priceMovedNote}</Notice> : null}
 
-        {autoSlipNote ? (
-          <p className="mt-2.5 text-[12px] leading-relaxed text-ink-2">{autoSlipNote}</p>
+        {venueNote ? (
+          <p className="mt-2.5 text-[12px] leading-relaxed text-ink-2">{venueNote}</p>
         ) : null}
 
         <ExecutionSteps steps={execSteps} error={preflightError} />
