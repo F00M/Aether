@@ -4,22 +4,21 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAccount, usePublicClient, useSendTransaction, useSwitchChain } from "wagmi";
 
-import { feeLabel, formatTokenAmount, orientationOf } from "@/components/pools/pool-format";
+import { ETH, feeLabel, formatTokenAmount, orientationOf, versionLabel } from "@/components/pools/pool-format";
 import { TxNotice, describeError, type TxState } from "@/components/pools/tx-state";
 import { Modal } from "@/components/ui/modal";
 import { Segmented } from "@/components/ui/segmented";
 import { notify } from "@/components/ui/toaster";
 import { TokenIcon } from "@/components/ui/token-icon";
-import { buildCollectCall, buildRemoveCall, deadlineIn, poolHasWeth, withTolerance, type Position } from "@/swap/liquidity";
-import { WETH } from "@/swap/quoteConfig";
+import { refreshAfterLiquidity } from "@/lib/queries";
+import { buildCollectCall, buildRemoveCall, deadlineIn, isWeth, poolHasWeth, withTolerance, type Position } from "@/swap/liquidity";
+import { buildV4CollectCall, buildV4RemoveCall } from "@/swap/liquidityV4";
 import type { Token } from "@/swap/types";
 import { amountsForLiquidity, sqrtRatioAtTick } from "@/swap/v3Math";
 
 const SEPOLIA_ID = 11155111;
 const TOLERANCE_BPS = 100n;
 const SHARES = [25, 50, 75, 100] as const;
-
-const isWeth = (token: Token) => token.address.toLowerCase() === WETH.toLowerCase();
 
 /**
  * Withdraws part or all of a position. Whatever share is withdrawn, the fees waiting on the
@@ -41,7 +40,7 @@ export function RemoveLiquidityModal({ position, feesOnly = false, onClose }: { 
   const liquidity = feesOnly ? 0n : (position.liquidity * BigInt(share)) / 100n;
   const withdrawn = amountsForLiquidity(pool.sqrtPriceX96, sqrtRatioAtTick(position.tickLower), sqrtRatioAtTick(position.tickUpper), liquidity);
   const asEth = receiveEth && poolHasWeth(pool);
-  const symbolOf = (token: Token) => (asEth && isWeth(token) ? "ETH" : token.symbol);
+  const receivedAs = (token: Token) => (asEth && isWeth(token) ? ETH : token);
   const wrongNetwork = Boolean(address) && chain?.id !== SEPOLIA_ID;
   const nothing = feesOnly ? position.fees0 === 0n && position.fees1 === 0n : liquidity === 0n && position.fees0 === 0n && position.fees1 === 0n;
   const busy = tx.kind === "working";
@@ -56,16 +55,15 @@ export function RemoveLiquidityModal({ position, feesOnly = false, onClose }: { 
         return;
       }
       setTx({ kind: "working", label: feesOnly ? "Checking…" : "Checking the withdrawal…" });
+      const isV4 = pool.version === "v4";
+      const terms = { position, recipient: address, deadline: deadlineIn(1200), receiveEth: asEth };
       const call = feesOnly
-        ? buildCollectCall({ position, recipient: address, receiveEth: asEth })
-        : buildRemoveCall({
-            position,
+        ? (isV4 ? buildV4CollectCall : buildCollectCall)(terms)
+        : (isV4 ? buildV4RemoveCall : buildRemoveCall)({
+            ...terms,
             liquidity,
             amount0Min: withTolerance(withdrawn.amount0, TOLERANCE_BPS),
             amount1Min: withTolerance(withdrawn.amount1, TOLERANCE_BPS),
-            recipient: address,
-            deadline: deadlineIn(1200),
-            receiveEth: asEth,
             // The NFT can only be deleted once it holds nothing at all.
             burn: share === 100,
           });
@@ -83,9 +81,7 @@ export function RemoveLiquidityModal({ position, feesOnly = false, onClose }: { 
       const confirmed = feesOnly ? "Fees collected" : share === 100 ? "Position closed" : "Liquidity removed";
       notify({ id: hash, hash, status: receipt.status === "success" ? "success" : "error", title: receipt.status === "success" ? confirmed : "Transaction failed" });
       if (receipt.status !== "success") throw new Error("The transaction reverted on-chain");
-      queryClient.invalidateQueries({ queryKey: ["aether-pools"] });
-      queryClient.invalidateQueries({ queryKey: ["aether-pool"] });
-      queryClient.invalidateQueries({ queryKey: ["aether-positions"] });
+      refreshAfterLiquidity(queryClient);
       // The notice carries the result; the dialog has nothing left to say.
       onClose();
     } catch (error) {
@@ -129,7 +125,9 @@ export function RemoveLiquidityModal({ position, feesOnly = false, onClose }: { 
           <span className="text-[15px] font-semibold tracking-tight">
             {orientation.base.symbol} / {orientation.quote.symbol}
           </span>
-          <span className="rounded-md bg-inset px-2 py-0.5 text-[12px] font-medium text-ink-2">{feeLabel(pool.fee)}</span>
+          <span className="rounded-md bg-inset px-2 py-0.5 text-[12px] font-medium text-ink-2">
+            {versionLabel(pool)} · {feeLabel(pool.fee)}
+          </span>
           <span className="nums ml-auto text-[12px] text-ink-3">#{position.tokenId.toString()}</span>
         </div>
 
@@ -152,8 +150,8 @@ export function RemoveLiquidityModal({ position, feesOnly = false, onClose }: { 
             {rows.map(({ token, withdrawn: out, fees }) => (
               <div key={token.address} className="flex items-center justify-between gap-3 py-2.5">
                 <dt className="flex items-center gap-2 text-[14px] font-medium">
-                  <TokenIcon token={token} size="sm" />
-                  {symbolOf(token)}
+                  <TokenIcon token={receivedAs(token)} size="sm" />
+                  {receivedAs(token).symbol}
                 </dt>
                 <dd className="text-right">
                   <span className="nums block text-[15px] text-ink">{formatTokenAmount(out + fees, token.decimals)}</span>

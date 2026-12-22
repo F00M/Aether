@@ -1,13 +1,17 @@
 import { formatUnits, toEventSelector } from "viem";
 
 import { POOL_ABI, type Pool } from "./liquidity";
+import { readSlots } from "./poolReads";
+import { POOL_MANAGER } from "./quoteConfig";
 import { client, fetchRawLogs, getLatestBlockNumber } from "./quoteProviders";
 import { MAX_TICK, MIN_TICK, priceAtSqrtRatio } from "./v3Math";
+import { ticksInWords, v4BitmapSlot, v4NetOf, v4TickSlot } from "./v4Pools";
 
 /**
  * What a pool's own page shows beyond its current state: where its liquidity sits across prices,
- * and what has been traded through it. Both are read straight from the pool contract and its
- * `Swap` events — there is no indexer or price feed behind any of it.
+ * and what has been traded through it. Both are read straight from the chain — a V3 pool's own
+ * contract, or the PoolManager that holds every V4 pool — and its `Swap` events; there is no
+ * indexer or price feed behind any of it.
  */
 
 // ------------------------------------------------------------------ liquidity across prices
@@ -29,6 +33,34 @@ const MAX_INITIALIZED_TICKS = 500;
 // viem splits a multicall into requests of about 1 KB of calldata by default — hundreds of tick
 // reads would become dozens of requests. These are cheap reads; a few large requests serve better.
 const MULTICALL_BYTES = 16_384;
+
+async function readV4Slots(slots: bigint[]): Promise<bigint[]> {
+  const values = (await readSlots(slots, (to: `0x${string}`, data: `0x${string}`) => client.request({ method: "eth_call", params: [{ to, data }, "latest"] }))) as (bigint | null)[];
+  if (values.some((value) => value === null)) throw new Error("Could not read the pool's ticks");
+  return values as bigint[];
+}
+
+/** The pool's tick bitmap, one value per word asked for. */
+async function readBitmaps(pool: Pool, words: number[]): Promise<bigint[]> {
+  if (pool.version === "v4") return readV4Slots(words.map((word) => v4BitmapSlot(pool.id, word)));
+  return (await client.multicall({
+    allowFailure: false,
+    batchSize: MULTICALL_BYTES,
+    contracts: words.map((word) => ({ address: pool.id, abi: POOL_ABI, functionName: "tickBitmap", args: [word] }) as const),
+  })) as bigint[];
+}
+
+/** What each tick adds to the active liquidity when the price crosses it upwards. */
+async function readNet(pool: Pool, ticks: number[]): Promise<bigint[]> {
+  if (!ticks.length) return [];
+  if (pool.version === "v4") return (await readV4Slots(ticks.map((tick) => v4TickSlot(pool.id, tick)))).map(v4NetOf);
+  const details = await client.multicall({
+    allowFailure: false,
+    batchSize: MULTICALL_BYTES,
+    contracts: ticks.map((tick) => ({ address: pool.id, abi: POOL_ABI, functionName: "ticks", args: [tick] }) as const),
+  });
+  return details.map((entry) => (entry as readonly [bigint, bigint, ...unknown[]])[1]);
+}
 
 /**
  * Active liquidity at every price around the current one. The pool keeps, per initialized tick,
@@ -52,22 +84,9 @@ export async function loadLiquidityProfile(pool: Pool): Promise<LiquidityProfile
     toTick = Math.min(toTick, (((lastWord + 1) << 8) - 1) * spacing);
   }
   const words = Array.from({ length: lastWord - firstWord + 1 }, (_, index) => firstWord + index);
-  const bitmaps = (await client.multicall({
-    allowFailure: false,
-    batchSize: MULTICALL_BYTES,
-    contracts: words.map((word) => ({ address: pool.address, abi: POOL_ABI, functionName: "tickBitmap", args: [word] }) as const),
-  })) as bigint[];
+  const bitmaps = await readBitmaps(pool, words);
 
-  let initialized: number[] = [];
-  bitmaps.forEach((bitmap, index) => {
-    if (bitmap === 0n) return;
-    for (let bit = 0; bit < 256; bit++) {
-      if ((bitmap >> BigInt(bit)) & 1n) {
-        const tick = (words[index] * 256 + bit) * spacing;
-        if (tick >= fromTick && tick <= toTick) initialized.push(tick);
-      }
-    }
-  });
+  let initialized = ticksInWords(words, bitmaps, spacing).filter((tick) => tick >= fromTick && tick <= toTick);
   if (initialized.length > MAX_INITIALIZED_TICKS) {
     // Keep the ticks nearest the price; the curve is only known as far as the furthest one kept.
     initialized = initialized.sort((a, b) => Math.abs(a - pool.tick) - Math.abs(b - pool.tick)).slice(0, MAX_INITIALIZED_TICKS);
@@ -76,14 +95,8 @@ export async function loadLiquidityProfile(pool: Pool): Promise<LiquidityProfile
   }
   initialized.sort((a, b) => a - b);
 
-  const details = initialized.length
-    ? await client.multicall({
-        allowFailure: false,
-        batchSize: MULTICALL_BYTES,
-        contracts: initialized.map((tick) => ({ address: pool.address, abi: POOL_ABI, functionName: "ticks", args: [tick] }) as const),
-      })
-    : [];
-  const net = new Map(initialized.map((tick, index) => [tick, (details[index] as readonly [bigint, bigint, ...unknown[]])[1]]));
+  const nets = await readNet(pool, initialized);
+  const net = new Map(initialized.map((tick, index) => [tick, nets[index]]));
   const atLeastZero = (value: bigint) => (value > 0n ? value : 0n);
 
   // Upward from the current tick: crossing a tick adds its net liquidity.
@@ -143,6 +156,12 @@ export type PoolHistory = {
 };
 
 const SWAP_TOPIC = toEventSelector("Swap(address,address,int256,int256,uint160,uint128,int24)");
+// V4's event names the pool in its first topic; its data starts with the same three words as V3's:
+// the two amounts and the price.
+const V4_SWAP_TOPIC = toEventSelector("Swap(bytes32,address,int128,int128,uint160,uint128,int24,uint24)");
+/** Where the trades of `pools`, all of one version, are recorded. */
+const swapFilter = (pools: Pool[]) =>
+  pools[0].version === "v4" ? { address: POOL_MANAGER, topic0: V4_SWAP_TOPIC, topics: [pools.map((pool) => pool.id)] } : { address: pools.map((pool) => pool.id), topic0: SWAP_TOPIC };
 const BLOCKS_PER_DAY = 7_200n;
 const HISTORY_WINDOW = 50_000n;
 const HISTORY_MIN_WINDOW = 5_000n;
@@ -150,15 +169,15 @@ const HISTORY_MIN_WINDOW = 5_000n;
 const TRUNCATION_SUSPECT = 9_500;
 const WORD = 64;
 
-type RawLog = { data: string; blockNumber: string; blockTimestamp?: string };
+type RawLog = { address?: string; topics?: string[]; data: string; blockNumber: string; blockTimestamp?: string };
 
-async function scanTrades(address: `0x${string}`, fromBlock: bigint, toBlock: bigint): Promise<{ logs: RawLog[]; complete: boolean }> {
-  const result = (await fetchRawLogs({ address, topic0: SWAP_TOPIC, fromBlock, toBlock })) as { logs: RawLog[]; complete: boolean };
+async function scanTrades(pool: Pool, fromBlock: bigint, toBlock: bigint): Promise<{ logs: RawLog[]; complete: boolean }> {
+  const result = (await fetchRawLogs({ ...swapFilter([pool]), fromBlock, toBlock })) as { logs: RawLog[]; complete: boolean };
   const span = toBlock - fromBlock;
   if (result.logs.length < TRUNCATION_SUSPECT) return result;
   if (span <= HISTORY_MIN_WINDOW) return { logs: result.logs, complete: false };
   const middle = fromBlock + span / 2n;
-  const [left, right] = await Promise.all([scanTrades(address, fromBlock, middle), scanTrades(address, middle + 1n, toBlock)]);
+  const [left, right] = await Promise.all([scanTrades(pool, fromBlock, middle), scanTrades(pool, middle + 1n, toBlock)]);
   return { logs: [...left.logs, ...right.logs], complete: left.complete && right.complete };
 }
 
@@ -172,7 +191,7 @@ export async function loadPoolHistory(pool: Pool, days = 30): Promise<PoolHistor
   const windows: [bigint, bigint][] = [];
   for (let from = start; from <= head; from += HISTORY_WINDOW) windows.push([from, from + HISTORY_WINDOW - 1n < head ? from + HISTORY_WINDOW - 1n : head]);
   const [parts, first, last] = await Promise.all([
-    Promise.all(windows.map(([from, to]) => scanTrades(pool.address, from, to))),
+    Promise.all(windows.map(([from, to]) => scanTrades(pool, from, to))),
     client.getBlock({ blockNumber: start }).catch(() => null),
     client.getBlock({ blockNumber: head }).catch(() => null),
   ]);
@@ -208,8 +227,8 @@ export async function loadPoolHistory(pool: Pool, days = 30): Promise<PoolHistor
 export type PoolDay = { volume0: number; volume1: number; trades: number };
 
 /**
- * The last day of trades of every pool in the list, from one log read over all their addresses:
- * enough for the list's volume and APR columns without a history read per pool.
+ * The last day of trades of every pool in the list, from one log read per version: enough for the
+ * list's volume and APR columns without a history read per pool.
  */
 export async function loadPoolsDay(pools: Pool[]): Promise<{ byPool: Map<string, PoolDay>; complete: boolean }> {
   const byPool = new Map<string, PoolDay>();
@@ -217,23 +236,22 @@ export async function loadPoolsDay(pools: Pool[]): Promise<{ byPool: Map<string,
   const head: bigint = await getLatestBlockNumber();
   if (head === 0n) throw new Error("Could not reach an RPC endpoint");
   const start = head > BLOCKS_PER_DAY ? head - BLOCKS_PER_DAY : 0n;
-  const known = new Map(pools.map((pool) => [pool.address.toLowerCase(), pool]));
-  const { logs, complete } = (await fetchRawLogs({ address: [...known.keys()], topic0: SWAP_TOPIC, fromBlock: start, toBlock: head })) as {
-    logs: (RawLog & { address?: string })[];
-    complete: boolean;
-  };
+  const known = new Map(pools.map((pool) => [pool.id.toLowerCase(), pool]));
+  const byVersion = (["v3", "v4"] as const).map((version) => pools.filter((pool) => pool.version === version)).filter((group) => group.length);
+  const reads = (await Promise.all(byVersion.map((group) => fetchRawLogs({ ...swapFilter(group), fromBlock: start, toBlock: head })))) as { logs: RawLog[]; complete: boolean }[];
 
   const signed = (word: string) => BigInt.asIntN(256, BigInt(`0x${word}`));
   const magnitude = (value: bigint, decimals: number) => Number(formatUnits(value < 0n ? -value : value, decimals));
-  for (const log of logs) {
-    const pool = log?.address ? known.get(log.address.toLowerCase()) : undefined;
+  for (const log of reads.flatMap((read) => read.logs)) {
+    // A V3 trade is logged by the pool itself, a V4 one by the PoolManager with the pool's id.
+    const pool = known.get(log?.address?.toLowerCase() ?? "") ?? known.get(log?.topics?.[1]?.toLowerCase() ?? "");
     if (!pool || !log.data || log.data.length < 2 + 2 * WORD) continue;
     const word = (index: number) => log.data.slice(2 + index * WORD, 2 + (index + 1) * WORD);
-    const day = byPool.get(pool.address.toLowerCase()) ?? { volume0: 0, volume1: 0, trades: 0 };
+    const day = byPool.get(pool.id.toLowerCase()) ?? { volume0: 0, volume1: 0, trades: 0 };
     day.volume0 += magnitude(signed(word(0)), pool.token0.decimals);
     day.volume1 += magnitude(signed(word(1)), pool.token1.decimals);
     day.trades += 1;
-    byPool.set(pool.address.toLowerCase(), day);
+    byPool.set(pool.id.toLowerCase(), day);
   }
-  return { byPool, complete };
+  return { byPool, complete: reads.every((read) => read.complete) };
 }

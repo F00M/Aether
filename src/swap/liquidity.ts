@@ -11,7 +11,7 @@ import { amountsForLiquidity, liquidityForAmounts, rangeSides, sqrtRatioAtTick }
  * Uniswap V3 liquidity through the official NonfungiblePositionManager: reading the pools and a
  * wallet's positions, and encoding the three things a position owner does — open, withdraw,
  * collect. Nothing here is Aether's own contract; a position made on this page is an ordinary
- * Uniswap V3 NFT.
+ * Uniswap V3 NFT. The shapes and the deposit math are shared with V4 (liquidityV4.ts).
  */
 export const V3_FEE_TIERS = [
   { fee: 100, tickSpacing: 1, label: "0.01%" },
@@ -50,9 +50,13 @@ export const POSITION_MANAGER_ABI = parseAbi([
   "function sweepToken(address token, uint256 amountMinimum, address recipient) payable",
 ]);
 
+export type PoolVersion = "v3" | "v4";
+
 export type Pool = {
-  address: `0x${string}`;
-  /** Sorted by address, as the pool has them. */
+  version: PoolVersion;
+  /** V3: the pool's contract address. V4: the 32-byte pool id, as one contract holds every pool. */
+  id: `0x${string}`;
+  /** Sorted by address, as the pool has them. On V4 one of them can be native ETH. */
   token0: Token;
   token1: Token;
   fee: number;
@@ -61,7 +65,7 @@ export type Pool = {
   tick: number;
   /** Liquidity active at the current price; 0 means nothing is in range right now. */
   liquidity: bigint;
-  /** What the pool contract holds of each token. */
+  /** What the pool holds of each token. */
   balance0: bigint;
   balance1: bigint;
 };
@@ -83,8 +87,12 @@ export type Position = {
 
 export type Call = { to: `0x${string}`; data: `0x${string}`; value: bigint };
 
-const isWeth = (token: Token) => token.address.toLowerCase() === WETH.toLowerCase();
+export const isWeth = (token: Token) => token.address.toLowerCase() === WETH.toLowerCase();
+/** Native ETH, which only a V4 pool can hold. */
+export const isNative = (token: Token) => token.address === "ETH";
 export const poolHasWeth = (pool: Pool) => isWeth(pool.token0) || isWeth(pool.token1);
+/** Whether a deposit can be paid in ETH instead of WETH. Not in V4's ETH / WETH pool, where they are the two sides. */
+export const wethPayableInEth = (pool: Pool) => poolHasWeth(pool) && !isNative(pool.token0);
 const tickSpacingOf = (fee: number) => V3_FEE_TIERS.find((tier) => tier.fee === fee)?.tickSpacing ?? 60;
 
 async function readPoolState(addresses: `0x${string}`[], tokens: [Token, Token][], fees: number[]): Promise<Pool[]> {
@@ -101,7 +109,8 @@ async function readPoolState(addresses: `0x${string}`[], tokens: [Token, Token][
   return addresses.map((address, index) => {
     const slot0 = state[index * 4] as readonly [bigint, number, ...unknown[]];
     return {
-      address,
+      version: "v3" as const,
+      id: address,
       token0: tokens[index][0],
       token1: tokens[index][1],
       fee: fees[index],
@@ -283,6 +292,9 @@ export const deadlineIn = (seconds: number) => BigInt(Math.floor(Date.now() / 10
 
 /** `amount` less a tolerance in basis points — the floor a transaction is allowed to settle at. */
 export const withTolerance = (amount: bigint, bps: bigint) => (amount * (10_000n - bps)) / 10_000n;
+
+/** `amount` plus a tolerance in basis points — the most a transaction is allowed to take. */
+export const withHeadroom = (amount: bigint, bps: bigint) => (amount > 0n ? (amount * (10_000n + bps)) / 10_000n + 1n : 0n);
 
 const encode = (functionName: string, args: readonly unknown[]) =>
   // The ABI is a fixed list; the names passed below are all in it.

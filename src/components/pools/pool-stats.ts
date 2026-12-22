@@ -1,6 +1,6 @@
 import { formatUnits } from "viem";
 
-import { currentPrice, type Orientation } from "@/components/pools/pool-format";
+import { currentPrice, hasPrice, type Orientation } from "@/components/pools/pool-format";
 import type { Pool } from "@/swap/liquidity";
 import type { PoolDay, PoolHistory, PoolTrade } from "@/swap/poolData";
 
@@ -24,8 +24,9 @@ const quoteVolume = (trade: PoolTrade, { inverted }: Orientation) => (inverted ?
 /** A trade's price as shown: quote per base. */
 const shownPrice = (trade: PoolTrade, { inverted }: Orientation) => (inverted ? 1 / trade.price : trade.price);
 
-/** Everything the pool holds, valued in the quote token at the pool's price. */
+/** Everything the pool holds, valued in the quote token at the pool's price; NaN when it has none. */
 export function tvlOf(pool: Pool, orientation: Orientation): number {
+  if (!hasPrice(pool, orientation)) return NaN;
   const price = currentPrice(pool, orientation);
   const balance0 = Number(formatUnits(pool.balance0, pool.token0.decimals));
   const balance1 = Number(formatUnits(pool.balance1, pool.token1.decimals));

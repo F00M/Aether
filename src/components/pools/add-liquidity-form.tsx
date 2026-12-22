@@ -4,10 +4,11 @@ import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
 import { erc20Abi, formatUnits, parseUnits } from "viem";
-import { useAccount, useBalance, usePublicClient, useReadContracts, useSendTransaction, useSwitchChain, useWriteContract } from "wagmi";
+import { useAccount, useBalance, usePublicClient, useReadContracts, useSendTransaction, useSignTypedData, useSwitchChain, useWriteContract } from "wagmi";
 
 import { LiquidityRange } from "@/components/pools/liquidity-range";
 import {
+  ETH,
   currentPrice,
   formatPriceValue,
   formatTokenAmount,
@@ -21,18 +22,21 @@ import { TxNotice, describeError, type TxState } from "@/components/pools/tx-sta
 import { Segmented } from "@/components/ui/segmented";
 import { notify } from "@/components/ui/toaster";
 import { TokenIcon } from "@/components/ui/token-icon";
-import { TOKENS } from "@/config/tokens";
 import { sanitizeAmount, trimDecimals } from "@/lib/amount-input";
-import { buildMintCall, deadlineIn, planDeposit, poolHasWeth, withTolerance, type Pool } from "@/swap/liquidity";
+import { refreshAfterLiquidity } from "@/lib/queries";
+import { buildMintCall, deadlineIn, isNative, isWeth, planDeposit, wethPayableInEth, withHeadroom, withTolerance, type Pool } from "@/swap/liquidity";
+import { PERMIT2, buildV4MintCall, permitFor, permitTypedData } from "@/swap/liquidityV4";
 import { liquidityAt, type LiquidityProfile } from "@/swap/poolData";
 import { V3_POSITION_MANAGER, WETH } from "@/swap/quoteConfig";
 import type { Token } from "@/swap/types";
 import { fullRangeTicks, nearestUsableTick, rangeSides, tickAtPrice } from "@/swap/v3Math";
 
 const SEPOLIA_ID = 11155111;
-const MANAGER = V3_POSITION_MANAGER as `0x${string}`;
+// Who the tokens are approved to: V3's position manager takes them itself, V4's through Permit2.
+const SPENDER = { v3: V3_POSITION_MANAGER as `0x${string}`, v4: PERMIT2 };
 // How far the price may move between signing and landing before the deposit reverts instead.
 const TOLERANCE_BPS = 100n;
+const DEADLINE_SECONDS = 1200;
 // Kept back when ETH pays for a deposit: the transaction's own gas.
 const ETH_GAS_RESERVE = 5_000_000_000_000_000n;
 const PRESETS = [
@@ -46,8 +50,8 @@ type PresetId = (typeof PRESETS)[number]["id"];
 type Side = 0 | 1;
 type Edge = "low" | "high";
 
-const isWeth = (token: Token) => token.address.toLowerCase() === WETH.toLowerCase();
-const ETH = (TOKENS as Token[]).find((token) => token.address === "ETH") as Token;
+/** The ERC-20 to read a balance and allowance from. Native ETH has neither: that side reads WETH's and ignores them. */
+const erc20Of = (token: Token) => (isNative(token) ? WETH : token.address) as `0x${string}`;
 
 /** Ticks for a band of ±spread around the current price, snapped to the pool's spacing. */
 function ticksAround(pool: Pool, spread: number): [number, number] {
@@ -66,8 +70,8 @@ function curveLookup(profile: LiquidityProfile, pool: Pool) {
 }
 
 /**
- * Opens a Uniswap V3 position in `pool`: pick the range on the pool's liquidity curve, fix the
- * amount of one token, and the other follows.
+ * Opens a Uniswap V3 or V4 position in `pool`: pick the range on the pool's liquidity curve, fix
+ * the amount of one token, and the other follows.
  */
 export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: LiquidityProfile | undefined }) {
   const { address, chain } = useAccount();
@@ -77,6 +81,9 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
   const { switchChainAsync } = useSwitchChain();
   const { writeContractAsync } = useWriteContract();
   const { sendTransactionAsync } = useSendTransaction();
+  const { signTypedDataAsync } = useSignTypedData();
+  const isV4 = pool.version === "v4";
+  const spender = SPENDER[pool.version];
 
   const orientation = orientationOf(pool);
   const price = currentPrice(pool, orientation);
@@ -90,18 +97,18 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
   const [payWithEth, setPayWithEth] = useState(true);
   const [tx, setTx] = useState<TxState>({ kind: "idle" });
 
-  const usesEth = payWithEth && poolHasWeth(pool);
-  const paysEth = (side: Side) => usesEth && isWeth(tokens[side]);
+  const usesEth = payWithEth && wethPayableInEth(pool);
+  const paysEth = (side: Side) => isNative(tokens[side]) || (usesEth && isWeth(tokens[side]));
 
   const native = useBalance({ address, query: { enabled: Boolean(address) } });
   const account = address ?? "0x0000000000000000000000000000000000000000";
   const reads = useReadContracts({
     allowFailure: false,
     contracts: [
-      { address: pool.token0.address as `0x${string}`, abi: erc20Abi, functionName: "balanceOf", args: [account] },
-      { address: pool.token1.address as `0x${string}`, abi: erc20Abi, functionName: "balanceOf", args: [account] },
-      { address: pool.token0.address as `0x${string}`, abi: erc20Abi, functionName: "allowance", args: [account, MANAGER] },
-      { address: pool.token1.address as `0x${string}`, abi: erc20Abi, functionName: "allowance", args: [account, MANAGER] },
+      { address: erc20Of(pool.token0), abi: erc20Abi, functionName: "balanceOf", args: [account] },
+      { address: erc20Of(pool.token1), abi: erc20Abi, functionName: "balanceOf", args: [account] },
+      { address: erc20Of(pool.token0), abi: erc20Abi, functionName: "allowance", args: [account, spender] },
+      { address: erc20Of(pool.token1), abi: erc20Abi, functionName: "allowance", args: [account, spender] },
     ],
     query: { enabled: Boolean(address) },
   });
@@ -125,6 +132,9 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
   }
   const plan = planDeposit({ pool, tickLower, tickUpper, amount: fixedAmount, side: fixed.side });
   const amounts: [bigint, bigint] = [plan.amount0, plan.amount1];
+  // V3 is told the amounts and takes no more than them. V4 is told the liquidity, and what that
+  // costs follows the price until the deposit lands, so it is allowed a little above them.
+  const mostTaken = (side: Side) => (isV4 ? withHeadroom(amounts[side], TOLERANCE_BPS) : amounts[side]);
   const shownAmount = (side: Side) =>
     fixed.side === side ? fixed.text : amounts[side] > 0n ? trimDecimals(formatUnits(amounts[side], tokens[side].decimals), 8) : "";
 
@@ -159,8 +169,55 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
     const balance = balanceOf(side);
     return amounts[side] > 0n && balance !== null && amounts[side] > balance;
   });
-  const needsApproval = (side: Side) => amounts[side] > 0n && !paysEth(side) && allowanceOf(side) < amounts[side];
+  const needsApproval = (side: Side) => amounts[side] > 0n && !paysEth(side) && allowanceOf(side) < mostTaken(side);
   const busy = tx.kind === "working";
+
+  const v3Call = (recipient: `0x${string}`) =>
+    buildMintCall({
+      pool,
+      tickLower,
+      tickUpper,
+      amount0Desired: amounts[0],
+      amount1Desired: amounts[1],
+      amount0Min: withTolerance(amounts[0], TOLERANCE_BPS),
+      amount1Min: withTolerance(amounts[1], TOLERANCE_BPS),
+      recipient,
+      deadline: deadlineIn(DEADLINE_SECONDS),
+      payWithEth: usesEth,
+    });
+
+  /** Permit2 passes the tokens on only with a signed permission; the wallet is asked for it here. */
+  const v4Call = async (recipient: `0x${string}`) => {
+    const deadline = deadlineIn(DEADLINE_SECONDS);
+    const sides = ([0, 1] as const).filter((side) => amounts[side] > 0n);
+    const permit = await permitFor(
+      recipient,
+      sides.filter((side) => !paysEth(side)).map((side) => ({ token: tokens[side].address as `0x${string}`, amount: mostTaken(side) })),
+      deadline,
+    );
+    let signature: `0x${string}` | null = null;
+    if (permit) {
+      setTx({ kind: "working", label: "Sign the token permission in your wallet…" });
+      signature = await signTypedDataAsync(permitTypedData(permit));
+    }
+    const ethSide = sides.find(paysEth);
+    const most = ethSide === undefined ? 0n : mostTaken(ethSide);
+    const spendable = ethSide === undefined ? null : balanceOf(ethSide);
+    return buildV4MintCall({
+      pool,
+      tickLower,
+      tickUpper,
+      liquidity: plan.liquidity,
+      amount0Max: mostTaken(0),
+      amount1Max: mostTaken(1),
+      // The headroom comes back, but it has to be there to be sent.
+      value: spendable !== null && spendable < most ? spendable : most,
+      recipient,
+      deadline,
+      payWithEth: usesEth,
+      permit: permit && signature ? { data: permit, signature } : null,
+    });
+  };
 
   const submit = async () => {
     if (!address) return openConnectModal?.();
@@ -173,32 +230,29 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
         return;
       }
 
-      for (const side of [0, 1] as const) {
-        if (!needsApproval(side)) continue;
+      setTx({ kind: "working", label: "Checking the deposit…" });
+      // Asked of the chain, not of the last read: an approval given in an attempt that was then
+      // called off still stands, and must not be paid for twice.
+      const spent = ([0, 1] as const).filter((side) => amounts[side] > 0n && !paysEth(side));
+      const granted = await Promise.all(
+        spent.map((side) => publicClient.readContract({ address: tokens[side].address as `0x${string}`, abi: erc20Abi, functionName: "allowance", args: [address, spender] })),
+      );
+      for (const side of spent.filter((entry, index) => granted[index] < mostTaken(entry))) {
         const token = tokens[side];
         setTx({ kind: "working", label: `Approve ${token.symbol} in your wallet…` });
-        // Exactly what this deposit takes: the position manager is left with no standing allowance.
-        const hash = await writeContractAsync({ address: token.address as `0x${string}`, abi: erc20Abi, functionName: "approve", args: [MANAGER, amounts[side]] });
+        // Only what this deposit can take: no standing allowance is left behind.
+        const hash = await writeContractAsync({ address: token.address as `0x${string}`, abi: erc20Abi, functionName: "approve", args: [spender, mostTaken(side)] });
         setTx({ kind: "working", label: `Waiting for the ${token.symbol} approval to confirm…` });
         notify({ id: hash, hash, status: "pending", title: "Approval submitted", detail: token.symbol });
         const receipt = await publicClient.waitForTransactionReceipt({ hash });
         notify({ id: hash, hash, status: receipt.status === "success" ? "success" : "error", title: receipt.status === "success" ? "Approval confirmed" : "Approval failed" });
         if (receipt.status !== "success") throw new Error(`The ${token.symbol} approval reverted`);
+        void reads.refetch();
       }
 
       setTx({ kind: "working", label: "Checking the deposit…" });
-      const call = buildMintCall({
-        pool,
-        tickLower,
-        tickUpper,
-        amount0Desired: amounts[0],
-        amount1Desired: amounts[1],
-        amount0Min: withTolerance(amounts[0], TOLERANCE_BPS),
-        amount1Min: withTolerance(amounts[1], TOLERANCE_BPS),
-        recipient: address,
-        deadline: deadlineIn(1200),
-        payWithEth: usesEth,
-      });
+      const call = isV4 ? await v4Call(address) : v3Call(address);
+      setTx({ kind: "working", label: "Checking the deposit…" });
       // A dry run from the wallet's own address: a deposit that would revert is caught here, not on-chain.
       try {
         await publicClient.call({ account: address, to: call.to, data: call.data, value: call.value });
@@ -216,12 +270,9 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
       if (receipt.status !== "success") throw new Error("The deposit reverted on-chain");
       setTx({ kind: "idle" });
       setFixed((current) => ({ ...current, text: "" }));
-      queryClient.invalidateQueries({ queryKey: ["aether-pools"] });
-      queryClient.invalidateQueries({ queryKey: ["aether-pool"] });
-      queryClient.invalidateQueries({ queryKey: ["aether-positions"] });
-      reads.refetch();
-      native.refetch();
+      refreshAfterLiquidity(queryClient);
     } catch (error) {
+      void reads.refetch();
       setTx({ kind: "error", message: describeError(error, "The deposit could not be sent.") });
     }
   };
@@ -287,7 +338,7 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
       <section>
         <div className="flex items-center justify-between gap-3">
           <h3 className="text-[13px] font-medium text-ink-2">Deposit</h3>
-          {poolHasWeth(pool) ? (
+          {wethPayableInEth(pool) ? (
             <label className="-my-2 flex min-h-10 cursor-pointer items-center gap-2.5 text-[13px] text-ink-2">
               <input type="checkbox" checked={payWithEth} onChange={(event) => setPayWithEth(event.target.checked)} className="size-[18px] accent-accent" />
               Pay with ETH
@@ -384,7 +435,7 @@ function PriceField({
   };
   const away = current > 0 ? (value / current - 1) * 100 : 0;
   // Finger-sized on a phone, compact with a pointer.
-  const step = "flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-surface text-[15px] leading-none text-ink-2 transition-colors hover:border-line-2 hover:text-ink sm:size-7";
+  const step = "flex h-9 flex-1 items-center justify-center rounded-lg border border-line bg-surface text-[15px] leading-none text-ink-2 transition-colors hover:border-line-2 hover:text-ink sm:size-7 sm:flex-none";
 
   return (
     <div className="rounded-field border border-line bg-inset px-3 py-2.5 focus-within:border-accent/60">
@@ -414,9 +465,9 @@ function PriceField({
           className="amount-input mt-1 block w-full min-w-0 bg-transparent text-[18px] text-ink outline-none"
         />
       </label>
-      <div className="mt-1.5 flex items-center justify-between gap-2">
+      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
         <span className="text-[12px] leading-tight text-ink-3">{unit}</span>
-        <span className="flex gap-1">
+        <span className="flex w-full gap-1 sm:ml-auto sm:w-auto">
           <button type="button" aria-label={`Lower the ${label.toLowerCase()}`} onClick={() => onNudge(-1)} className={step}>
             −
           </button>

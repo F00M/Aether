@@ -1,5 +1,8 @@
+import type { QueryClient } from "@tanstack/react-query";
+
 import { loadSwaps } from "@/swap/activity";
 import { loadPool, loadPools, loadPositions, type Pool } from "@/swap/liquidity";
+import { loadV4Pool, loadV4Pools, loadV4Positions } from "@/swap/liquidityV4";
 import { loadPoolsDay } from "@/swap/poolData";
 
 /**
@@ -7,6 +10,8 @@ import { loadPoolsDay } from "@/swap/poolData";
  * entries when a link is about to be followed — which only works if both name them identically.
  */
 export const poolsQuery = () => ({ queryKey: ["aether-pools"] as const, queryFn: loadPools });
+/** V3 and V4 are read apart, so that one failing leaves the other on screen. */
+export const v4PoolsQuery = () => ({ queryKey: ["aether-pools", "v4"] as const, queryFn: loadV4Pools });
 
 /** The last day of trades of the listed pools, for the list's volume and APR. */
 export const poolsDayQuery = (pools: Pool[] | undefined) => ({
@@ -14,10 +19,10 @@ export const poolsDayQuery = (pools: Pool[] | undefined) => ({
   queryFn: () => loadPoolsDay(pools ?? []),
 });
 
-/** One pool, by address. */
-export const poolQuery = (address: `0x${string}`) => ({
-  queryKey: ["aether-pool", address.toLowerCase()] as const,
-  queryFn: () => loadPool(address),
+/** One pool: a V3 pool by its address, a V4 one by its 32-byte id. */
+export const poolQuery = (id: `0x${string}`) => ({
+  queryKey: ["aether-pool", id.toLowerCase()] as const,
+  queryFn: () => (id.length === 66 ? loadV4Pool(id) : loadPool(id)),
 });
 
 /** Disabled by the caller while no wallet is connected; the key still has to be well-formed then. */
@@ -25,8 +30,23 @@ export const positionsQuery = (account: `0x${string}` | undefined) => ({
   queryKey: ["aether-positions", account?.toLowerCase() ?? null] as const,
   queryFn: () => (account ? loadPositions(account) : Promise.resolve([])),
 });
+export const v4PositionsQuery = (account: `0x${string}` | undefined) => ({
+  queryKey: ["aether-positions", account?.toLowerCase() ?? null, "v4"] as const,
+  queryFn: () => (account ? loadV4Positions(account) : Promise.resolve([])),
+});
 
 export const statsQuery = () => ({
   queryKey: ["aether-stats"] as const,
   queryFn: () => loadSwaps(undefined, "all-time"),
 });
+
+// What a deposit or a withdrawal changes: the pool, the positions, and the wallet's balances and
+// allowances (the last three are the keys wagmi reads them under).
+const CHANGED_BY_LIQUIDITY = new Set(["aether-pools", "aether-pool", "aether-pool-liquidity", "aether-positions", "balance", "readContract", "readContracts"]);
+
+/** Reads all of that again, and once more shortly after: an endpoint can trail the receipt by a block. */
+export function refreshAfterLiquidity(queryClient: QueryClient) {
+  const read = () => void queryClient.invalidateQueries({ predicate: ({ queryKey }) => CHANGED_BY_LIQUIDITY.has(String(queryKey[0])) });
+  read();
+  setTimeout(read, 1_200);
+}

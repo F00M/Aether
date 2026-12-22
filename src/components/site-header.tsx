@@ -68,10 +68,14 @@ function PrimaryNav({ className }: { className: string }) {
   // demand: the header ships on every page and shouldn't carry the pool and history readers.
   const warm = (href: string) => {
     if (href === "/") return;
-    void import("@/lib/queries").then(({ poolsQuery, positionsQuery, statsQuery }) => {
+    void import("@/lib/queries").then(({ poolsQuery, positionsQuery, statsQuery, v4PoolsQuery, v4PositionsQuery }) => {
       if (href === "/pools") {
         void queryClient.prefetchQuery(poolsQuery());
-        if (address) void queryClient.prefetchQuery(positionsQuery(address));
+        void queryClient.prefetchQuery(v4PoolsQuery());
+        if (address) {
+          void queryClient.prefetchQuery(positionsQuery(address));
+          void queryClient.prefetchQuery(v4PositionsQuery(address));
+        }
       }
       if (href === "/stats") void queryClient.prefetchQuery(statsQuery());
     });

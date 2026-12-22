@@ -2,12 +2,12 @@ import { formatUnits } from "viem";
 
 import { TOKENS } from "@/config/tokens";
 import { compact, formatAmount } from "@/lib/format";
-import type { Pool } from "@/swap/liquidity";
-import { WETH } from "@/swap/quoteConfig";
+import { isNative, isWeth, type Pool } from "@/swap/liquidity";
 import type { Token } from "@/swap/types";
 import { MAX_TICK, MIN_TICK, priceAtSqrtRatio, priceAtTick, tickAtPrice } from "@/swap/v3Math";
 
 const USDC = (TOKENS as Token[]).find((token) => token.symbol === "USDC");
+export const ETH = (TOKENS as Token[]).find(isNative) as Token;
 
 /**
  * A pool stores its price as token1 per token0, whichever way the addresses happen to sort. People
@@ -26,7 +26,7 @@ const sameAddress = (token: Token, address: string | undefined) => !!address && 
 
 export function orientationOf(pool: Pool): Orientation {
   // By address: an unlisted token calling itself "USDC" gets no special treatment.
-  const rank = (token: Token) => (sameAddress(token, USDC?.address) ? 2 : sameAddress(token, WETH) ? 1 : 0);
+  const rank = (token: Token) => (sameAddress(token, USDC?.address) ? 2 : isWeth(token) || isNative(token) ? 1 : 0);
   const quoteIs0 = rank(pool.token0) > rank(pool.token1);
   return quoteIs0
     ? { base: pool.token1, quote: pool.token0, inverted: true }
@@ -37,6 +37,15 @@ export function orientationOf(pool: Pool): Orientation {
 export function currentPrice(pool: Pool, { inverted }: Orientation): number {
   const native = priceAtSqrtRatio(pool.sqrtPriceX96, pool.token0.decimals, pool.token1.decimals);
   return inverted ? 1 / native : native;
+}
+
+/**
+ * False for a pool whose last trade took everything it had: with nothing left to stop it, the price
+ * ran on to the end of the scale, where it says nothing about either token.
+ */
+export function hasPrice(pool: Pool, orientation: Orientation): boolean {
+  const price = currentPrice(pool, orientation);
+  return pool.liquidity > 0n || (price < 1e15 && price > 1e-15);
 }
 
 /**
@@ -95,5 +104,6 @@ export function formatTokenAmount(amount: bigint, decimals: number): string {
 }
 
 export const feeLabel = (fee: number) => `${fee / 10_000}%`;
+export const versionLabel = (pool: Pool) => pool.version.toUpperCase();
 /** Tokens outside the app's list are named by whoever deployed them; show which contract it is. */
 export const isListed = (token: Token) => (TOKENS as Token[]).some((entry) => sameAddress(entry, token.address));

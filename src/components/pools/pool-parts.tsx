@@ -4,7 +4,7 @@ import type { CSSProperties, ReactNode } from "react";
 import Link from "next/link";
 import { formatUnits } from "viem";
 
-import { currentPrice, feeLabel, formatPriceValue, formatTokenAmount, isFullRange, isListed, orientationOf, shownRange } from "@/components/pools/pool-format";
+import { currentPrice, feeLabel, formatPriceValue, formatTokenAmount, isFullRange, isListed, orientationOf, shownRange, versionLabel } from "@/components/pools/pool-format";
 import { RangeTrack } from "@/components/pools/range-track";
 import { TokenIcon } from "@/components/ui/token-icon";
 import { compact, shortenAddress } from "@/lib/format";
@@ -44,10 +44,13 @@ export function PairTitle({ pool }: { pool: Pool }) {
       <span className="block text-[15px] font-semibold tracking-tight text-ink">
         <TokenName token={base} /> / <TokenName token={quote} />
       </span>
-      <span className="block text-[12px] text-ink-3">Uniswap V3 · {feeLabel(pool.fee)} fee</span>
+      <span className="block text-[12px] text-ink-3">Uniswap {versionLabel(pool)} · {feeLabel(pool.fee)} fee</span>
     </span>
   );
 }
+
+/** Ids are counted per version, so only the two together name one position. */
+export const positionKey = (position: Position) => `${position.pool.version}-${position.tokenId}`;
 
 /** `linked` makes the pair a link to the pool's page — for everywhere but that page itself. */
 export function PositionCard({ position, linked = false, onRemove, onCollect }: { position: Position; linked?: boolean; onRemove: () => void; onCollect: () => void }) {
@@ -62,7 +65,7 @@ export function PositionCard({ position, linked = false, onRemove, onCollect }: 
     <>
       <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
         {linked ? (
-          <Link href={`/pools/${pool.address}`} className="pressable flex min-w-0 items-center gap-3 rounded-lg hover:opacity-80">
+          <Link href={`/pools/${pool.id}`} className="pressable flex min-w-0 items-center gap-3 rounded-lg hover:opacity-80">
             <PairIcons pool={pool} />
             <PairTitle pool={pool} />
           </Link>
@@ -102,7 +105,7 @@ export function PositionCard({ position, linked = false, onRemove, onCollect }: 
         <button type="button" onClick={onRemove} className={outlineButton}>
           Remove
         </button>
-        <span className="nums ml-auto text-[12px] text-ink-3" title="Uniswap V3 position NFT">
+        <span className="nums ml-auto text-[12px] text-ink-3" title={`Uniswap ${versionLabel(pool)} position NFT`}>
           #{position.tokenId.toString()}
         </span>
       </div>
@@ -119,10 +122,12 @@ function RangeFigure({ label, value, align = "left" }: { label: string; value: s
   );
 }
 
-/** Two of these boxes share a phone's width: past six figures the amount is abbreviated rather than cut off. */
+/** Two of these boxes share a phone's width: a long amount is rounded rather than cut off, and its title has all of it. */
 function formatHolding(amount: bigint, decimals: number): string {
   const value = Number(formatUnits(amount, decimals));
-  return value >= 100_000 && value < 1e15 ? compact(value) : formatTokenAmount(amount, decimals);
+  if (value < 1 || value >= 1e15) return formatTokenAmount(amount, decimals);
+  if (value >= 100_000) return compact(value);
+  return value.toLocaleString("en-US", { maximumFractionDigits: value >= 1000 ? 0 : 2 });
 }
 
 function Holdings({ label, pool, amount0, amount1, highlight = false }: { label: string; pool: Pool; amount0: bigint; amount1: bigint; highlight?: boolean }) {
@@ -137,7 +142,9 @@ function Holdings({ label, pool, amount0, amount1, highlight = false }: { label:
         {rows.map(({ token, amount }) => (
           <li key={token.address} className="flex min-w-0 items-center gap-1.5 text-[13px]">
             <TokenIcon token={token} size="sm" />
-            <span className="nums truncate text-ink">{formatHolding(amount, token.decimals)}</span>
+            <span className="nums truncate text-ink" title={formatUnits(amount, token.decimals)}>
+              {formatHolding(amount, token.decimals)}
+            </span>
             <span className="shrink-0 text-ink-3">{token.symbol}</span>
           </li>
         ))}
@@ -165,6 +172,18 @@ function StatusChip({ position }: { position: Position }) {
 export const solidButton = "pressable h-10 rounded-xl bg-ink px-4 text-[14px] font-medium text-on-fill hover:bg-ink/88";
 export const outlineButton = "pressable h-9 rounded-xl border border-line bg-surface px-3.5 text-[13px] font-medium text-ink hover:bg-inset";
 export const accentButton = "pressable h-9 rounded-xl bg-accent px-3.5 text-[13px] font-medium text-on-fill hover:bg-accent-hover";
+
+/** One line for what a list is missing because it could not be read. */
+export function MissingNote({ what, onRetry }: { what: string; onRetry: () => void }) {
+  return (
+    <p role="alert" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-field border border-warn/25 bg-warn/8 px-3.5 py-2.5 text-[13px] text-warn">
+      {what} could not be read from the RPC.
+      <button type="button" onClick={onRetry} className="font-medium underline underline-offset-2 hover:text-ink">
+        Try again
+      </button>
+    </p>
+  );
+}
 
 export function Notice({ icon, text, action }: { icon?: ReactNode; text: string; action?: ReactNode }) {
   return (

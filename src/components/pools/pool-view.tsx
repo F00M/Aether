@@ -6,14 +6,15 @@ import { useQuery } from "@tanstack/react-query";
 import { useAccount } from "wagmi";
 
 import { AddLiquidityForm } from "@/components/pools/add-liquidity-form";
-import { currentPrice, feeLabel, formatPriceValue, formatTokenAmount, orientationOf } from "@/components/pools/pool-format";
-import { Notice, PairIcons, PositionCard, TokenName, card, outlineButton, stagger } from "@/components/pools/pool-parts";
+import { currentPrice, feeLabel, formatPriceValue, formatTokenAmount, hasPrice, orientationOf, versionLabel } from "@/components/pools/pool-format";
+import { MissingNote, Notice, PairIcons, PositionCard, TokenName, card, outlineButton, positionKey, stagger } from "@/components/pools/pool-parts";
 import { CHART_RANGES, bucketize, summarize, tvlOf, type ChartRangeId } from "@/components/pools/pool-stats";
 import { PriceChart } from "@/components/pools/price-chart";
 import { RemoveLiquidityModal } from "@/components/pools/remove-liquidity-modal";
+import { usePositions } from "@/components/pools/use-positions";
 import { Segmented } from "@/components/ui/segmented";
 import { compact, formatFigure, shortenAddress } from "@/lib/format";
-import { poolQuery, positionsQuery } from "@/lib/queries";
+import { poolQuery } from "@/lib/queries";
 import type { Pool, Position } from "@/swap/liquidity";
 import { loadLiquidityProfile, loadPoolHistory } from "@/swap/poolData";
 
@@ -25,14 +26,21 @@ const HISTORY_REFRESH_MS = 5 * 60_000;
 
 type Dialog = { kind: "remove" | "collect"; position: Position } | null;
 
-export function PoolView({ address }: { address: `0x${string}` }) {
-  const pool = useQuery({ ...poolQuery(address), refetchInterval: POOL_REFRESH_MS, retry: 1 });
+// The answers a retry would not change, in the words of the page.
+const REFUSALS: Record<string, string> = {
+  "Not a Uniswap V3 pool": "There is no Uniswap V3 pool at this address.",
+  "Not a Uniswap V4 pool": "There is no Uniswap V4 pool with this id.",
+  "This pool uses a hook": "This Uniswap V4 pool runs a hook, its own code on every deposit and withdrawal. Only pools without one are supported here.",
+};
+
+export function PoolView({ id }: { id: `0x${string}` }) {
+  const pool = useQuery({ ...poolQuery(id), refetchInterval: POOL_REFRESH_MS, retry: (failures, error) => failures < 1 && !(error.message in REFUSALS) });
 
   if (pool.isPending) return <PoolSkeleton />;
   if (!pool.data) {
     return (
       <Notice
-        text={pool.error?.message === "Not a Uniswap V3 pool" ? "There is no Uniswap V3 pool at this address." : "The pool could not be loaded from the RPC."}
+        text={REFUSALS[pool.error?.message ?? ""] ?? "The pool could not be loaded from the RPC."}
         action={
           <Link href="/pools" className={`${outlineButton} inline-flex items-center`}>
             Back to pools
@@ -50,11 +58,11 @@ function LoadedPool({ pool }: { pool: Pool }) {
   const [dialog, setDialog] = useState<Dialog>(null);
   const orientation = orientationOf(pool);
 
-  const key = pool.address.toLowerCase();
+  const key = pool.id.toLowerCase();
   const history = useQuery({ queryKey: ["aether-pool-history", key], queryFn: () => loadPoolHistory(pool), refetchInterval: HISTORY_REFRESH_MS, staleTime: 60_000 });
   const profile = useQuery({ queryKey: ["aether-pool-liquidity", key], queryFn: () => loadLiquidityProfile(pool), refetchInterval: PROFILE_REFRESH_MS });
-  const positions = useQuery({ ...positionsQuery(account), enabled: Boolean(account), refetchInterval: PROFILE_REFRESH_MS });
-  const mine = account ? (positions.data ?? []).filter((position) => position.pool.address.toLowerCase() === key) : [];
+  const owned = usePositions(account);
+  const mine = owned.positions.filter((position) => position.pool.id.toLowerCase() === key);
 
   const summary = summarize(pool, orientation, history.data);
   const trades = history.data;
@@ -75,15 +83,14 @@ function LoadedPool({ pool }: { pool: Pool }) {
         <h1 className="text-[22px] font-semibold tracking-[-0.02em] sm:text-[26px]">
           <TokenName token={orientation.base} /> / <TokenName token={orientation.quote} />
         </h1>
-        <span className="rounded-lg bg-inset px-2.5 py-1 text-[13px] font-medium text-ink-2">Uniswap V3 · {feeLabel(pool.fee)}</span>
-        <a
-          href={`${EXPLORER}/address/${pool.address}`}
-          target="_blank"
-          rel="noreferrer"
-          className="nums rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[13px] text-ink-2 transition-colors hover:border-line-2 hover:text-ink"
-        >
-          {shortenAddress(pool.address)} ↗
-        </a>
+        <span className="rounded-lg bg-inset px-2.5 py-1 text-[13px] font-medium text-ink-2">Uniswap {versionLabel(pool)} · {feeLabel(pool.fee)}</span>
+        {pool.version === "v4" ? (
+          <PoolId id={pool.id} />
+        ) : (
+          <a href={`${EXPLORER}/address/${pool.id}`} target="_blank" rel="noreferrer" className={idChip}>
+            {shortenAddress(pool.id)} ↗
+          </a>
+        )}
       </header>
 
       {/* One column that may shrink below its content's natural width: without it the form's
@@ -100,7 +107,13 @@ function LoadedPool({ pool }: { pool: Pool }) {
 
         <section className={`${card} min-w-0 p-4 sm:p-5 lg:col-start-2 lg:row-span-4 lg:row-start-1`}>
           <h2 className="mb-3.5 text-[15px] font-semibold tracking-tight">Add liquidity</h2>
-          <AddLiquidityForm pool={pool} profile={profile.data} />
+          {hasPrice(pool, orientation) ? (
+            <AddLiquidityForm pool={pool} profile={profile.data} />
+          ) : (
+            <p className="rounded-field border border-line bg-inset px-3.5 py-3 text-[13px] leading-relaxed text-ink-2">
+              The last trade emptied this pool and left it without a usable price. Anything deposited now would be sold at that price, so deposits are off.
+            </p>
+          )}
         </section>
 
         <div className="contents">
@@ -109,7 +122,7 @@ function LoadedPool({ pool }: { pool: Pool }) {
               <div>
                 <h2 className="text-[13px] text-ink-2">Price</h2>
                 <p className="mt-0.5 flex flex-wrap items-baseline gap-x-2">
-                  <span className="nums text-[26px] font-medium leading-tight tracking-[-0.02em] text-ink">{formatPriceValue(currentPrice(pool, orientation))}</span>
+                  <span className="nums text-[26px] font-medium leading-tight tracking-[-0.02em] text-ink">{hasPrice(pool, orientation) ? formatPriceValue(currentPrice(pool, orientation)) : "—"}</span>
                   <span className="text-[13px] text-ink-2">{unit}</span>
                 </p>
               </div>
@@ -150,12 +163,16 @@ function LoadedPool({ pool }: { pool: Pool }) {
             </dl>
           </section>
 
-          {mine.length ? (
+          {owned.missing.includes(versionLabel(pool)) ? (
+            <div className="min-w-0 lg:col-start-1 lg:row-start-4">
+              <MissingNote what="Your positions in this pool" onRetry={owned.retry} />
+            </div>
+          ) : mine.length ? (
             <section className="min-w-0 lg:col-start-1 lg:row-start-4">
               <h2 className="mb-3 text-[15px] font-semibold tracking-tight">Your positions in this pool</h2>
               <ul className="grid gap-3 sm:gap-4">
                 {mine.map((position, index) => (
-                  <li key={position.tokenId.toString()} className={`${card} animate-rise min-w-0 p-4 sm:p-5`} style={stagger(index)}>
+                  <li key={positionKey(position)} className={`${card} animate-rise min-w-0 p-4 sm:p-5`} style={stagger(index)}>
                     <PositionCard position={position} onRemove={() => setDialog({ kind: "remove", position })} onCollect={() => setDialog({ kind: "collect", position })} />
                   </li>
                 ))}
@@ -167,6 +184,27 @@ function LoadedPool({ pool }: { pool: Pool }) {
 
       {dialog ? <RemoveLiquidityModal position={dialog.position} feesOnly={dialog.kind === "collect"} onClose={() => setDialog(null)} /> : null}
     </div>
+  );
+}
+
+const idChip = "nums rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[13px] text-ink-2 transition-colors hover:border-line-2 hover:text-ink";
+
+/** A V4 pool is an entry in one shared contract: explorers have no page for it, so its id is copied. */
+function PoolId({ id }: { id: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(id);
+    } catch {
+      return; // the browser refused; the id is still in the page's address
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1_500);
+  };
+  return (
+    <button type="button" onClick={copy} aria-label="Copy the pool id" className={idChip}>
+      <span aria-live="polite">{copied ? "Copied" : shortenAddress(id)}</span>
+    </button>
   );
 }
 

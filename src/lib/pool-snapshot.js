@@ -13,11 +13,16 @@
 import baseFeed from '../data/pool-feed.json'
 import { decodeStored, emptyRaw, encodeStored, mergeRows, TOPIC_V2_PAIR_CREATED, TOPIC_V3_POOL_CREATED, TOPIC_V4_INITIALIZE, v2Row, v3Row, v4Row } from '../swap/poolFeedRows'
 import { coreTokens, lookupPairs, pairsAmong } from '../swap/corePairs'
+import { firstAnswer } from '../swap/firstAnswer'
+import { readPools } from '../swap/poolReader'
 import { encodeState, readCalls, readPoolStates, shortKey, v4PoolId } from '../swap/poolReads'
 import { POOL_FACTORY, POOL_MANAGER, V2_FACTORY } from '../swap/quoteConfig'
+import { encodeV4Pools, listedV4Keys, readV4Pools } from '../swap/v4Pools'
 import { serverRpcUrls } from './rpc-upstreams'
 
 const CALL_TIMEOUT_MS = 12_000
+// One that hasn't answered by now gets company (see swap/firstAnswer.js).
+const HEDGE_MS = 1_000
 // An endpoint that failed sits out this long, unless nothing else is left.
 const COOLDOWN_MS = 60_000
 // The feed is caught up at most this often; Sepolia makes a block every ~12s.
@@ -68,18 +73,14 @@ async function post(url, method, params) {
 }
 
 /** One call, tried on each endpoint in turn until one answers. */
-async function rpc(method, params) {
-  let lastError = new Error('no endpoint')
-  for (const url of endpoints()) {
-    try {
-      return await post(url, method, params)
-    } catch (error) {
-      cooldown.set(url, Date.now() + COOLDOWN_MS)
-      lastError = error
-    }
+const rpc = (method, params) => firstAnswer(endpoints(), async url => {
+  try {
+    return await post(url, method, params)
+  } catch (error) {
+    cooldown.set(url, Date.now() + COOLDOWN_MS)
+    throw error
   }
-  throw lastError
-}
+}, { hedgeMs: HEDGE_MS })
 
 const ethCall = (to, data) => rpc('eth_call', [{ to, data }, 'latest'])
 
@@ -210,37 +211,59 @@ export async function poolFeedPayload() {
 let states = null          // the last complete read
 let statesReadAt = 0       // when it finished
 let statesInflight = null
-async function readAllStates() {
-  const rows = await poolFeed()
-  const pools = { v4: [], v3: [], v2: [] }
-  const keys = { v4: [], v3: [], v2: [] }
-  for (const [currency0, currency1, fee, tickSpacing] of rows.v4) {
-    // Fees of 100% and up are dynamic-fee flags, which the router never prices.
-    if (fee >= 1_000_000) continue
-    const id = v4PoolId({ currency0, currency1, fee, tickSpacing })
-    pools.v4.push({ id })
-    keys.v4.push(`v4:${id}`)
-  }
-  for (const [, , , pool] of rows.v3) {
-    pools.v3.push({ address: pool })
-    keys.v3.push(`v3:${pool.toLowerCase()}`)
-  }
-  for (const [, , pair] of rows.v2) {
-    pools.v2.push({ address: pair })
-    keys.v2.push(`v2:${pair.toLowerCase()}`)
-  }
 
+// The pools of the feed the router can price: { key, kind, id | address }, worked out once per row
+// (a V4 id is a hash, and there are thousands).
+const poolOfRow = new WeakMap()
+function feedPools(rows) {
+  const once = (row, make) => {
+    let pool = poolOfRow.get(row)
+    if (!pool) poolOfRow.set(row, (pool = make(row)))
+    return pool
+  }
+  return [
+    // Fees of 100% and up are dynamic-fee flags, which the router never prices.
+    ...rows.v4.filter(row => row[2] < 1_000_000).map(row => once(row, ([currency0, currency1, fee, tickSpacing]) => {
+      const id = v4PoolId({ currency0, currency1, fee, tickSpacing })
+      return { key: `v4:${id}`, kind: 'v4', id, tickSpacing }
+    })),
+    ...rows.v3.map(row => once(row, ([, , , pool]) => ({ key: `v3:${pool.toLowerCase()}`, kind: 'v3', address: pool }))),
+    ...rows.v2.map(row => once(row, ([, , pair]) => ({ key: `v2:${pair.toLowerCase()}`, kind: 'v2', address: pair }))),
+  ]
+}
+
+/** [pool, state] of each pool: null for one that cannot trade, undefined where the read failed. */
+async function readStates(pools) {
+  const answers = await readPools(pools.map(pool => ({ pool })), ({ method, params }) => rpc(method, params))
+  const states = new Map(pools.map((pool, i) => [pool, answers[i]?.state]))
+  // The longer way for whatever that could not answer.
+  const missed = pools.filter((_, i) => !answers[i])
+  if (missed.length) {
+    const byKind = { v4: [], v3: [], v2: [] }
+    for (const pool of missed) byKind[pool.kind].push(pool)
+    const read = await readPoolStates(byKind, ethCall)
+    for (const kind of ['v4', 'v3', 'v2']) byKind[kind].forEach((pool, i) => states.set(pool, read[kind][i]))
+  }
+  return [...states]
+}
+
+async function readAllStates() {
   const at = Date.now()
-  const read = await readPoolStates(pools, ethCall)
+  // The pools already listed are read while the feed catches up; the ones that adds come after.
+  feed ??= decodeStored(baseFeed) ?? emptyRaw()
+  const listed = feedPools(feed)
+  const [states, rows] = await Promise.all([readStates(listed), poolFeed()])
+  const known = new Set(listed)
+  const added = feedPools(rows).filter(pool => !known.has(pool))
+  if (added.length) states.push(...await readStates(added))
+
   const live = []
   const dead = []
   let unread = 0
-  for (const kind of ['v4', 'v3', 'v2']) {
-    read[kind].forEach((state, i) => {
-      if (state === undefined) unread++
-      else if (state) live.push(encodeState(keys[kind][i], state))
-      else dead.push(shortKey(keys[kind][i]))
-    })
+  for (const [pool, state] of states) {
+    if (state === undefined) unread++
+    else if (state) live.push(encodeState(pool.key, state))
+    else dead.push(shortKey(pool.key))
   }
   return { v: 1, at, block: rows.to, live, dead: dead.join(','), unread }
 }
@@ -289,4 +312,27 @@ export async function corePairsPayload() {
     })
     .finally(() => { coreInflight = null })
   return coreInflight
+}
+
+// ------------------------------------------------------------------ V4 pools between listed tokens
+
+const V4_POOLS_REFRESH_MS = 30_000
+let v4Pools = null
+let v4PoolsReadAt = 0
+let v4PoolsInflight = null
+
+/**
+ * The V4 pools the Pools page lists, with what each holds (see swap/v4Pools.ts). Working that out
+ * reads every tick of every pool, far more than a browser should send for one list.
+ */
+export async function v4PoolsPayload() {
+  if (v4Pools && Date.now() - v4PoolsReadAt < V4_POOLS_REFRESH_MS) return v4Pools
+  v4PoolsInflight ??= (async () => {
+    const at = Date.now()
+    const rows = await poolFeed()
+    v4Pools = encodeV4Pools(await readV4Pools(listedV4Keys(rows.v4), ethCall), at)
+    v4PoolsReadAt = Date.now()
+    return v4Pools
+  })().finally(() => { v4PoolsInflight = null })
+  return v4PoolsInflight
 }
