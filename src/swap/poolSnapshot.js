@@ -38,6 +38,13 @@ export function fetchServerFeed() {
   return getJson(`/api/pool-snapshot/feed?v=${FEED_VERSION}`, FEED_FETCH_TIMEOUT_MS)
 }
 
+const V4_POOLS_FETCH_TIMEOUT_MS = 12_000
+
+/** The V4 pools between listed tokens as the server last read them (see v4Pools.ts), or null. */
+export function fetchServerV4Pools() {
+  return getJson('/api/pool-snapshot/v4', V4_POOLS_FETCH_TIMEOUT_MS)
+}
+
 const CORE_FETCH_TIMEOUT_MS = 5_000
 let coreRequest = null
 
@@ -54,9 +61,14 @@ export function serverCorePairs() {
 let statesFetchedAt = 0
 let statesInflight = null
 
+// While the states in hand are younger than this, a quote doesn't wait for newer ones.
+const STATES_SERVE_MS = 4.5 * 60_000
+let seededAt = 0   // when the states in hand were read
+
 /**
- * Seeds the screen with the server's states when the last ones are over a minute old. Resolves
- * once they are in or `timeoutMs` has passed, whichever is first; a late answer still lands.
+ * Seeds the screen with the server's states when the last ones are over a minute old. Resolves at
+ * once if those in hand still serve; else when the new ones are in or `timeoutMs` has passed,
+ * whichever is first (a late answer still lands).
  */
 export function primeScreenStates({ timeoutMs = STATES_WAIT_MS } = {}) {
   if (Date.now() - statesFetchedAt < STATES_REFRESH_MS) return Promise.resolve()
@@ -65,7 +77,8 @@ export function primeScreenStates({ timeoutMs = STATES_WAIT_MS } = {}) {
       .then(snapshot => {
         if (snapshot?.v === 1) {
           // Never newer than now: a server clock ahead of this one must not make old state look fresh.
-          seedStates({ ...snapshot, at: Math.min(Number(snapshot.at), Date.now()) })
+          seededAt = Math.min(Number(snapshot.at), Date.now())
+          seedStates({ ...snapshot, at: seededAt })
           statesFetchedAt = Date.now()
         } else {
           statesFetchedAt = Date.now() - STATES_REFRESH_MS + STATES_RETRY_MS
@@ -74,5 +87,6 @@ export function primeScreenStates({ timeoutMs = STATES_WAIT_MS } = {}) {
       .catch(() => { statesFetchedAt = Date.now() - STATES_REFRESH_MS + STATES_RETRY_MS })
       .finally(() => { statesInflight = null })
   }
+  if (Date.now() - seededAt < STATES_SERVE_MS) return Promise.resolve()
   return Promise.race([statesInflight, new Promise(resolve => setTimeout(resolve, timeoutMs))])
 }

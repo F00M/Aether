@@ -143,6 +143,23 @@ function nextInitializedTick(ticks, tick, spacing, lte) {
 
 // ------------------------------------------------------------------ swaps
 
+// What a swap gave. The pool after it is only built when it is first asked for: a search tries tens
+// of thousands of swaps and goes on from few of them.
+class Swapped {
+  #build
+  #state
+  constructor(amountOut, remaining, exact, steps, build) {
+    this.amountOut = amountOut
+    this.remaining = remaining
+    this.exact = exact
+    this.steps = steps
+    this.#build = build
+  }
+  get state() {
+    return (this.#state ??= this.#build())
+  }
+}
+
 /** Constant product with the 0.30% pair fee — the V2 pair's own formula. */
 export function v2AmountOut(amountIn, reserveIn, reserveOut) {
   if (amountIn <= 0n || reserveIn <= 0n || reserveOut <= 0n) return 0n
@@ -160,7 +177,7 @@ export function v2AmountOut(amountIn, reserveIn, reserveOut) {
  */
 export function clSwap(pool, amountIn, zeroForOne) {
   const fee = BigInt(directionFee(pool, zeroForOne))
-  if (amountIn <= 0n || pool.liquidity <= 0n || fee >= PIPS) return { amountOut: 0n, remaining: amountIn, state: pool, exact: true, steps: 0 }
+  if (amountIn <= 0n || pool.liquidity <= 0n || fee >= PIPS) return new Swapped(0n, amountIn, true, 0, () => pool)
   const limit = zeroForOne ? MIN_SQRT_RATIO + 1n : MAX_SQRT_RATIO - 1n
   let sqrtP = pool.sqrtPriceX96
   let tick = pool.tick
@@ -176,7 +193,7 @@ export function clSwap(pool, amountIn, zeroForOne) {
       amountOut = step.amountOut
       sqrtP = step.sqrtNext
     }
-    return { amountOut, remaining, state: { ...pool, sqrtPriceX96: sqrtP, tick: tickAtSqrtRatio(sqrtP) }, exact: false, steps: 1 }
+    return new Swapped(amountOut, remaining, false, 1, () => ({ ...pool, sqrtPriceX96: sqrtP, tick: tickAtSqrtRatio(sqrtP) }))
   }
 
   const spacing = pool.tickSpacing
@@ -206,10 +223,11 @@ export function clSwap(pool, amountIn, zeroForOne) {
       }
       tick = zeroForOne ? tickNext - 1 : tickNext
     } else {
-      tick = tickAtSqrtRatio(sqrtP)
+      // The input ran out, or the price limit was reached, between two ticks: the walk ends here.
+      return new Swapped(amountOut, remaining, true, steps, () => ({ ...pool, sqrtPriceX96: sqrtP, tick: tickAtSqrtRatio(sqrtP), liquidity }))
     }
   }
-  return { amountOut, remaining, state: { ...pool, sqrtPriceX96: sqrtP, tick, liquidity }, exact: true, steps }
+  return new Swapped(amountOut, remaining, true, steps, () => ({ ...pool, sqrtPriceX96: sqrtP, tick, liquidity }))
 }
 
 /**
@@ -220,10 +238,9 @@ export function swapPool(pool, amountIn, zeroForOne) {
   if (pool.kind === 'v2') {
     const [reserveIn, reserveOut] = zeroForOne ? [pool.reserve0, pool.reserve1] : [pool.reserve1, pool.reserve0]
     const amountOut = v2AmountOut(amountIn, reserveIn, reserveOut)
-    const state = zeroForOne
+    return new Swapped(amountOut, 0n, true, 1, () => (zeroForOne
       ? { ...pool, reserve0: pool.reserve0 + amountIn, reserve1: pool.reserve1 - amountOut }
-      : { ...pool, reserve1: pool.reserve1 + amountIn, reserve0: pool.reserve0 - amountOut }
-    return { amountOut, remaining: 0n, state, exact: true, steps: 1 }
+      : { ...pool, reserve1: pool.reserve1 + amountIn, reserve0: pool.reserve0 - amountOut }))
   }
   return clSwap(pool, amountIn, zeroForOne)
 }

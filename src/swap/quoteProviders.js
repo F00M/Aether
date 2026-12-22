@@ -2,6 +2,7 @@ import { createPublicClient, createTransport, numberToHex, toEventSelector } fro
 import { sepolia } from 'viem/chains'
 import { erc20Abi, factoryAbi, poolAbi, quoterAbi, v2FactoryAbi, v2PairAbi, v4QuoterAbi } from './quoteAbis'
 import { ETH_ADDRESS, POOL_FACTORY, POOL_MANAGER, QUOTER_V2, V2_FACTORY, V4_QUOTER } from './quoteConfig'
+import { firstAnswer } from './firstAnswer'
 import { PUBLIC_FALLBACKS } from './rpcEndpoints'
 
 // Next.js inlines NEXT_PUBLIC_* at build time, so these must be written literally
@@ -38,6 +39,15 @@ const ALL_RPC_URLS = [...new Set([...CONFIGURED_URLS, ...PUBLIC_FALLBACKS])]
 const SHARD_URLS = CONFIGURED_URLS
 const BATCH_WAIT_MS = 16
 const SHARD_TIMEOUT_MS = 8_000
+// An endpoint that hasn't answered by now gets company, this many times (see firstAnswer.js).
+const HEDGE_MS = 700
+const HEDGES = 2
+// Bulk pool reads: calls that carry this much calldata, or code to run (see poolReader.js).
+// Endpoints run the calls of one batch one after another (eight took 1.2-3.6s where one takes
+// 0.1-0.3s), so each goes to an endpoint of its own.
+const BULK_CALLDATA = 20_000
+const isBulk = ({ payload: { method, params } }) =>
+  method === 'eth_call' && (params.length > 2 || (params[0]?.data?.length ?? 0) > BULK_CALLDATA)
 
 // ── Provider health ─────────────────────────────────────────────────────────────────────────────
 // Failover used to walk ALL_RPC_URLS in list order on every failed shard. With keys that are dead
@@ -320,44 +330,54 @@ function shardedTransport() {
     for (const it of remaining) it.reject(new Error('eth_getLogs failed on all providers'))
   }
 
+  async function askEndpoint(url, batch, primary) {
+    const startedAt = Date.now()
+    try {
+      const responses = await postBatch(url, batch)
+      // Treat a provider that 200s with mostly rate-limit errors as a failed shard → fail over.
+      const limited = responses.filter(r => r?.error && RATE_RE.test(`${r.error.message ?? ''} ${r.error.code ?? ''}`)).length
+      if (limited > batch.length / 2) {
+        strikeUrl(url)
+        throw new Error('shard rate-limited (200-with-errors)')
+      }
+      if (globalThis.__AETHER_DEBUG && (Date.now() - startedAt > 2000 || !primary)) {
+        console.log(`[dbg] shard ${new URL(url).host} n=${batch.length} ${Date.now() - startedAt}ms${primary ? '' : ' (failover)'}`)
+      }
+      return { url, responses }
+    } catch (error) {
+      if (globalThis.__AETHER_DEBUG) {
+        console.log(`[dbg] shard FAIL ${new URL(url).host} n=${batch.length}${primary ? '' : ' (failover)'} ${Date.now() - startedAt}ms: ${error?.message ?? error}`)
+      }
+      throw error
+    }
+  }
+
   async function sendShard(primaryUrl, items) {
     const batch = items.map(it => it.payload)
-    const order = healthyFirst([primaryUrl, ...ALL_RPC_URLS.filter(u => u !== primaryUrl)])
-    let lastErr
-    for (const url of order) {
-      const shardT0 = Date.now()
-      try {
-        const responses = await postBatch(url, batch)
-        // Treat a provider that 200s with mostly rate-limit errors as a failed shard → fail over.
-        const limited = responses.filter(r => r?.error && RATE_RE.test(`${r.error.message ?? ''} ${r.error.code ?? ''}`)).length
-        if (limited > batch.length / 2) {
-          strikeUrl(url)
-          throw new Error('shard rate-limited (200-with-errors)')
-        }
-        const byId = new Map(responses.map(r => [r.id, r]))
-        const getLogsRetries = []
-        for (const it of items) {
-          const r = byId.get(it.payload.id)
-          if (!r) { it.reject(new Error('missing RPC response')); continue }
-          if (r.error) {
-            if (it.payload.method === 'eth_getLogs') { getLogsRetries.push(it); continue }
-            const e = new Error(r.error.message || 'RPC error'); e.code = r.error.code; e.data = r.error.data; it.reject(e)
-          }
-          else it.resolve(r.result)
-        }
-        if (getLogsRetries.length) await failoverCalls(getLogsRetries, order.filter(u => u !== url))
-        if (globalThis.__AETHER_DEBUG && (Date.now() - shardT0 > 2000 || url !== primaryUrl)) {
-          console.log(`[dbg] shard ${new URL(url).host} n=${batch.length} ${Date.now() - shardT0}ms${url !== primaryUrl ? ' (failover)' : ''}`)
-        }
-        return
-      } catch (e) {
-        lastErr = e
-        if (globalThis.__AETHER_DEBUG) {
-          console.log(`[dbg] shard FAIL ${new URL(url).host} n=${batch.length} p=${order.indexOf(url)}/${order.length} prim=${new URL(primaryUrl).host} ${Date.now() - shardT0}ms: ${e?.message ?? e}`)
-        }
-      }
+    const others = healthyFirst(ALL_RPC_URLS.filter(u => u !== primaryUrl))
+    const order = isBenched(primaryUrl) ? [...others, primaryUrl] : [primaryUrl, ...others]
+    // Log ranges take seconds on a healthy endpoint: only reads that should be quick are hedged.
+    const hedges = batch.some(call => call.method === 'eth_getLogs') ? 0 : HEDGES
+    let answer
+    try {
+      answer = await firstAnswer(order, url => askEndpoint(url, batch, url === primaryUrl), { hedgeMs: HEDGE_MS, hedges })
+    } catch (error) {
+      for (const it of items) it.reject(error)
+      return
     }
-    for (const it of items) it.reject(lastErr ?? new Error('all RPC providers failed'))
+
+    const byId = new Map(answer.responses.map(r => [r.id, r]))
+    const getLogsRetries = []
+    for (const it of items) {
+      const r = byId.get(it.payload.id)
+      if (!r) { it.reject(new Error('missing RPC response')); continue }
+      if (r.error) {
+        if (it.payload.method === 'eth_getLogs') { getLogsRetries.push(it); continue }
+        const e = new Error(r.error.message || 'RPC error'); e.code = r.error.code; e.data = r.error.data; it.reject(e)
+      }
+      else it.resolve(r.result)
+    }
+    if (getLogsRetries.length) await failoverCalls(getLogsRetries, order.filter(u => u !== answer.url))
   }
 
   function flush() {
@@ -377,7 +397,9 @@ function shardedTransport() {
     flushCount++
     const shardUrls = byLatency(heavy && flushCount % REPROBE_EVERY === 0 ? candidates : fastEndpoints(candidates))
     // Heavy scan: fan out across endpoints, ~4 calls per shard, up to every shardable endpoint.
-    const n = heavy ? Math.min(shardUrls.length, Math.max(1, Math.ceil(items.length / 4))) : 1
+    // Bulk reads: one endpoint each.
+    const wanted = Math.max(heavy ? Math.ceil(items.length / 4) : 1, items.filter(isBulk).length)
+    const n = Math.min(shardUrls.length, wanted)
     const groups = Array.from({ length: n }, () => [])
     items.forEach((it, i) => groups[i % n].push(it))
     groups.forEach((g, gi) => { if (g.length) sendShard(shardUrls[gi], g) })
@@ -593,6 +615,7 @@ export async function fetchEventLogs({ address, event, args, fromBlock, toBlock,
 // viem against 6ms sliced by hand (the page froze for those two seconds on the first quote, and for
 // far longer on a phone). A caller that only wants a few fixed fields reads them off the hex itself.
 // `topics` filters on the indexed fields after the event's own topic (null = any), see addressTopic.
+/** @param {{ address: any, topic0: string, topics?: (string | string[] | null)[], fromBlock: bigint, toBlock: bigint, windowFloor?: bigint }} filter */
 export async function fetchRawLogs({ address, topic0, topics = [], fromBlock, toBlock, windowFloor = fromBlock }) {
   if (fromBlock > toBlock) return { logs: [], complete: true }
   const query = (from, to) => client.request({

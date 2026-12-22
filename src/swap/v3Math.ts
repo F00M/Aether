@@ -31,8 +31,22 @@ const TICK_FACTORS = [
   0x48a170391f7dc42444e8fa2n,
 ];
 
+// A route search asks for the same few thousand ticks over and over.
+const MAX_KNOWN_RATIOS = 20_000;
+const knownRatios = new Map<number, bigint>();
+
 /** sqrt(1.0001^tick) as a Q64.96, exactly as the pool computes it. */
 export function sqrtRatioAtTick(tick: number): bigint {
+  let ratio = knownRatios.get(tick);
+  if (ratio === undefined) {
+    ratio = computeSqrtRatio(tick);
+    if (knownRatios.size >= MAX_KNOWN_RATIOS) knownRatios.clear();
+    knownRatios.set(tick, ratio);
+  }
+  return ratio;
+}
+
+function computeSqrtRatio(tick: number): bigint {
   if (!Number.isInteger(tick) || tick < MIN_TICK || tick > MAX_TICK) throw new Error(`Tick out of range: ${tick}`);
   const abs = BigInt(Math.abs(tick));
   let ratio = abs & 1n ? 0xfffcb933bd6fad37aa2d162d1a594001n : 0x100000000000000000000000000000000n;

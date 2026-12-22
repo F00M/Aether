@@ -129,7 +129,7 @@ function buildRouteQuote({ split, apiQuote, lifiQuote, tokenIn, tokenOut, amount
   // The local router measures every route against its pools' current prices (bounded by what the
   // output sells back for), so its impact is a real figure even when it rounds to 0. The quoter
   // engine leaves some routes at 0 for "unknown".
-  const impactMeasured = split.splitMode === 'local'
+  const impactMeasured = split.splitMode === 'local' && !split.impactPending
   // What the routes would pay with no price impact, pool fees still taken: the reference the other
   // venues' payouts are read against for their own price impact. From the engine's own total, which
   // its impact describes, not the simulated one.
@@ -556,9 +556,16 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         const executedTotal = executed.total
         // execute() returns what the recipient gets, so a simulated total is already net of the fee.
         const engineAmountOut = fullSplit.totalAmountOut
-        const finalSplit = executedTotal
+        let finalSplit = executedTotal
           ? { ...fullSplit, engineAmountOut, totalAmountOut: executedTotal, executedTotalSimulated: true, aetherFeeBps: Number(aetherFeeBps()) }
           : netSplit({ ...fullSplit, engineAmountOut })
+        // The output is settled; only a high price impact is still being checked, which takes 1-2s.
+        // The output goes on screen meanwhile, with no impact figure and Swap still waiting.
+        if (fullSplit.impactCheck) {
+          showSplit({ ...finalSplit, priceImpact: 0, referenceAmountOut: 0, impactPending: true })
+          finalSplit = { ...finalSplit, ...(await fullSplit.impactCheck) }
+          if (!isCurrentRun()) return
+        }
         showSplit(finalSplit, { final: true })
         // Teach the local estimator what this direction actually pays, so the next
         // keystroke can be answered instantly instead of waiting for another scan.
