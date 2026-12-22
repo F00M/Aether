@@ -1,0 +1,138 @@
+pragma solidity ^0.8.24;
+
+import { AetherSwapFacet } from "../../src/diamond/facets/AetherSwapFacet.sol";
+import { DexManagerFacet } from "../../src/diamond/facets/DexManagerFacet.sol";
+
+interface Vm {
+    struct Log {
+        bytes32[] topics;
+        bytes data;
+        address emitter;
+    }
+
+    function createSelectFork(string calldata url, uint256 blockNumber) external returns (uint256);
+    function deal(address account, uint256 amount) external;
+    function envOr(string calldata name, string calldata fallback_) external view returns (string memory);
+    function etch(address target, bytes calldata code) external;
+    function expectRevert(bytes4 selector) external;
+    function getRecordedLogs() external returns (Log[] memory);
+    function prank(address sender) external;
+    function recordLogs() external;
+    function rpc(string calldata url, string calldata method, string calldata params) external returns (bytes memory);
+    function startPrank(address sender) external;
+    function stopPrank() external;
+}
+
+abstract contract SwapTest {
+    Vm internal constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
+
+    bytes32 private constant SWAP_EXECUTED =
+        keccak256("SwapExecuted(address,address,address,address,uint256,uint256,uint256)");
+
+    address internal alice = address(0xA11CE);
+    address internal mallory = address(0xBAD);
+
+    function eq(uint256 actual, uint256 expected, string memory what) internal pure {
+        require(actual == expected, what);
+    }
+
+    function swapSelectors() internal pure returns (bytes4[] memory selectors) {
+        selectors = new bytes4[](2);
+        selectors[0] = AetherSwapFacet.execute.selector;
+        selectors[1] = bytes4(keccak256("VERSION()"));
+    }
+
+    function dexSelectors() internal pure returns (bytes4[] memory selectors) {
+        selectors = new bytes4[](7);
+        selectors[0] = DexManagerFacet.setExternalTarget.selector;
+        selectors[1] = DexManagerFacet.setRouter.selector;
+        selectors[2] = DexManagerFacet.allowedExternalTarget.selector;
+        selectors[3] = DexManagerFacet.weth.selector;
+        selectors[4] = DexManagerFacet.v3Router.selector;
+        selectors[5] = DexManagerFacet.permit2.selector;
+        selectors[6] = DexManagerFacet.universalRouter.selector;
+    }
+
+    function poolLeg(address tokenIn, address tokenOut, uint256 amountIn)
+        internal
+        pure
+        returns (AetherSwapFacet.Leg memory leg)
+    {
+        leg.legType = AetherSwapFacet.LegType.V3_POOL;
+        leg.tokenIn = tokenIn;
+        leg.tokenOut = tokenOut;
+        leg.amountIn = amountIn;
+        leg.v3Single.tokenIn = tokenIn;
+        leg.v3Single.tokenOut = tokenOut;
+        leg.v3Single.fee = 3000;
+    }
+
+    function callLeg(
+        AetherSwapFacet.LegType legType,
+        address target,
+        address tokenIn,
+        address tokenOut,
+        uint256 value,
+        bytes memory callData
+    ) internal pure returns (AetherSwapFacet.Leg memory leg) {
+        leg.legType = legType;
+        leg.target = target;
+        leg.tokenIn = tokenIn;
+        leg.tokenOut = tokenOut;
+        leg.value = value;
+        leg.callData = callData;
+    }
+
+    function legs(AetherSwapFacet.Leg memory a) internal pure returns (AetherSwapFacet.Leg[] memory list) {
+        list = new AetherSwapFacet.Leg[](1);
+        list[0] = a;
+    }
+
+    function legs(AetherSwapFacet.Leg memory a, AetherSwapFacet.Leg memory b)
+        internal
+        pure
+        returns (AetherSwapFacet.Leg[] memory list)
+    {
+        list = new AetherSwapFacet.Leg[](2);
+        list[0] = a;
+        list[1] = b;
+    }
+
+    function dust() internal pure returns (address[] memory list) {
+        list = new address[](0);
+    }
+
+    function dust(address a) internal pure returns (address[] memory list) {
+        list = new address[](1);
+        list[0] = a;
+    }
+
+    function swap(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountIn,
+        AetherSwapFacet.Leg[] memory routeLegs,
+        address[] memory dustTokens,
+        address recipient
+    ) internal view returns (AetherSwapFacet.SwapParams memory params) {
+        params.tokenIn = tokenIn;
+        params.tokenOut = tokenOut;
+        params.amountIn = amountIn;
+        params.recipient = recipient;
+        params.deadline = block.timestamp + 60;
+        params.routes = new AetherSwapFacet.Route[](1);
+        params.routes[0].amountIn = amountIn;
+        params.routes[0].legs = routeLegs;
+        params.dustTokens = dustTokens;
+    }
+
+    function lastSwap() internal returns (uint256 amountIn, uint256 amountOut, uint256 feeAmount) {
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = logs.length; i > 0; i--) {
+            if (logs[i - 1].topics[0] != SWAP_EXECUTED) continue;
+            (, amountIn, amountOut, feeAmount) = abi.decode(logs[i - 1].data, (address, uint256, uint256, uint256));
+            return (amountIn, amountOut, feeAmount);
+        }
+        revert("no SwapExecuted");
+    }
+}

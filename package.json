@@ -9,6 +9,7 @@
     "lint": "eslint",
     "rpc:health": "node scripts/rpc-health.mjs",
     "pools:feed": "node scripts/build-pool-feed.mjs",
+    "contracts:test": "forge test --root contracts",
     "deploy:aggregator": "node scripts/deploy-aggregator.mjs"
   },
   "dependencies": {
