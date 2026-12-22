@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "eslint",
     "rpc:health": "node scripts/rpc-health.mjs",
+    "pools:feed": "node scripts/build-pool-feed.mjs",
     "deploy:aggregator": "node scripts/deploy-aggregator.mjs"
   },
   "dependencies": {

@@ -1,5 +1,5 @@
-// Global pool feed — every pool CREATED on V2, V3 and V4 inside the lookback window, in one index
-// shared by every token and every quote.
+// Global pool feed — every V4 pool, every V2 and V3 pool created inside the lookback window, and the
+// older V2 and V3 pools a route can cross, in one index shared by every token and every quote.
 //
 // Why this exists next to poolIndex's per-token scans: those can't see the ETH/WETH side. WETH
 // pairs with nearly everything, so its per-token scan is thousands of logs and was skipped — which
@@ -246,6 +246,7 @@ let indexing = null   // the stored copy being indexed; null once `snapshot` hol
 let persistedTo = 0
 let inflight = null
 let lastRefreshAt = 0
+let askedForOld = false   // the server's feed was asked for on this page
 
 function ensureLoaded() {
   if (raw) return
@@ -276,7 +277,13 @@ async function refreshFeed() {
   if (indexing) await indexing
   const latest = await getLatestBlockNumber()
   if (latest === 0n) return snapshot
-  if (latest - BigInt(raw.to) > SERVER_FEED_GAP) await adoptServerFeed()
+  // A copy without the older V2/V3 pools (stored before the server listed them, or scanned here
+  // when it could not answer) takes the server's too, asked for once per page.
+  const missingOld = !raw.full && !askedForOld
+  if (missingOld || latest - BigInt(raw.to) > SERVER_FEED_GAP) {
+    askedForOld = true
+    await adoptServerFeed()
+  }
   const recentFloor = latest > FEED_LOOKBACK ? latest - FEED_LOOKBACK : 0n
   const fromBlock = raw.to > 0 ? BigInt(raw.to) + 1n : null
   if (fromBlock !== null && fromBlock > latest) return snapshot
@@ -317,11 +324,13 @@ async function refreshFeed() {
   return snapshot
 }
 
-/** Takes the server's copy of the feed when it is ahead, keeping any pool only this copy has. */
+/** Takes the server's copy when it is ahead or has older pools, keeping any pool only this copy has. */
 async function adoptServerFeed() {
   const served = decodeStored(await fetchServerFeed())
-  if (!served || served.to <= raw.to) return
+  if (!served || (served.to <= raw.to && (raw.full || !served.full))) return
   mergeRows(served, raw)
+  // Each copy is complete up to its own block, so together they are up to the later one.
+  served.to = Math.max(served.to, raw.to)
   raw = served
   seen = null
   snapshot = await buildSnapshotInSlices(raw)

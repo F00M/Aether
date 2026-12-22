@@ -34,6 +34,7 @@ routes under `/api`, which accept same-site, read-only requests.
 npm run build && npm start        # production
 npm run lint
 npm run rpc:health                # check every configured endpoint
+npm run pools:feed                # rebuild the bundled pool list
 ```
 
 ## Layout

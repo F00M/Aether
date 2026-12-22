@@ -7,8 +7,9 @@ import { ETH_ADDRESS } from './quoteConfig'
 
 // V4 is scanned from the PoolManager's deployment (tx 0xdb2321e6…, 2024-12-11), so EVERY no-hook
 // pool ever initialized is known whatever its fee — the 1.2M-block window used elsewhere turned
-// out to be younger than V4 itself (the standard ETH/USDC pools predate it). V2/V3 only need the
-// recent window: older pools stay covered by poolIndex's full-history per-token scans.
+// out to be younger than V4 itself (the standard ETH/USDC pools predate it). A V2/V3 scan of our own
+// covers the recent window only; the older pools come with the shipped list, which reads both
+// factories in full (scripts/build-pool-feed.mjs).
 export const V4_DEPLOY_BLOCK = 7_258_946n
 export const FEED_LOOKBACK = 1_200_000n
 
@@ -51,12 +52,13 @@ const V2_PAIR_CREATED_EVENT = {
 //   v2: [token0, token1, pair, block]
 // On disk the token columns point into one shared address table — ~17k pools over a few thousand
 // tokens, so this keeps the stored copy near a megabyte instead of ~2MB of repeated addresses.
-// The server snapshot sends the same shape.
+// The server snapshot sends the same shape. `full` says the rows include the V2/V3 pools older than
+// the recent window, i.e. that they started from the shipped list.
 export function emptyRaw() {
-  return { to: 0, v4: [], v3: [], v2: [] }
+  return { to: 0, full: false, v4: [], v3: [], v2: [] }
 }
 
-/** The stored shape ({ to, t, v4, v3, v2 } with table indexes) → rows, or null if it isn't one. */
+/** The stored shape ({ to, full, t, v4, v3, v2 } with table indexes) → rows, or null if it isn't one. */
 export function decodeStored(stored) {
   const table = stored?.t
   if (!Array.isArray(table) || !Array.isArray(stored.v4) || !Array.isArray(stored.v3) || !Array.isArray(stored.v2)) {
@@ -64,6 +66,7 @@ export function decodeStored(stored) {
   }
   return {
     to: Number(stored.to) || 0,
+    full: stored.full === true,
     v4: stored.v4.map(([a, b, fee, ts, block]) => [table[a], table[b], fee, ts, block]),
     v3: stored.v3.map(([a, b, fee, pool, block]) => [table[a], table[b], fee, pool, block]),
     v2: stored.v2.map(([a, b, pair, block]) => [table[a], table[b], pair, block]),
@@ -84,6 +87,7 @@ export function encodeStored(raw) {
   }
   return {
     to: raw.to,
+    full: raw.full,
     v4: raw.v4.map(([a, b, fee, ts, block]) => [ref(a), ref(b), fee, ts, block]),
     v3: raw.v3.map(([a, b, fee, pool, block]) => [ref(a), ref(b), fee, pool, block]),
     v2: raw.v2.map(([a, b, pair, block]) => [ref(a), ref(b), pair, block]),

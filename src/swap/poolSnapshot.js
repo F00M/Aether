@@ -29,9 +29,13 @@ async function getJson(path, timeoutMs) {
   }
 }
 
+// Raised when the list holds pools an earlier one did not: the answer may be served from a cache for
+// a day (stale-while-revalidate), and a browser that had the shorter list was handed it again.
+const FEED_VERSION = 2
+
 /** The server's pool feed in its stored shape (see poolFeedRows.js), or null. */
 export function fetchServerFeed() {
-  return getJson('/api/pool-snapshot/feed', FEED_FETCH_TIMEOUT_MS)
+  return getJson(`/api/pool-snapshot/feed?v=${FEED_VERSION}`, FEED_FETCH_TIMEOUT_MS)
 }
 
 const CORE_FETCH_TIMEOUT_MS = 5_000
