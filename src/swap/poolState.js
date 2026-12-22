@@ -79,12 +79,16 @@ const mappingSlot = (key, base) => BigInt(keccak256(`0x${word(key)}${word(base)}
 const states = new Map()   // key -> { at, state | null }
 // States the server snapshot read for every pool in its feed, by short key (see seedStates).
 const seeded = new Map()   // short key -> { at, state }
+let pricesFrom = 0         // nothing read before this is priced with (see invalidatePoolStates)
 
 function fresh(key, maxAge) {
+  // Finding candidates takes older state than pricing them does, so only pricing starts over.
+  const since = maxAge > STATE_TTL_MS ? 0 : pricesFrom
+  const usable = entry => entry && entry.at >= since && Date.now() - entry.at < maxAge
   const hit = states.get(key)
-  if (hit && Date.now() - hit.at < maxAge) return hit
+  if (usable(hit)) return hit
   const seed = seeded.get(shortKey(key))
-  return seed && Date.now() - seed.at < maxAge ? seed : null
+  return usable(seed) ? seed : null
 }
 
 /**
@@ -265,8 +269,12 @@ export function stateReadAt(key) {
   return states.get(key)?.at ?? 0
 }
 
-/** Forgets every price read, so the next quote re-reads them (after a swap of our own lands). */
+/**
+ * The next quote reads the price and ticks of every pool it prices again (after a swap, on a
+ * refresh). What it finds candidates with is kept: dropping that too read all ~16k live pools
+ * again, over two seconds of every refresh.
+ */
 export function invalidatePoolStates() {
-  states.clear()
-  seeded.clear()
+  pricesFrom = Date.now()
+  tickCache.clear()
 }

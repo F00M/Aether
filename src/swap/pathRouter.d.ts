@@ -7,7 +7,7 @@ export function findLocalRoutes(
   tokenIn: Token,
   tokenOut: Token,
   amountRaw: string,
-  options?: { blockedRouteKeys?: string[]; blockedPools?: string[]; resaleCheck?: boolean; quick?: boolean },
+  options?: { blockedRouteKeys?: string[]; blockedPools?: string[]; resaleCheck?: boolean; quick?: boolean; enough?: bigint },
 ): Promise<SplitResult | null>;
 
 /** The local router, falling back to the quoter-based engine when it has no answer. */
