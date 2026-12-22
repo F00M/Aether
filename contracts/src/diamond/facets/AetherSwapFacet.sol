@@ -7,7 +7,7 @@ import { LibPoolSwap } from "../libraries/LibPoolSwap.sol";
 contract AetherSwapFacet {
     using SafeTransferV2 for IERC20V2;
 
-    string public constant VERSION = "3.3.0";
+    string public constant VERSION = "3.4.0";
 
     enum LegType {
         V3_SINGLE,
@@ -17,7 +17,8 @@ contract AetherSwapFacet {
         WRAP_ETH,
         UNWRAP_WETH,
         V3_POOL,
-        V2_PAIR
+        V2_PAIR,
+        V4_POOL
     }
 
     struct V3SingleParams {
@@ -308,6 +309,8 @@ contract AetherSwapFacet {
             LibPoolSwap.swapV3(tokenIn, tokenOut, leg.v3Single.fee, amountIn, address(this));
         } else if (leg.legType == LegType.V2_PAIR) {
             LibPoolSwap.swapV2(tokenIn, tokenOut, amountIn, address(this));
+        } else if (leg.legType == LegType.V4_POOL) {
+            LibPoolSwap.swapV4(leg.tokenIn, leg.tokenOut, amountIn, leg.callData);
         } else if (leg.legType == LegType.UNIVERSAL_ROUTER) {
             _executeUniversalRouter(leg, tokenIn, amountIn);
         } else if (leg.legType == LegType.EXTERNAL_CALL) {
@@ -329,7 +332,7 @@ contract AetherSwapFacet {
 
     function _executeExternal(Leg calldata leg, address tokenIn, uint256 amountIn, address target) internal {
         LibAether.Storage storage s = LibAether.store();
-        if (!s.allowedExternalTarget[target]) revert InvalidTarget();
+        if (!s.allowedExternalTarget[target] || target == LibPoolSwap.POOL_MANAGER) revert InvalidTarget();
 
         uint256 tokenAmount = amountIn;
         if (leg.tokenIn == address(0)) {

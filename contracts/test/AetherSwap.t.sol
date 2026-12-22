@@ -11,9 +11,11 @@ import { AetherInit } from "../src/diamond/init/AetherInit.sol";
 import { IDiamondCut } from "../src/diamond/interfaces/IDiamond.sol";
 import { LibDiamond } from "../src/diamond/libraries/LibDiamond.sol";
 import { LibPoolSwap } from "../src/diamond/libraries/LibPoolSwap.sol";
+import { TransferTaxProbe } from "../src/probe/TransferTaxProbe.sol";
 import {
     FixedPermit2Token,
     MockPermit2,
+    MockPoolManager,
     MockRouter,
     MockToken,
     MockV3Pool,
@@ -35,6 +37,7 @@ contract AetherSwapTest is SwapTest {
     MockPermit2 private permit2;
     MockRouter private router;
     MockRouter private other;
+    MockPoolManager private manager;
 
     function setUp() public {
         weth = new MockWeth();
@@ -49,11 +52,14 @@ contract AetherSwapTest is SwapTest {
         IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](5);
         cut[0] = _add(address(new AetherSwapFacet()), swapSelectors());
         cut[1] = _add(address(new DexManagerFacet()), dexSelectors());
-        cut[2] = _add(address(new PoolCallbackFacet()), _one(PoolCallbackFacet.uniswapV3SwapCallback.selector));
+        cut[2] = _add(address(new PoolCallbackFacet()), callbackSelectors());
         cut[3] = _add(address(new ConfigFacet()), _one(ConfigFacet.setFee.selector));
         cut[4] = _add(address(new EmergencyPauseFacet()), _one(EmergencyPauseFacet.setPaused.selector));
-        address[] memory targets = new address[](1);
+        manager = MockPoolManager(payable(LibPoolSwap.POOL_MANAGER));
+        vm.etch(address(manager), address(new MockPoolManager()).code);
+        address[] memory targets = new address[](2);
         targets[0] = address(other);
+        targets[1] = address(manager);
         IDiamondCut(diamond).diamondCut(
             cut,
             address(new AetherInit()),
@@ -69,6 +75,7 @@ contract AetherSwapTest is SwapTest {
         _pool(address(weth), address(taxed));
         _fund(address(router));
         _fund(address(other));
+        _fund(address(manager));
         _fund(alice);
         _fund(mallory);
     }
@@ -552,6 +559,265 @@ contract AetherSwapTest is SwapTest {
         eq(usd.balanceOf(diamond), stray, "usd");
         eq(mid.balanceOf(diamond), stray, "mid");
         eq(diamond.balance, stray, "native");
+    }
+
+    function test_v4PoolPaysNetOfFee() public {
+        uint256 beforeOut = usd.balanceOf(alice);
+        vm.prank(alice);
+        uint256 amountOut = _execute(
+            _swap(address(weth), address(usd), ONE, legs(v4Leg(address(weth), _hop(address(usd)))), dust())
+        );
+        eq(amountOut, _net(ONE), "amountOut");
+        eq(usd.balanceOf(alice) - beforeOut, amountOut, "received");
+        _assertEmpty();
+    }
+
+    function test_v4PoolsShareOneUnlock() public {
+        AetherSwapFacet.Leg memory leg = v4Leg(address(weth), _hop(address(mid)), _hop(address(usd)));
+        vm.prank(alice);
+        eq(_execute(_swap(address(weth), address(usd), ONE, legs(leg), dust())), _net(ONE), "amountOut");
+        eq(manager.unlocks(), 1, "unlocks");
+        _assertEmpty();
+    }
+
+    function test_v4PoolsTakeAndGiveEther() public {
+        uint256 beforeOut = usd.balanceOf(alice);
+        vm.prank(alice);
+        _executeNative(_swap(address(0), address(usd), ONE, legs(v4Leg(address(0), _hop(address(usd)))), dust()), ONE);
+        eq(usd.balanceOf(alice) - beforeOut, _net(ONE), "usd received");
+
+        uint256 beforeNative = alice.balance;
+        vm.prank(alice);
+        _execute(_swap(address(usd), address(0), ONE, legs(v4Leg(address(usd), _hop(address(0)))), dust()));
+        eq(alice.balance - beforeNative, _net(ONE), "ether received");
+        _assertEmpty();
+    }
+
+    function test_v4PoolFollowsAndPrecedesOtherPools() public {
+        AetherSwapFacet.Leg memory v3 = poolLeg(address(weth), address(mid), 0);
+        AetherSwapFacet.Leg memory v4 = v4Leg(address(mid), _hop(address(usd)));
+        vm.prank(alice);
+        eq(_execute(_swap(address(weth), address(usd), ONE, legs(v3, v4), dust(address(mid)))), _net(ONE), "after");
+
+        v3 = poolLeg(address(mid), address(weth), 0);
+        v4 = v4Leg(address(usd), _hop(address(mid)));
+        vm.prank(alice);
+        eq(_execute(_swap(address(usd), address(weth), ONE, legs(v4, v3), dust(address(mid)))), _net(ONE), "before");
+        _assertEmpty();
+    }
+
+    function test_v4PoolBetweenWethAndEther() public {
+        AetherSwapFacet.Leg memory v4 = v4Leg(address(0), _hop(address(usd)));
+        vm.prank(alice);
+        eq(
+            _execute(_swap(address(weth), address(usd), ONE, legs(unwrapLeg(address(weth)), v4), dust())),
+            _net(ONE),
+            "weth to ether pool"
+        );
+
+        v4 = v4Leg(address(usd), _hop(address(0)));
+        vm.prank(alice);
+        eq(
+            _execute(_swap(address(usd), address(weth), ONE, legs(v4, wrapLeg(address(weth))), dust())),
+            _net(ONE),
+            "ether pool to weth"
+        );
+        _assertEmpty();
+    }
+
+    function test_v4PartialFillIsRefunded() public {
+        manager.setMaxIn(address(weth), address(usd), ONE / 4);
+        manager.setMaxIn(address(0), address(usd), ONE / 4);
+        uint256 beforeWeth = weth.balanceOf(alice);
+        vm.recordLogs();
+        vm.prank(alice);
+        _execute(_swap(address(weth), address(usd), ONE, legs(v4Leg(address(weth), _hop(address(usd)))), dust()));
+        (uint256 amountIn, uint256 amountOut, ) = lastSwap();
+        eq(beforeWeth - weth.balanceOf(alice), ONE / 4, "weth spent");
+        eq(amountIn, ONE / 4, "event amountIn");
+        eq(amountOut, _net(ONE / 4), "event amountOut");
+
+        uint256 beforeNative = alice.balance;
+        vm.prank(alice);
+        _executeNative(_swap(address(0), address(usd), ONE, legs(v4Leg(address(0), _hop(address(usd)))), dust()), ONE);
+        eq(beforeNative - alice.balance, ONE / 4, "ether spent");
+        _assertEmpty();
+    }
+
+    function test_v4LaterPoolMustTakeEverything() public {
+        manager.setMaxIn(address(mid), address(usd), ONE / 4);
+        AetherSwapFacet.Leg memory leg = v4Leg(address(weth), _hop(address(mid)), _hop(address(usd)));
+        _expectRevert(
+            _swap(address(weth), address(usd), ONE, legs(leg), dust()),
+            0,
+            AetherSwapFacet.InsufficientLiquidity.selector
+        );
+        manager.setMaxIn(address(mid), address(usd), 0);
+        _expectRevert(
+            _swap(address(weth), address(usd), ONE, legs(leg), dust()),
+            0,
+            AetherSwapFacet.PoolSwapNothingOwed.selector
+        );
+    }
+
+    function test_taxProbeSeesACutInASmallHolding() public {
+        uint256[3] memory held = [uint256(15000), 1000000, ONE];
+        for (uint256 i; i < held.length; ++i) {
+            TransferTaxProbe probe = new TransferTaxProbe();
+            taxed.mint(address(probe), held[i]);
+            usd.mint(address(probe), held[i]);
+            (uint256 sent, uint256 received) = probe.probe(address(taxed), address(0x1001));
+            eq(received, sent - (sent * 500) / 10000, "cut seen");
+            require(received < sent, "taxed token looks whole");
+            (sent, received) = probe.probe(address(usd), address(0x1001));
+            require(sent > 0, "nothing sent");
+            eq(received, sent, "plain token looks taxed");
+        }
+    }
+
+    function test_v4PoolTakesATaxedToken() public {
+        AetherSwapFacet.Leg memory v3 = poolLeg(address(weth), address(taxed), 0);
+        AetherSwapFacet.Leg memory v4 = v4Leg(address(taxed), _hop(address(usd)));
+        vm.prank(alice);
+        uint256 amountOut =
+            _execute(_swap(address(weth), address(usd), ONE, legs(v3, v4), dust(address(taxed))));
+        eq(amountOut, _net(ONE * 95 / 100 * 95 / 100), "amountOut");
+        eq(taxed.balanceOf(diamond), 0, "taxed left");
+        _assertEmpty();
+    }
+
+    function test_v4PoolCannotChargeMoreThanTheLeg() public {
+        weth.mint(diamond, 5 * ONE);
+        manager.setOvercharge(1);
+        _expectRevert(
+            _swap(address(weth), address(usd), ONE, legs(v4Leg(address(weth), _hop(address(usd)))), dust()),
+            0,
+            AetherSwapFacet.PoolSwapOverpay.selector
+        );
+    }
+
+    function test_v4StrayFundsStay() public {
+        weth.mint(diamond, 5 * ONE);
+        usd.mint(diamond, 5 * ONE);
+        vm.deal(diamond, 5 * ONE);
+        _expectRevert(
+            _swap(address(weth), address(usd), ONE, legs(v4Leg(address(0), _hop(address(usd)))), dust()),
+            0,
+            AetherSwapFacet.InvalidAmount.selector
+        );
+        vm.prank(alice);
+        _executeNative(_swap(address(0), address(usd), ONE, legs(v4Leg(address(0), _hop(address(usd)))), dust()), ONE);
+        eq(weth.balanceOf(diamond), 5 * ONE, "weth stray");
+        eq(usd.balanceOf(diamond), 5 * ONE, "usd stray");
+        eq(diamond.balance, 5 * ONE, "native stray");
+    }
+
+    function test_v4PathMustMatchTheLeg() public {
+        AetherSwapFacet.Leg memory leg = v4Leg(address(weth), _hop(address(mid)));
+        leg.tokenOut = address(usd);
+        _expectRevert(
+            _swap(address(weth), address(usd), ONE, legs(leg), dust(address(mid))),
+            0,
+            AetherSwapFacet.InvalidRoute.selector
+        );
+        leg.callData = abi.encode(new LibPoolSwap.V4Hop[](0));
+        _expectRevert(
+            _swap(address(weth), address(usd), ONE, legs(leg), dust()), 0, AetherSwapFacet.InvalidRoute.selector
+        );
+    }
+
+    function test_v4MinimumIsChecked() public {
+        AetherSwapFacet.Leg memory leg = v4Leg(address(weth), _hop(address(usd)));
+        leg.minAmountOut = ONE + 1;
+        _expectRevert(
+            _swap(address(weth), address(usd), ONE, legs(leg), dust()), 0, AetherSwapFacet.InsufficientOutput.selector
+        );
+    }
+
+    function test_v4CallbackNeedsASwapInProgress() public {
+        weth.mint(diamond, ONE);
+        _expectCallbackRefused(_callback(address(weth), ONE));
+        _expectCallbackRefused(_callback(address(0), 0));
+
+        vm.prank(alice);
+        _execute(_swap(address(weth), address(usd), ONE, legs(v4Leg(address(weth), _hop(address(usd)))), dust()));
+        _expectCallbackRefused(_callback(address(weth), ONE));
+    }
+
+    function test_v4CallbackCannotBeForgedDuringASwap() public {
+        ReentrantToken evil = new ReentrantToken();
+        evil.mint(mallory, ONE);
+        evil.mint(diamond, ONE);
+        evil.armTransfer(diamond, abi.encodeCall(PoolCallbackFacet.unlockCallback, (_callback(address(evil), 1))));
+        vm.prank(mallory);
+        _execute(_swap(address(evil), address(usd), 1, legs(v4Leg(address(evil), _hop(address(usd)))), dust()));
+        require(evil.tried() && !evil.succeeded(), "forged");
+        require(bytes4(evil.answer()) == PoolCallbackFacet.PoolSwapUnauthorized.selector, "reason");
+        eq(evil.balanceOf(diamond), ONE, "stray");
+    }
+
+    function _callback(address tokenIn, uint256 amountIn) private view returns (bytes memory) {
+        LibPoolSwap.V4Hop[] memory hops = new LibPoolSwap.V4Hop[](1);
+        hops[0] = _hop(address(usd));
+        return abi.encode(tokenIn, address(usd), amountIn, abi.encode(hops));
+    }
+
+    function _expectCallbackRefused(bytes memory data) private {
+        address[2] memory callers = [mallory, address(manager)];
+        for (uint256 i; i < callers.length; i++) {
+            vm.prank(callers[i]);
+            vm.expectRevert(PoolCallbackFacet.PoolSwapUnauthorized.selector);
+            PoolCallbackFacet(diamond).unlockCallback(data);
+        }
+    }
+
+    function test_poolManagerIsNotAnExternalTarget() public {
+        require(DexManagerFacet(diamond).allowedExternalTarget(address(manager)), "listed");
+        bytes memory data = abi.encodeCall(MockPoolManager.sync, (address(weth)));
+        _expectRevert(
+            _swap(
+                address(weth),
+                address(usd),
+                ONE,
+                legs(callLeg(AetherSwapFacet.LegType.EXTERNAL_CALL, address(manager), address(weth), address(usd), 0, data)),
+                dust()
+            ),
+            0,
+            AetherSwapFacet.InvalidTarget.selector
+        );
+    }
+
+    function testFuzz_v4OnlyTheCallersFundsMove(uint96 rawIn, uint96 rawFill, uint96 stray, bool native) public {
+        uint256 amountIn = uint256(rawIn) % (100 * ONE) + 1000;
+        uint256 fill = uint256(rawFill) % amountIn + 1;
+        weth.mint(diamond, stray);
+        usd.mint(diamond, stray);
+        mid.mint(diamond, stray);
+        vm.deal(diamond, stray);
+        address tokenIn = native ? address(0) : address(weth);
+        manager.setMaxIn(tokenIn, address(mid), fill);
+        AetherSwapFacet.SwapParams memory params = _swap(
+            tokenIn, address(usd), amountIn, legs(v4Leg(tokenIn, _hop(address(mid)), _hop(address(usd)))), dust()
+        );
+
+        uint256 usdBefore = usd.balanceOf(alice);
+        uint256 wethBefore = weth.balanceOf(alice);
+        uint256 nativeBefore = alice.balance;
+        vm.prank(alice);
+        uint256 amountOut = native ? _executeNative(params, amountIn) : _execute(params);
+
+        eq(amountOut, _net(fill), "amountOut");
+        eq(usd.balanceOf(alice) - usdBefore, amountOut, "received");
+        eq(wethBefore - weth.balanceOf(alice), native ? 0 : fill, "weth spent");
+        eq(nativeBefore - alice.balance, native ? fill : 0, "ether spent");
+        eq(weth.balanceOf(diamond), stray, "weth");
+        eq(usd.balanceOf(diamond), stray, "usd");
+        eq(mid.balanceOf(diamond), stray, "mid");
+        eq(diamond.balance, stray, "native");
+    }
+
+    function _hop(address currencyOut) private pure returns (LibPoolSwap.V4Hop memory) {
+        return v4Hop(currencyOut, 3000, 60);
     }
 
     function _execute(AetherSwapFacet.SwapParams memory params) private returns (uint256) {

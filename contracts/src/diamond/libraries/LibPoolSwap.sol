@@ -17,6 +17,28 @@ interface IUniswapV2PairSwap {
     function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata data) external;
 }
 
+interface IPoolManagerV4 {
+    struct PoolKey {
+        address currency0;
+        address currency1;
+        uint24 fee;
+        int24 tickSpacing;
+        address hooks;
+    }
+
+    struct SwapParams {
+        bool zeroForOne;
+        int256 amountSpecified;
+        uint160 sqrtPriceLimitX96;
+    }
+
+    function unlock(bytes calldata data) external returns (bytes memory);
+    function swap(PoolKey memory key, SwapParams memory params, bytes calldata hookData) external returns (int256 delta);
+    function sync(address currency) external;
+    function settle() external payable returns (uint256 paid);
+    function take(address currency, address to, uint256 amount) external;
+}
+
 library LibPoolSwap {
     using SafeTransferV2 for IERC20V2;
 
@@ -26,6 +48,15 @@ library LibPoolSwap {
     address internal constant V2_FACTORY = 0xF62c03E08ada871A0bEb309762E260a7a6a880E6;
     bytes32 internal constant V2_INIT_CODE_HASH =
         0x96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f;
+
+    address internal constant POOL_MANAGER = 0xE03A1074c86CFeDd5C142C4F04F1a1536e203543;
+
+    struct V4Hop {
+        address currencyOut;
+        uint24 fee;
+        int24 tickSpacing;
+        address hooks;
+    }
 
     uint160 internal constant MIN_SQRT_RATIO_PLUS_ONE = 4295128740;
     uint160 internal constant MAX_SQRT_RATIO_MINUS_ONE =
@@ -40,6 +71,7 @@ library LibPoolSwap {
     error PoolSwapOverpay();
     error PoolDoesNotExist();
     error InsufficientLiquidity();
+    error InvalidRoute();
 
     function poolV3(address tokenA, address tokenB, uint24 fee) internal pure returns (address pool) {
         (address token0, address token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
@@ -113,6 +145,72 @@ library LibPoolSwap {
             recipient,
             ""
         );
+    }
+
+    function swapV4(address currencyIn, address currencyOut, uint256 amountIn, bytes calldata hops) internal {
+        _armCallback(POOL_MANAGER, currencyIn, amountIn);
+        IPoolManagerV4(POOL_MANAGER).unlock(abi.encode(currencyIn, currencyOut, amountIn, hops));
+        _disarmCallback();
+    }
+
+    function runV4Callback(bytes calldata data) internal {
+        if (msg.sender != POOL_MANAGER || _load(EXPECTED_POOL_SLOT) != POOL_MANAGER) revert PoolSwapUnauthorized();
+        (address currencyIn, address currencyOut, uint256 amountIn, bytes memory path) =
+            abi.decode(data, (address, address, uint256, bytes));
+        if (currencyIn != _load(EXPECTED_TOKEN_SLOT)) revert PoolSwapUnauthorized();
+        if (amountIn > _loadUint(MAX_PAY_SLOT)) revert PoolSwapOverpay();
+        V4Hop[] memory hops = abi.decode(path, (V4Hop[]));
+        if (hops.length == 0 || hops[hops.length - 1].currencyOut != currencyOut) revert InvalidRoute();
+
+        address held = currencyIn;
+        uint256 amount = _settleV4(currencyIn, amountIn);
+        for (uint256 i = 0; i < hops.length; i++) {
+            (uint256 spent, uint256 received) = _swapV4Hop(held, hops[i], amount);
+            if (spent > amount) revert PoolSwapOverpay();
+            if (spent < amount) {
+                if (i > 0) revert InsufficientLiquidity();
+                IPoolManagerV4(POOL_MANAGER).take(held, address(this), amount - spent);
+            }
+            held = hops[i].currencyOut;
+            amount = received;
+        }
+        IPoolManagerV4(POOL_MANAGER).take(held, address(this), amount);
+    }
+
+    function _settleV4(address currency, uint256 amount) private returns (uint256 paid) {
+        IPoolManagerV4(POOL_MANAGER).sync(currency);
+        if (currency == address(0)) return IPoolManagerV4(POOL_MANAGER).settle{ value: amount }();
+        IERC20V2(currency).safeTransfer(POOL_MANAGER, amount);
+        return IPoolManagerV4(POOL_MANAGER).settle();
+    }
+
+    function _swapV4Hop(
+        address currencyIn,
+        V4Hop memory hop,
+        uint256 amountIn
+    ) private returns (uint256 spent, uint256 received) {
+        bool zeroForOne = currencyIn < hop.currencyOut;
+        int256 delta = IPoolManagerV4(POOL_MANAGER).swap(
+            IPoolManagerV4.PoolKey({
+                currency0: zeroForOne ? currencyIn : hop.currencyOut,
+                currency1: zeroForOne ? hop.currencyOut : currencyIn,
+                fee: hop.fee,
+                tickSpacing: hop.tickSpacing,
+                hooks: hop.hooks
+            }),
+            IPoolManagerV4.SwapParams({
+                zeroForOne: zeroForOne,
+                amountSpecified: -int256(amountIn),
+                sqrtPriceLimitX96: zeroForOne ? MIN_SQRT_RATIO_PLUS_ONE : MAX_SQRT_RATIO_MINUS_ONE
+            }),
+            ""
+        );
+        int256 amount0 = delta >> 128;
+        int256 amount1 = int128(delta);
+        (int256 paid, int256 gained) = zeroForOne ? (-amount0, amount1) : (-amount1, amount0);
+        if (paid <= 0) revert PoolSwapNothingOwed();
+        if (gained <= 0) revert InsufficientLiquidity();
+        return (uint256(paid), uint256(gained));
     }
 
     function payV3Callback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) internal {

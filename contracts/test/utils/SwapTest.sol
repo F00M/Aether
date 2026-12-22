@@ -2,6 +2,8 @@ pragma solidity ^0.8.24;
 
 import { AetherSwapFacet } from "../../src/diamond/facets/AetherSwapFacet.sol";
 import { DexManagerFacet } from "../../src/diamond/facets/DexManagerFacet.sol";
+import { PoolCallbackFacet } from "../../src/diamond/facets/PoolCallbackFacet.sol";
+import { LibPoolSwap } from "../../src/diamond/libraries/LibPoolSwap.sol";
 
 interface Vm {
     struct Log {
@@ -18,7 +20,9 @@ interface Vm {
     function getRecordedLogs() external returns (Log[] memory);
     function prank(address sender) external;
     function recordLogs() external;
+    function revertToState(uint256 id) external returns (bool);
     function rpc(string calldata url, string calldata method, string calldata params) external returns (bytes memory);
+    function snapshotState() external returns (uint256);
     function startPrank(address sender) external;
     function stopPrank() external;
 }
@@ -51,6 +55,58 @@ abstract contract SwapTest {
         selectors[4] = DexManagerFacet.v3Router.selector;
         selectors[5] = DexManagerFacet.permit2.selector;
         selectors[6] = DexManagerFacet.universalRouter.selector;
+    }
+
+    function callbackSelectors() internal pure returns (bytes4[] memory selectors) {
+        selectors = new bytes4[](2);
+        selectors[0] = PoolCallbackFacet.uniswapV3SwapCallback.selector;
+        selectors[1] = PoolCallbackFacet.unlockCallback.selector;
+    }
+
+    function v4Hop(address currencyOut, uint24 fee, int24 tickSpacing)
+        internal
+        pure
+        returns (LibPoolSwap.V4Hop memory)
+    {
+        return LibPoolSwap.V4Hop(currencyOut, fee, tickSpacing, address(0));
+    }
+
+    function v4Leg(address tokenIn, LibPoolSwap.V4Hop memory a) internal pure returns (AetherSwapFacet.Leg memory) {
+        LibPoolSwap.V4Hop[] memory hops = new LibPoolSwap.V4Hop[](1);
+        hops[0] = a;
+        return v4Leg(tokenIn, hops);
+    }
+
+    function v4Leg(address tokenIn, LibPoolSwap.V4Hop memory a, LibPoolSwap.V4Hop memory b)
+        internal
+        pure
+        returns (AetherSwapFacet.Leg memory)
+    {
+        LibPoolSwap.V4Hop[] memory hops = new LibPoolSwap.V4Hop[](2);
+        hops[0] = a;
+        hops[1] = b;
+        return v4Leg(tokenIn, hops);
+    }
+
+    function v4Leg(address tokenIn, LibPoolSwap.V4Hop[] memory hops)
+        internal
+        pure
+        returns (AetherSwapFacet.Leg memory leg)
+    {
+        leg.legType = AetherSwapFacet.LegType.V4_POOL;
+        leg.tokenIn = tokenIn;
+        leg.tokenOut = hops[hops.length - 1].currencyOut;
+        leg.callData = abi.encode(hops);
+    }
+
+    function wrapLeg(address weth) internal pure returns (AetherSwapFacet.Leg memory leg) {
+        leg.legType = AetherSwapFacet.LegType.WRAP_ETH;
+        leg.tokenOut = weth;
+    }
+
+    function unwrapLeg(address weth) internal pure returns (AetherSwapFacet.Leg memory leg) {
+        leg.legType = AetherSwapFacet.LegType.UNWRAP_WETH;
+        leg.tokenIn = weth;
     }
 
     function poolLeg(address tokenIn, address tokenOut, uint256 amountIn)
@@ -96,6 +152,17 @@ abstract contract SwapTest {
         list = new AetherSwapFacet.Leg[](2);
         list[0] = a;
         list[1] = b;
+    }
+
+    function legs(AetherSwapFacet.Leg memory a, AetherSwapFacet.Leg memory b, AetherSwapFacet.Leg memory c)
+        internal
+        pure
+        returns (AetherSwapFacet.Leg[] memory list)
+    {
+        list = new AetherSwapFacet.Leg[](3);
+        list[0] = a;
+        list[1] = b;
+        list[2] = c;
     }
 
     function dust() internal pure returns (address[] memory list) {
