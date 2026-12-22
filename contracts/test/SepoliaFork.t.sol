@@ -2,8 +2,7 @@ pragma solidity ^0.8.24;
 
 import { AetherSwapFacet } from "../src/diamond/facets/AetherSwapFacet.sol";
 import { DexManagerFacet } from "../src/diamond/facets/DexManagerFacet.sol";
-import { PoolCallbackFacet } from "../src/diamond/facets/PoolCallbackFacet.sol";
-import { IDiamondCut, IDiamondLoupe, IERC173 } from "../src/diamond/interfaces/IDiamond.sol";
+import { IDiamondCut, IERC173 } from "../src/diamond/interfaces/IDiamond.sol";
 import { IERC20V2, IWETH9V2 } from "../src/diamond/libraries/LibAsset.sol";
 import { LibPoolSwap } from "../src/diamond/libraries/LibPoolSwap.sol";
 import { PoolReader } from "../src/probe/PoolReader.sol";
@@ -20,28 +19,6 @@ interface IPools {
     function extsload(bytes32 slot) external view returns (uint256);
 }
 
-interface IPermit2Allowance {
-    function allowance(address owner, address token, address spender)
-        external
-        view
-        returns (uint160 amount, uint48 expiration, uint48 nonce);
-}
-
-struct PathKey {
-    address intermediateCurrency;
-    uint24 fee;
-    int24 tickSpacing;
-    address hooks;
-    bytes hookData;
-}
-
-struct ExactInput {
-    address currencyIn;
-    PathKey[] path;
-    uint128 amountIn;
-    uint128 amountOutMinimum;
-}
-
 contract SepoliaForkTest is SwapTest {
     address private constant DIAMOND = 0xD21D6bCF47e8b7a0611C0d1d2f718c94B0aC3334;
     address private constant UNIVERSAL_ROUTER = 0x3A9D48AB9751398BbFa63ad67599Bb04e4BdF98b;
@@ -50,6 +27,7 @@ contract SepoliaForkTest is SwapTest {
     address private constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
     IWETH9V2 private constant WETH = IWETH9V2(0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14);
     IERC20V2 private constant USDC = IERC20V2(0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238);
+    IERC20V2 private constant SAM = IERC20V2(0x7A16eDeeadA346928C9Bcf616DDFd75777D2Fc6B);
     IERC20V2 private constant LINK = IERC20V2(0x779877A7B0D9E8603169DdbD7836e478b4624789);
     uint256 private constant AMOUNT = 0.001 ether;
     uint256 private constant BLOCKS_BEHIND = 10;
@@ -60,20 +38,9 @@ contract SepoliaForkTest is SwapTest {
     function setUp() public {
         string memory url = vm.envOr("SEPOLIA_RPC_URL", string("https://ethereum-sepolia-rpc.publicnode.com"));
         vm.createSelectFork(url, _latestBlock(url) - BLOCKS_BEHIND);
-        IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](4);
+        IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](1);
         cut[0] = IDiamondCut.FacetCut(
             address(new AetherSwapFacet()), IDiamondCut.FacetCutAction.Replace, swapSelectors()
-        );
-        cut[1] = IDiamondCut.FacetCut(address(new DexManagerFacet()), IDiamondCut.FacetCutAction.Replace, dexSelectors());
-        address callbacks = address(new PoolCallbackFacet());
-        bytes4[] memory selectors = new bytes4[](1);
-        selectors[0] = PoolCallbackFacet.uniswapV3SwapCallback.selector;
-        cut[2] = IDiamondCut.FacetCut(callbacks, IDiamondCut.FacetCutAction.Replace, selectors);
-        selectors = new bytes4[](1);
-        selectors[0] = PoolCallbackFacet.unlockCallback.selector;
-        bool live = IDiamondLoupe(DIAMOND).facetAddress(selectors[0]) != address(0);
-        cut[3] = IDiamondCut.FacetCut(
-            callbacks, live ? IDiamondCut.FacetCutAction.Replace : IDiamondCut.FacetCutAction.Add, selectors
         );
         vm.prank(IERC173(DIAMOND).owner());
         IDiamondCut(DIAMOND).diamondCut(cut, address(0), "");
@@ -86,7 +53,7 @@ contract SepoliaForkTest is SwapTest {
     }
 
     function test_upgradeKeepsConfiguration() public view {
-        require(keccak256(bytes(aether.VERSION())) == keccak256("3.4.0"), "version");
+        require(keccak256(bytes(aether.VERSION())) == keccak256("3.5.0"), "version");
         require(dex.weth() == address(WETH), "weth");
         require(dex.permit2() == PERMIT2, "permit2");
         require(dex.universalRouter() == UNIVERSAL_ROUTER, "router");
@@ -133,6 +100,26 @@ contract SepoliaForkTest is SwapTest {
         );
     }
 
+    function test_taxedTokenIsBoughtAndSold() public {
+        uint256 stray = SAM.balanceOf(DIAMOND);
+        AetherSwapFacet.Leg memory leg = poolLeg(address(WETH), address(SAM), 0);
+        leg.legType = AetherSwapFacet.LegType.V2_PAIR;
+        vm.prank(alice);
+        uint256 bought = aether.execute(swap(address(WETH), address(SAM), AMOUNT, legs(leg), dust(), alice));
+        eq(SAM.balanceOf(alice), bought, "bought");
+
+        (leg.tokenIn, leg.tokenOut) = (leg.tokenOut, leg.tokenIn);
+        uint256 before = WETH.balanceOf(alice);
+        vm.startPrank(alice);
+        SAM.approve(DIAMOND, bought);
+        uint256 returned = aether.execute(swap(address(SAM), address(WETH), bought, legs(leg), dust(), alice));
+        vm.stopPrank();
+        eq(WETH.balanceOf(alice) - before, returned, "received");
+        require(returned > AMOUNT * 70 / 100 && returned < AMOUNT, "price");
+        eq(SAM.balanceOf(alice), 0, "sold");
+        eq(SAM.balanceOf(DIAMOND), stray, "left");
+    }
+
     function test_v4EtherInAndOut() public {
         uint256 nativeStray = DIAMOND.balance;
         uint256 usdcBefore = USDC.balanceOf(alice);
@@ -151,17 +138,6 @@ contract SepoliaForkTest is SwapTest {
         eq(alice.balance - nativeBefore, returned, "ether received");
         require(returned > AMOUNT * 95 / 100 && returned < AMOUNT, "price");
         eq(DIAMOND.balance, nativeStray, "native stray");
-    }
-
-    function test_v4PaysWhatTheUniversalRouterPays() public {
-        uint256 state = vm.snapshotState();
-        uint256 direct = _swapAndCheck(legs(v4Leg(address(WETH), v4Hop(address(LINK), 3000, 60))), LINK, dust());
-        vm.revertToState(state);
-
-        LibPoolSwap.V4Hop[] memory hops = new LibPoolSwap.V4Hop[](1);
-        hops[0] = v4Hop(address(LINK), 3000, 60);
-        uint256 routed = _swapAndCheck(legs(_routerV4Leg(address(WETH), hops)), LINK, dust());
-        eq(direct, routed, "same output");
     }
 
     function test_poolReaderSaysWhatThePoolsSay() public {
@@ -183,64 +159,6 @@ contract SepoliaForkTest is SwapTest {
         require(keccak256(answer) == keccak256(expected), "same words");
     }
 
-    function test_poolManagerIsNotAnExternalTarget() public {
-        AetherSwapFacet.Leg memory leg = callLeg(
-            AetherSwapFacet.LegType.EXTERNAL_CALL,
-            POOL_MANAGER,
-            address(WETH),
-            address(USDC),
-            0,
-            abi.encodeWithSignature("sync(address)", address(WETH))
-        );
-        vm.prank(alice);
-        vm.expectRevert(AetherSwapFacet.InvalidTarget.selector);
-        aether.execute(swap(address(WETH), address(USDC), AMOUNT, legs(leg), dust(), alice));
-    }
-
-    function test_universalRouter() public {
-        bytes[] memory inputs = new bytes[](2);
-        inputs[0] = abi.encode(address(WETH), UNIVERSAL_ROUTER, uint160(AMOUNT));
-        inputs[1] = abi.encode(
-            DIAMOND, uint256(1) << 255, uint256(0), abi.encodePacked(address(WETH), uint24(3000), address(USDC)), false
-        );
-        _swapAndCheck(
-            callLeg(
-                AetherSwapFacet.LegType.UNIVERSAL_ROUTER,
-                UNIVERSAL_ROUTER,
-                address(WETH),
-                address(USDC),
-                0,
-                abi.encodeWithSignature("execute(bytes,bytes[],uint256)", hex"0200", inputs, block.timestamp)
-            )
-        );
-        (uint160 left, , ) = IPermit2Allowance(PERMIT2).allowance(DIAMOND, address(WETH), UNIVERSAL_ROUTER);
-        eq(left, 0, "permit2 allowance");
-    }
-
-    function test_v2Router() public {
-        address[] memory path = new address[](2);
-        path[0] = address(WETH);
-        path[1] = address(USDC);
-        _swapAndCheck(
-            callLeg(
-                AetherSwapFacet.LegType.EXTERNAL_CALL,
-                V2_ROUTER,
-                address(WETH),
-                address(USDC),
-                0,
-                abi.encodeWithSignature(
-                    "swapExactTokensForTokens(uint256,uint256,address[],address,uint256)",
-                    AMOUNT,
-                    0,
-                    path,
-                    DIAMOND,
-                    block.timestamp
-                )
-            )
-        );
-        eq(WETH.allowance(DIAMOND, V2_ROUTER), 0, "direct allowance");
-    }
-
     function test_targetsInUsePassAndTokensDoNot() public {
         address owner = IERC173(DIAMOND).owner();
         address[3] memory used = [UNIVERSAL_ROUTER, V2_ROUTER, POOL_MANAGER];
@@ -257,33 +175,6 @@ contract SepoliaForkTest is SwapTest {
     function _latestBlock(string memory url) private returns (uint256 number) {
         bytes memory answer = vm.rpc(url, "eth_blockNumber", "[]");
         for (uint256 i; i < answer.length; i++) number = number << 8 | uint8(answer[i]);
-    }
-
-    function _routerV4Leg(address tokenIn, LibPoolSwap.V4Hop[] memory hops)
-        private
-        view
-        returns (AetherSwapFacet.Leg memory)
-    {
-        address tokenOut = hops[hops.length - 1].currencyOut;
-        PathKey[] memory path = new PathKey[](hops.length);
-        for (uint256 i; i < hops.length; i++) {
-            path[i] = PathKey(hops[i].currencyOut, hops[i].fee, hops[i].tickSpacing, hops[i].hooks, "");
-        }
-        bytes[] memory params = new bytes[](3);
-        params[0] = abi.encode(tokenIn, uint256(1) << 255, false);
-        params[1] = abi.encode(ExactInput(tokenIn, path, 0, 0));
-        params[2] = abi.encode(tokenOut, DIAMOND, 0);
-        bytes[] memory inputs = new bytes[](2);
-        inputs[0] = abi.encode(tokenIn, UNIVERSAL_ROUTER, uint160(AMOUNT));
-        inputs[1] = abi.encode(hex"0b070e", params);
-        return callLeg(
-            AetherSwapFacet.LegType.UNIVERSAL_ROUTER,
-            UNIVERSAL_ROUTER,
-            tokenIn,
-            tokenOut,
-            0,
-            abi.encodeWithSignature("execute(bytes,bytes[],uint256)", hex"0210", inputs, block.timestamp)
-        );
     }
 
     function _entry(uint8 kind, uint8 reach, uint16 spacing, bytes32 id) private pure returns (bytes memory) {

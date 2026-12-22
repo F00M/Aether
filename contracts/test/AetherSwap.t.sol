@@ -13,11 +13,10 @@ import { LibDiamond } from "../src/diamond/libraries/LibDiamond.sol";
 import { LibPoolSwap } from "../src/diamond/libraries/LibPoolSwap.sol";
 import { TransferTaxProbe } from "../src/probe/TransferTaxProbe.sol";
 import {
-    FixedPermit2Token,
-    MockPermit2,
+    MockContract,
     MockPoolManager,
-    MockRouter,
     MockToken,
+    MockV2Pair,
     MockV3Pool,
     MockWeth,
     ReentrantToken
@@ -34,9 +33,9 @@ contract AetherSwapTest is SwapTest {
     MockToken private usd;
     MockToken private mid;
     MockToken private taxed;
-    MockPermit2 private permit2;
-    MockRouter private router;
-    MockRouter private other;
+    MockContract private permit2;
+    MockContract private router;
+    MockContract private other;
     MockPoolManager private manager;
 
     function setUp() public {
@@ -44,9 +43,9 @@ contract AetherSwapTest is SwapTest {
         usd = new MockToken(0);
         mid = new MockToken(0);
         taxed = new MockToken(500);
-        permit2 = new MockPermit2();
-        router = new MockRouter(permit2);
-        other = new MockRouter(permit2);
+        permit2 = new MockContract();
+        router = new MockContract();
+        other = new MockContract();
 
         diamond = address(new Aether(address(this), address(new DiamondCutFacet())));
         IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](5);
@@ -73,8 +72,9 @@ contract AetherSwapTest is SwapTest {
         _pool(address(weth), address(mid));
         _pool(address(mid), address(usd));
         _pool(address(weth), address(taxed));
-        _fund(address(router));
-        _fund(address(other));
+        _pair(address(weth), address(usd));
+        _pair(address(taxed), address(usd));
+        _pair(address(taxed), address(weth));
         _fund(address(manager));
         _fund(alice);
         _fund(mallory);
@@ -267,61 +267,147 @@ contract AetherSwapTest is SwapTest {
         eq(amountIn, 1, "event amountIn");
     }
 
-    function test_nativeLeftoverIsRefunded() public {
-        vm.recordLogs();
-        uint256 before = alice.balance;
-        vm.prank(alice);
-        _executeNative(
-            _swap(
-                address(0),
-                address(weth),
-                ONE,
-                legs(
-                    callLeg(
-                        AetherSwapFacet.LegType.UNIVERSAL_ROUTER,
-                        address(router),
-                        address(0),
-                        address(weth),
-                        ONE,
-                        abi.encodeCall(MockRouter.swapNative, (address(weth), ONE / 2, ONE / 4))
-                    )
-                ),
-                dust()
-            ),
-            ONE
+    function test_leftoverOutputTokensInDustPayTheFee() public {
+        AetherSwapFacet.SwapParams memory params = _swap(
+            address(weth),
+            address(mid),
+            ONE,
+            legs(poolLeg(address(weth), address(usd), 0), poolLeg(address(usd), address(mid), 1000)),
+            dust(address(usd))
         );
-        (uint256 amountIn, , ) = lastSwap();
-        eq(before - alice.balance, ONE * 3 / 4, "spent");
-        eq(amountIn, ONE * 3 / 4, "event amountIn");
+        uint256 before = usd.balanceOf(alice);
+        vm.prank(alice);
+        _execute(params);
+        eq(usd.balanceOf(alice) - before, _net(ONE - 1000), "dust received");
+        eq(usd.balanceOf(feeRecipient), _fee(ONE - 1000), "fee on dust");
         _assertEmpty();
     }
 
-    function test_outputPassedOffAsDustStillPaysTheFee() public {
-        AetherSwapFacet.Leg memory leg = callLeg(
-            AetherSwapFacet.LegType.EXTERNAL_CALL,
-            address(other),
-            address(weth),
-            address(mid),
-            0,
-            abi.encodeCall(MockRouter.swapDirect, (address(weth), ONE, address(usd), ONE))
-        );
+    function test_retiredLegsAreRefused() public {
+        AetherSwapFacet.LegType[4] memory types = [
+            AetherSwapFacet.LegType.RETIRED_0,
+            AetherSwapFacet.LegType.RETIRED_1,
+            AetherSwapFacet.LegType.RETIRED_2,
+            AetherSwapFacet.LegType.RETIRED_3
+        ];
+        address[4] memory targets = [address(usd), address(other), address(router), address(manager)];
+        for (uint256 i; i < types.length; i++) {
+            require(uint8(types[i]) == i, "numbering");
+            for (uint256 j; j < targets.length; j++) {
+                AetherSwapFacet.Leg memory leg = poolLeg(address(weth), address(usd), 0);
+                leg.legType = types[i];
+                leg.target = targets[j];
+                leg.path = abi.encodePacked(address(weth), uint24(3000), address(usd));
+                leg.callData = abi.encodeCall(MockToken.transferFrom, (alice, mallory, ONE));
+                _expectRevert(
+                    _swap(address(weth), address(usd), ONE, legs(leg), dust()),
+                    0,
+                    AetherSwapFacet.InvalidRoute.selector
+                );
+            }
+        }
+        require(uint8(AetherSwapFacet.LegType.WRAP_ETH) == 4, "wrap");
+        require(uint8(AetherSwapFacet.LegType.UNWRAP_WETH) == 5, "unwrap");
+        require(uint8(AetherSwapFacet.LegType.V3_POOL) == 6, "v3");
+        require(uint8(AetherSwapFacet.LegType.V2_PAIR) == 7, "v2");
+        require(uint8(AetherSwapFacet.LegType.V4_POOL) == 8, "v4");
+    }
+
+    function test_v2PairPaysItsFormula() public {
+        uint256 state = vm.snapshotState();
+        uint256 expected = _net(_v2Out(ONE, 1000 * ONE, 1000 * ONE));
+        vm.prank(alice);
+        eq(_execute(_swap(address(weth), address(usd), ONE, legs(_v2Leg(address(weth), address(usd))), dust())), expected, "amountOut");
+        _assertEmpty();
+        vm.revertToState(state);
+
+        weth.mint(LibPoolSwap.pairV2(address(weth), address(usd)), ONE);
+        expected = _net(_v2Out(2 * ONE, 1000 * ONE, 1000 * ONE));
+        vm.prank(alice);
+        eq(_execute(_swap(address(weth), address(usd), ONE, legs(_v2Leg(address(weth), address(usd))), dust())), expected, "with a gift in the pair");
+        _assertEmpty();
+    }
+
+    function test_taxedTokenSellsThroughV2() public {
+        uint256 reaches = ONE * 95 / 100 * 95 / 100;
+        uint256 expected = _net(_v2Out(reaches, 1000 * ONE, 1000 * ONE));
         AetherSwapFacet.SwapParams memory params =
-            _swap(address(weth), address(mid), ONE, legs(leg), dust(address(usd)));
+            _swap(address(taxed), address(usd), ONE, legs(_v2Leg(address(taxed), address(usd))), dust());
+        params.minAmountOut = expected + 1;
         _expectRevert(params, 0, AetherSwapFacet.InsufficientOutput.selector);
 
-        AetherSwapFacet.SwapParams memory split = params;
-        split.amountIn = 2 * ONE;
-        AetherSwapFacet.Route[] memory routes = new AetherSwapFacet.Route[](2);
-        routes[0] = params.routes[0];
-        routes[1].amountIn = 1000;
-        routes[1].legs = legs(poolLeg(address(weth), address(mid), 0));
-        split.routes = routes;
-        uint256 before = usd.balanceOf(alice);
+        params.minAmountOut = expected;
+        uint256 beforeIn = taxed.balanceOf(alice);
+        uint256 beforeOut = usd.balanceOf(alice);
+        vm.recordLogs();
         vm.prank(alice);
-        _execute(split);
-        eq(usd.balanceOf(alice) - before, _net(ONE), "dust received");
-        eq(usd.balanceOf(feeRecipient), _fee(ONE), "fee on dust");
+        eq(_execute(params), expected, "returned");
+        (uint256 amountIn, uint256 amountOut, ) = lastSwap();
+        eq(beforeIn - taxed.balanceOf(alice), ONE, "spent");
+        eq(usd.balanceOf(alice) - beforeOut, expected, "received");
+        eq(amountIn, ONE, "event amountIn");
+        eq(amountOut, expected, "event amountOut");
+        eq(taxed.balanceOf(diamond), 0, "taxed left");
         _assertEmpty();
+    }
+
+    function test_taxedTokenSellsThroughSeveralRoutes() public {
+        taxed.mint(diamond, 5 * ONE);
+        AetherSwapFacet.SwapParams memory params =
+            _swap(address(taxed), address(usd), ONE, legs(_v2Leg(address(taxed), address(usd))), dust(address(weth)));
+        AetherSwapFacet.Route[] memory routes = new AetherSwapFacet.Route[](3);
+        routes[0].amountIn = ONE / 2;
+        routes[0].legs = params.routes[0].legs;
+        routes[1].amountIn = ONE / 4;
+        routes[1].legs = legs(v4Leg(address(taxed), _hop(address(usd))));
+        routes[2].amountIn = ONE / 4;
+        routes[2].legs = legs(_v2Leg(address(taxed), address(weth)), poolLeg(address(weth), address(usd), 0));
+        params.routes = routes;
+
+        uint256 half = ONE / 2 * 95 / 100 * 95 / 100;
+        uint256 quarter = ONE / 4 * 95 / 100 * 95 / 100;
+        uint256 expected = _v2Out(half, 1000 * ONE, 1000 * ONE) + quarter + _v2Out(quarter, 1000 * ONE, 1000 * ONE);
+        uint256 before = taxed.balanceOf(alice);
+        vm.prank(alice);
+        eq(_execute(params), _net(expected), "returned");
+        eq(before - taxed.balanceOf(alice), ONE, "spent");
+        eq(taxed.balanceOf(diamond), 5 * ONE, "stray");
+        _assertEmpty();
+    }
+
+    function test_taxedInputCannotSpendMoreThanArrived() public {
+        taxed.mint(diamond, 5 * ONE);
+        AetherSwapFacet.Leg memory leg = _v2Leg(address(taxed), address(usd));
+        leg.amountIn = ONE;
+        _expectRevert(
+            _swap(address(taxed), address(usd), ONE, legs(leg), dust()), 0, AetherSwapFacet.InvalidAmount.selector
+        );
+    }
+
+    function testFuzz_taxedSaleOnlyMovesTheCallersFunds(uint96 rawIn, uint96 rawFirst, uint96 stray) public {
+        uint256 amountIn = uint256(rawIn) % (100 * ONE) + 10000;
+        uint256 first = uint256(rawFirst) % (amountIn - 2000) + 1000;
+        taxed.mint(diamond, stray);
+        weth.mint(diamond, stray);
+        usd.mint(diamond, stray);
+        AetherSwapFacet.SwapParams memory params =
+            _swap(address(taxed), address(usd), amountIn, legs(_v2Leg(address(taxed), address(usd))), dust());
+        AetherSwapFacet.Route[] memory routes = new AetherSwapFacet.Route[](2);
+        routes[0].amountIn = first;
+        routes[0].legs = params.routes[0].legs;
+        routes[1].amountIn = amountIn - first;
+        routes[1].legs = legs(v4Leg(address(taxed), _hop(address(usd))));
+        params.routes = routes;
+
+        uint256 beforeIn = taxed.balanceOf(alice);
+        uint256 beforeOut = usd.balanceOf(alice);
+        vm.prank(alice);
+        uint256 amountOut = _execute(params);
+        eq(usd.balanceOf(alice) - beforeOut, amountOut, "received");
+        require(beforeIn - taxed.balanceOf(alice) <= amountIn, "overspent");
+        eq(taxed.balanceOf(diamond), stray, "taxed");
+        eq(weth.balanceOf(diamond), stray, "weth");
+        eq(usd.balanceOf(diamond), stray, "usd");
     }
 
     function test_routeMustEndInTheOutputToken() public {
@@ -343,118 +429,6 @@ contract AetherSwapTest is SwapTest {
         );
     }
 
-    function test_routerPathMustStartWithTheLegsToken() public {
-        AetherSwapFacet.Leg memory leg;
-        leg.legType = AetherSwapFacet.LegType.V3_PATH;
-        leg.tokenIn = address(weth);
-        leg.tokenOut = address(usd);
-        leg.path = abi.encodePacked(address(mid), uint24(3000), address(usd));
-        _expectRevert(
-            _swap(address(weth), address(usd), ONE, legs(leg), dust()), 0, AetherSwapFacet.InvalidRoute.selector
-        );
-        leg.path = abi.encodePacked(address(weth));
-        _expectRevert(
-            _swap(address(weth), address(usd), ONE, legs(leg), dust()), 0, AetherSwapFacet.InvalidRoute.selector
-        );
-    }
-
-    function test_externalCallCannotSpendMoreThanItsLeg() public {
-        weth.mint(diamond, 5 * ONE);
-        AetherSwapFacet.LegType[2] memory types =
-            [AetherSwapFacet.LegType.UNIVERSAL_ROUTER, AetherSwapFacet.LegType.EXTERNAL_CALL];
-        for (uint256 i; i < 2; i++) {
-            bytes memory data = i == 0
-                ? abi.encodeCall(MockRouter.swapPermit2, (address(weth), ONE + 1, address(usd), ONE))
-                : abi.encodeCall(MockRouter.swapDirect, (address(weth), ONE + 1, address(usd), ONE));
-            address target = i == 0 ? address(router) : address(other);
-            _expectRevert(
-                _swap(address(weth), address(usd), ONE, legs(callLeg(types[i], target, address(weth), address(usd), 0, data)), dust()),
-                0,
-                AetherSwapFacet.ExternalCallFailed.selector
-            );
-        }
-    }
-
-    function test_externalCallsLeaveNoAllowance() public {
-        AetherSwapFacet.LegType[2] memory types =
-            [AetherSwapFacet.LegType.UNIVERSAL_ROUTER, AetherSwapFacet.LegType.EXTERNAL_CALL];
-        for (uint256 i; i < 2; i++) {
-            bytes memory data = i == 0
-                ? abi.encodeCall(MockRouter.swapPermit2, (address(weth), ONE / 2, address(usd), ONE))
-                : abi.encodeCall(MockRouter.swapDirect, (address(weth), ONE / 2, address(usd), ONE));
-            address target = i == 0 ? address(router) : address(other);
-            uint256 before = weth.balanceOf(alice);
-            vm.prank(alice);
-            _execute(
-                _swap(address(weth), address(usd), ONE, legs(callLeg(types[i], target, address(weth), address(usd), 0, data)), dust())
-            );
-            eq(before - weth.balanceOf(alice), ONE / 2, "spent");
-            (uint160 left, ) = permit2.allowance(diamond, address(weth), target);
-            eq(left, 0, "permit2 allowance");
-            eq(weth.allowance(diamond, target), 0, "direct allowance");
-            _assertEmpty();
-        }
-    }
-
-    function test_tokenWithFixedPermit2Allowance() public {
-        FixedPermit2Token fixedToken = new FixedPermit2Token(address(permit2));
-        fixedToken.mint(alice, 2 * ONE);
-        fixedToken.mint(diamond, 5 * ONE);
-        vm.prank(alice);
-        fixedToken.approve(diamond, type(uint256).max);
-
-        for (uint256 pulled = ONE; pulled > 0; pulled = pulled == ONE ? ONE / 2 : 0) {
-            bytes memory data = abi.encodeCall(MockRouter.swapPermit2, (address(fixedToken), pulled, address(usd), ONE));
-            vm.prank(alice);
-            _execute(
-                _swap(
-                    address(fixedToken),
-                    address(usd),
-                    ONE,
-                    legs(callLeg(AetherSwapFacet.LegType.UNIVERSAL_ROUTER, address(router), address(fixedToken), address(usd), 0, data)),
-                    dust()
-                )
-            );
-        }
-        eq(fixedToken.balanceOf(alice), ONE / 2, "spent");
-
-        bytes memory pull = abi.encodeCall(MockRouter.swapPermit2, (address(fixedToken), ONE / 2, address(usd), ONE));
-        _expectRevert(
-            _swap(address(weth), address(usd), ONE, legs(callLeg(AetherSwapFacet.LegType.UNIVERSAL_ROUTER, address(router), address(weth), address(usd), 0, pull)), dust()),
-            0,
-            AetherSwapFacet.ExternalCallFailed.selector
-        );
-        eq(fixedToken.balanceOf(diamond), 5 * ONE, "stray spent");
-    }
-
-    function test_etherValueNeedsMatchingInput() public {
-        vm.deal(diamond, ONE);
-        bytes memory data = abi.encodeCall(MockRouter.swapNative, (address(weth), ONE, 0));
-        _expectRevert(
-            _swap(
-                address(usd),
-                address(weth),
-                ONE,
-                legs(callLeg(AetherSwapFacet.LegType.UNIVERSAL_ROUTER, address(router), address(usd), address(weth), ONE, data)),
-                dust()
-            ),
-            0,
-            AetherSwapFacet.InvalidAmount.selector
-        );
-    }
-
-    function test_onlyListedTargetsAreCalled() public {
-        address[4] memory targets = [address(weth), address(permit2), diamond, address(usd)];
-        for (uint256 i; i < targets.length; i++) {
-            bytes memory data = abi.encodeCall(MockToken.transferFrom, (alice, mallory, ONE));
-            _expectRevert(
-                _swap(address(weth), address(usd), 1, legs(callLeg(AetherSwapFacet.LegType.EXTERNAL_CALL, targets[i], address(weth), address(usd), 0, data)), dust()),
-                0,
-                AetherSwapFacet.InvalidTarget.selector
-            );
-        }
-    }
-
     function test_poolCannotChargeMoreThanTheLeg() public {
         weth.mint(diamond, 5 * ONE);
         MockV3Pool(LibPoolSwap.poolV3(address(weth), address(usd), 3000)).setOvercharge(1);
@@ -470,12 +444,11 @@ contract AetherSwapTest is SwapTest {
     function test_reentryIsRefused() public {
         ReentrantToken evil = new ReentrantToken();
         evil.mint(mallory, ONE);
-        evil.mint(address(other), ONE);
         evil.arm(diamond, abi.encodeCall(AetherSwapFacet.execute, (_wethToUsd(1))));
-        bytes memory data = abi.encodeCall(MockRouter.pay, (address(usd), ONE, diamond));
+        _pool(address(evil), address(usd));
         vm.prank(mallory);
         _execute(
-            _swap(address(evil), address(usd), 1, legs(callLeg(AetherSwapFacet.LegType.EXTERNAL_CALL, address(other), address(evil), address(usd), 0, data)), dust())
+            _swap(address(evil), address(usd), ONE, legs(poolLeg(address(evil), address(usd), 0)), dust())
         );
         require(evil.tried() && !evil.succeeded(), "reentered");
         require(bytes4(evil.answer()) == AetherSwapFacet.Reentered.selector, "reason");
@@ -513,7 +486,7 @@ contract AetherSwapTest is SwapTest {
     }
 
     function test_replacedRouterIsNoLongerATarget() public {
-        MockRouter next = new MockRouter(permit2);
+        MockContract next = new MockContract();
         DexManagerFacet(diamond).setRouter(keccak256("UNIVERSAL_ROUTER"), address(next));
         require(!DexManagerFacet(diamond).allowedExternalTarget(address(router)), "old still allowed");
         require(DexManagerFacet(diamond).allowedExternalTarget(address(next)), "new not allowed");
@@ -771,22 +744,6 @@ contract AetherSwapTest is SwapTest {
         }
     }
 
-    function test_poolManagerIsNotAnExternalTarget() public {
-        require(DexManagerFacet(diamond).allowedExternalTarget(address(manager)), "listed");
-        bytes memory data = abi.encodeCall(MockPoolManager.sync, (address(weth)));
-        _expectRevert(
-            _swap(
-                address(weth),
-                address(usd),
-                ONE,
-                legs(callLeg(AetherSwapFacet.LegType.EXTERNAL_CALL, address(manager), address(weth), address(usd), 0, data)),
-                dust()
-            ),
-            0,
-            AetherSwapFacet.InvalidTarget.selector
-        );
-    }
-
     function testFuzz_v4OnlyTheCallersFundsMove(uint96 rawIn, uint96 rawFill, uint96 stray, bool native) public {
         uint256 amountIn = uint256(rawIn) % (100 * ONE) + 1000;
         uint256 fill = uint256(rawFill) % amountIn + 1;
@@ -863,6 +820,25 @@ contract AetherSwapTest is SwapTest {
         eq(usd.balanceOf(diamond), 0, "usd left");
         eq(mid.balanceOf(diamond), 0, "mid left");
         eq(diamond.balance, 0, "native left");
+    }
+
+    function _v2Leg(address tokenIn, address tokenOut) private pure returns (AetherSwapFacet.Leg memory leg) {
+        leg.legType = AetherSwapFacet.LegType.V2_PAIR;
+        leg.tokenIn = tokenIn;
+        leg.tokenOut = tokenOut;
+    }
+
+    function _v2Out(uint256 amountIn, uint256 reserveIn, uint256 reserveOut) private pure returns (uint256) {
+        return amountIn * 997 * reserveOut / (reserveIn * 1000 + amountIn * 997);
+    }
+
+    function _pair(address tokenA, address tokenB) private {
+        address pair = LibPoolSwap.pairV2(tokenA, tokenB);
+        vm.etch(pair, address(new MockV2Pair()).code);
+        MockToken(tokenA).mint(pair, 1000 * ONE);
+        MockToken(tokenB).mint(pair, 1000 * ONE);
+        (address token0, address token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
+        MockV2Pair(pair).setUp(token0, token1);
     }
 
     function _pool(address tokenA, address tokenB) private {

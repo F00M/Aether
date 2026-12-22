@@ -123,22 +123,6 @@ abstract contract SwapTest {
         leg.v3Single.fee = 3000;
     }
 
-    function callLeg(
-        AetherSwapFacet.LegType legType,
-        address target,
-        address tokenIn,
-        address tokenOut,
-        uint256 value,
-        bytes memory callData
-    ) internal pure returns (AetherSwapFacet.Leg memory leg) {
-        leg.legType = legType;
-        leg.target = target;
-        leg.tokenIn = tokenIn;
-        leg.tokenOut = tokenOut;
-        leg.value = value;
-        leg.callData = callData;
-    }
-
     function legs(AetherSwapFacet.Leg memory a) internal pure returns (AetherSwapFacet.Leg[] memory list) {
         list = new AetherSwapFacet.Leg[](1);
         list[0] = a;

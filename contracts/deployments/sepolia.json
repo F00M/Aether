@@ -1,6 +1,6 @@
 {
   "type": "EIP-2535 diamond",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "diamond": "0xD21D6bCF47e8b7a0611C0d1d2f718c94B0aC3334",
   "owner": "0xDA04759E54728B6636Fe48F7c9795c7B609bAaAa",
   "deployTx": "0xa985dc3a6b81d9c6ff7e518bbf21e5863472e14d1e83a5c41171fa857c95a62f",
@@ -13,7 +13,7 @@
     "EmergencyPauseFacet": "0x370aD32a34ed0EE718A0500Ee19D6FC9687899D9",
     "ConfigFacet": "0x34D7b8770D045FE902cAF3512956b19cd890c4e0",
     "WithdrawFacet": "0xcBC64357F5A210A7be1b743BB568D64D191b2Ea8",
-    "AetherSwapFacet": "0xBbCE69940F95175547782fd657A8ed2190f4e44D",
+    "AetherSwapFacet": "0xd89536F87Bd1842721a621f5546af1aEEeE782f3",
     "PoolCallbackFacet": "0x79BcD56c4c2bEFa3b517C0440DA6D9FFF7Bd9f7a"
   },
   "init": "0xA7aDDe747153876B35FdfB8E195ea37805E5D1c2",
@@ -93,6 +93,14 @@
       ],
       "to": "0xBbCE69940F95175547782fd657A8ed2190f4e44D",
       "at": "2026-12-22T16:00:28.042Z"
+    },
+    {
+      "facet": "AetherSwapFacet",
+      "from": [
+        "0xBbCE69940F95175547782fd657A8ed2190f4e44D"
+      ],
+      "to": "0xd89536F87Bd1842721a621f5546af1aEEeE782f3",
+      "at": "2026-12-22T19:32:26.123Z"
     }
   ]
 }

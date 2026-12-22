@@ -134,11 +134,11 @@ library LibPoolSwap {
             : (uint256(reserve1), uint256(reserve0));
         if (reserveIn == 0 || reserveOut == 0) revert InsufficientLiquidity();
 
-        uint256 amountInWithFee = amountIn * 997;
+        IERC20V2(tokenIn).safeTransfer(pair, amountIn);
+        uint256 amountInWithFee = (IERC20V2(tokenIn).balanceOf(pair) - reserveIn) * 997;
         amountOut = (amountInWithFee * reserveOut) / (reserveIn * 1000 + amountInWithFee);
         if (amountOut == 0) revert InsufficientLiquidity();
 
-        IERC20V2(tokenIn).safeTransfer(pair, amountIn);
         IUniswapV2PairSwap(pair).swap(
             zeroForOne ? 0 : amountOut,
             zeroForOne ? amountOut : 0,

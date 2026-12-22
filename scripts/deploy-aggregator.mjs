@@ -124,9 +124,9 @@ const client = createPublicClient({
   transport: http(rpcUrl, { timeout: 60_000 }),
 })
 
-// What the diamond is configured with. The routers are Sepolia's; `externalTargets` are the
-// contracts a swap leg may call or receive native ETH from (the Universal Router is allowed by
-// AetherInit itself). No token allowlist: every pool the engine finds stays routable.
+// What the diamond is configured with. Swaps go straight to the pools: the routers are only part of
+// what AetherInit asks for, and `externalTargets` are the contracts that may send the diamond ETH.
+// No token allowlist: every pool the engine finds stays routable.
 const CONFIG = {
   weth: '0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14',
   v3Router: '0x3bFA4769FB09eefC5a80d6E87c3B9C650f7Ae48E',

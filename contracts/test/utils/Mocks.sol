@@ -86,24 +86,6 @@ contract ReentrantToken is MockToken(0) {
     }
 }
 
-contract FixedPermit2Token is MockToken(0) {
-    address private immutable permit2;
-
-    constructor(address permit2_) {
-        permit2 = permit2_;
-    }
-
-    function allowance(address owner, address spender) public view override returns (uint256) {
-        return spender == permit2 ? type(uint256).max : allowances[owner][spender];
-    }
-
-    function approve(address spender, uint256 amount) external override returns (bool) {
-        require(spender != permit2, "fixed");
-        allowances[msg.sender][spender] = amount;
-        return true;
-    }
-}
-
 contract MockWeth is MockToken(0) {
     function deposit() external payable {
         balanceOf[msg.sender] += msg.value;
@@ -117,67 +99,43 @@ contract MockWeth is MockToken(0) {
     }
 }
 
-contract MockPermit2 {
-    struct Allowance {
-        uint160 amount;
-        uint48 expiration;
+contract MockContract {}
+
+contract MockV2Pair {
+    address private token0;
+    address private token1;
+    uint112 private reserve0;
+    uint112 private reserve1;
+
+    function setUp(address token0_, address token1_) external {
+        token0 = token0_;
+        token1 = token1_;
+        _update();
     }
 
-    mapping(address => mapping(address => mapping(address => Allowance))) public allowance;
-
-    function approve(address token, address spender, uint160 amount, uint48 expiration) external {
-        allowance[msg.sender][token][spender] =
-            Allowance(amount, expiration == 0 ? uint48(block.timestamp) : expiration);
+    function getReserves() external view returns (uint112, uint112, uint32) {
+        return (reserve0, reserve1, 0);
     }
 
-    function transferFrom(address from, address to, uint160 amount, address token) external {
-        Allowance storage allowed = allowance[from][token][msg.sender];
-        require(block.timestamp <= allowed.expiration, "expired");
-        require(allowed.amount >= amount, "permit2 allowance");
-        if (allowed.amount != type(uint160).max) allowed.amount -= amount;
-        IMintable(token).transferFrom(from, to, amount);
-    }
-}
-
-contract MockRouter {
-    MockPermit2 private immutable permit2;
-
-    constructor(MockPermit2 permit2_) {
-        permit2 = permit2_;
-    }
-
-    receive() external payable {}
-
-    function pullPermit2(address token, uint256 amount, address to) public {
-        permit2.transferFrom(msg.sender, to, uint160(amount), token);
+    function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata) external {
+        if (amount0Out > 0) IMintable(token0).transfer(to, amount0Out);
+        if (amount1Out > 0) IMintable(token1).transfer(to, amount1Out);
+        uint256 balance0 = IMintable(token0).balanceOf(address(this));
+        uint256 balance1 = IMintable(token1).balanceOf(address(this));
+        uint256 paid0 = balance0 + amount0Out > reserve0 ? balance0 + amount0Out - reserve0 : 0;
+        uint256 paid1 = balance1 + amount1Out > reserve1 ? balance1 + amount1Out - reserve1 : 0;
+        require(paid0 > 0 || paid1 > 0, "nothing paid");
+        require(
+            (balance0 * 1000 - paid0 * 3) * (balance1 * 1000 - paid1 * 3)
+                >= uint256(reserve0) * uint256(reserve1) * 1000000,
+            "K"
+        );
+        _update();
     }
 
-    function pullDirect(address token, uint256 amount, address to) public {
-        IMintable(token).transferFrom(msg.sender, to, amount);
-    }
-
-    function pay(address token, uint256 amount, address to) public payable {
-        if (token == address(0)) {
-            (bool ok, ) = to.call{ value: amount }("");
-            require(ok, "native");
-        } else {
-            IMintable(token).transfer(to, amount);
-        }
-    }
-
-    function swapPermit2(address tokenIn, uint256 amountIn, address tokenOut, uint256 amountOut) external payable {
-        pullPermit2(tokenIn, amountIn, address(this));
-        pay(tokenOut, amountOut, msg.sender);
-    }
-
-    function swapDirect(address tokenIn, uint256 amountIn, address tokenOut, uint256 amountOut) external payable {
-        pullDirect(tokenIn, amountIn, address(this));
-        pay(tokenOut, amountOut, msg.sender);
-    }
-
-    function swapNative(address tokenOut, uint256 amountOut, uint256 nativeBack) external payable {
-        pay(tokenOut, amountOut, msg.sender);
-        pay(address(0), nativeBack, msg.sender);
+    function _update() private {
+        reserve0 = uint112(IMintable(token0).balanceOf(address(this)));
+        reserve1 = uint112(IMintable(token1).balanceOf(address(this)));
     }
 }
 
