@@ -1,69 +1,62 @@
 # Aether
 
-DEX aggregator on Sepolia.
+DEX aggregator on Sepolia: [aether-testnet.vercel.app](https://aether-testnet.vercel.app)
 
-## Run
+## Concept
 
-```bash
-npm install
-cp .env.example .env.local
-npm run dev
-```
+The same two tokens trade in many pools, each with its own price and depth. A swap sent through
+one pool pays that pool's price, and the larger the swap, the further it pushes that price against
+itself.
 
-## Environment
+Aether treats the pools as one market. It searches them together, divides a swap between them, and
+settles the result in one transaction.
 
-| Variable | Side | Purpose |
-|---|---|---|
-| `SEPOLIA_RPC_URLS` | server | RPC endpoints as full URLs, comma-separated. |
-| `SEPOLIA_RPC_KEYS`, `SEPOLIA_RPC_KEY_URL` | server | Optional shorthand: the keys alone, and the URL each one completes. |
-| `NEXT_PUBLIC_SEPOLIA_RPC_URLS` | browser | Proxy paths, one per endpoint: `/api/rpc/0,/api/rpc/1,…` |
-| `NEXT_PUBLIC_SEPOLIA_RPC_URL` | browser | Proxy path for the wallet transport: `/api/rpc/0` |
-| `NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID` | browser | WalletConnect and mobile wallets. |
-| `NEXT_PUBLIC_AETHER_AGGREGATOR_ADDRESS` | browser | Router address. Defaults to the deployed one. |
-| `LIFI_API_KEY`, `LIFI_INTEGRATOR` | server | Optional. |
-| `UNISWAP_API_KEY` | server | Optional. |
+## Routing
 
-Only an RPC endpoint is required. Keys stay on the server: the browser talks to the
-routes under `/api`, which accept same-site, read-only requests.
+Tokens are points and pools are the lines between them. Uniswap V2, V3 and V4 pools share one map,
+with ETH and WETH as the same point. A route can run straight from one token to the other or pass
+through others on the way.
 
-`NEXT_PUBLIC_*` values are fixed at build time, so changing one needs a rebuild.
+Prices are worked out from each pool's state on chain, with the pool's own maths. The swap is then
+handed out in small portions. Each portion goes to the route that pays the most for it at that
+moment and changes the pools for the portions after it, so two routes that share a pool take each
+other into account.
 
-## Scripts
+## Venues
 
-```bash
-npm run build && npm start        # production
-npm run lint
-npm run rpc:health                # check every configured endpoint
-npm run pools:feed                # rebuild the bundled pool list
-```
+Aether's route is compared with LI.FI and Uniswap for the same swap. The highest output is
+selected, after an allowance for the extra transactions a venue needs, such as an approval. Any of
+the three can be picked by hand.
 
-## Layout
+## Settlement
 
-```
-src/app          pages and API routes
-src/components   interface
-src/swap         routing, quoting, liquidity
-contracts        router contract (EIP-2535 diamond, Foundry)
-scripts          deploy and health check
-```
+A contract carries out every part of an Aether route in one transaction. If one part fails, the
+whole swap is reverted.
 
-## Contract
+- Results are measured as changes in balance, so a token that keeps a share of each transfer is
+  counted by what arrives.
+- The minimum is checked against what the recipient receives, after the fee.
+- Unspent input and leftovers from a route go back to the sender in the same transaction. The
+  contract keeps no user funds between swaps.
 
-Sepolia: [`0xD21D6bCF47e8b7a0611C0d1d2f718c94B0aC3334`](https://eth-sepolia.blockscout.com/address/0xD21D6bCF47e8b7a0611C0d1d2f718c94B0aC3334).
-Facet addresses are in `contracts/deployments/sepolia.json`.
+The fee is 0.30% of the output, taken only on routes Aether settles itself.
 
-```bash
-npm run deploy:aggregator -- --dry-run               # plan only, no key needed
-npm run deploy:aggregator                            # deploy and verify
-npm run deploy:aggregator -- --upgrade <Facet>       # replace one facet
-npm run deploy:aggregator -- --configure <address>   # apply missing configuration
-```
+The contract is an EIP-2535 diamond: one address, with its functions split into parts that the
+owner can replace.
 
-The deployer key goes in `.env.deploy` (see `.env.deploy.example`). An upgrade keeps the
-address, so the app needs no redeploy.
+## Liquidity
 
-## Notes
+Liquidity is provided to Uniswap V3 pools directly. The position belongs to the wallet that opened
+it and does not pass through Aether's contract.
 
-- `package.json` pins `qr` to 0.5.5: the wallet dialog's QR code fails on 0.6.
-- `eslint.config.mjs` relaxes two React hook rules for the routing modules.
-- Testnet only. Not audited.
+## Statistics
+
+Swap counts, volume and fees are read from the events the contract emits. There is no separate
+database behind them.
+
+## Status
+
+Testnet only. Not audited.
+
+Contract: [`0xD21D6bCF47e8b7a0611C0d1d2f718c94B0aC3334`](https://eth-sepolia.blockscout.com/address/0xD21D6bCF47e8b7a0611C0d1d2f718c94B0aC3334).
+The address of each part is in [`contracts/deployments/sepolia.json`](contracts/deployments/sepolia.json).
