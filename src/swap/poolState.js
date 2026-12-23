@@ -121,8 +121,9 @@ export function seedStates({ at, live, dead }) {
  * Returns Map(key -> state) holding only pools that can trade; the rest are remembered as dead.
  * A state read less than `maxAge` ago is reused (the default is one block, for pricing; finding
  * candidates can live with older ones). Pools already known dead are skipped unless `includeDead`.
+ * Pools whose read got no answer are in neither: they are added to `missed`.
  */
-export async function loadStates(pools, { includeDead = false, maxAge = STATE_TTL_MS } = {}) {
+export async function loadStates(pools, { includeDead = false, maxAge = STATE_TTL_MS, missed = [] } = {}) {
   const out = new Map()
   const todo = { v4: [], v3: [], v2: [] }
   for (const pool of pools) {
@@ -141,7 +142,7 @@ export async function loadStates(pools, { includeDead = false, maxAge = STATE_TT
   for (const kind of ['v4', 'v3', 'v2']) {
     todo[kind].forEach((pool, i) => {
       const state = read[kind][i]
-      if (state === undefined) return            // read failed: say nothing about this pool
+      if (state === undefined) return void missed.push(pool)
       keepState(pool, state, now)
       if (state) out.set(pool.key, state)
     })

@@ -51,7 +51,8 @@ const DEEP_POOLS_PER_PAIR = 6
 const MAX_TICK_SPAN = 16
 // Pauses before pools whose read failed are read again. One call carries the state of every V4 pool
 // a round prices, so a single failed one used to empty the whole search: the quoter engine answered
-// instead, with 0.00014 UNI for 100 USDC where the router finds 0.0048.
+// instead, with 0.00014 UNI for 100 USDC where the router finds 0.0048. Pools that still don't answer
+// leave the search incomplete: priced from the rest, 0.1 ETH → USDC came out at 153 instead of 5,059.
 const READ_RETRY_MS = [300, 1_000]
 // Split granularity and what one transaction may carry.
 const SPLIT_CHUNKS = 80
@@ -188,7 +189,7 @@ if (typeof window !== 'undefined') {
 // Answers in the shape corePairs.lookupPairs expects: return data per call, null where it failed.
 const readCallData = calls => readCalls(calls).then(answers => answers.map(answer => (answer?.success ? answer.data : null)))
 
-async function corePools(endpoints) {
+async function corePools(endpoints, missed) {
   const store = loadCoreStore()
   const tokens = [...new Set([
     ...coreTokens(),
@@ -232,6 +233,7 @@ async function corePools(endpoints) {
     if (unread.length) {
       const found = await lookupPairs(unread, readCallData)
       for (const [pair, entry] of Object.entries(found)) store[pair] = { at: now, ...entry }
+      missed.push(...unread.filter(pair => !found[pair]))
     }
     persistCoreStore()
   }
@@ -715,7 +717,7 @@ function toRoute({ path, amountIn, amountOut }, totalIn, tokenOut) {
 /**
  * Reads fresh state and ticks for the pools of `paths` not yet priced, and wider tick words for
  * priced pools a path walked past the end of; `extra` pools are priced too. Returns how many of each
- * it did.
+ * it did, and how many got no answer however often they were asked.
  */
 async function pricePaths(paths, extra = []) {
   const unpriced = new Map(extra.filter(edge => !edge.priced).map(edge => [edge.desc.key, edge]))
@@ -735,9 +737,13 @@ async function pricePaths(paths, extra = []) {
   const read = entries.length
     ? await loadPools(entries.map(edge => ({ pool: edge.desc, span: edge.span ?? 1 })))
     : new Map()
+  let unread = []
   for (const edge of entries) {
     const answer = read.get(edge.desc.key)
-    if (!answer) continue
+    if (!answer) {
+      unread.push(edge)
+      continue
+    }
     if (answer.state) {
       setState(edge, answer.state)
       if (answer.ticks) setTicks(edge, answer.ticks)
@@ -749,18 +755,17 @@ async function pricePaths(paths, extra = []) {
   for (const edge of wide) edge.short = false
 
   // Whatever that read could not answer is read the longer way.
-  let unread = [...unpriced.values()].filter(edge => !edge.priced && !edge.dead)
   for (let attempt = 0; unread.length; attempt++) {
     unread = await priceEdges(unread)
     if (!unread.length) break
     debug(`${unread.length} pools could not be read (attempt ${attempt + 1})`)
     if (attempt === READ_RETRY_MS.length) {
-      for (const edge of unread) edge.dead = true
+      for (const edge of unread) if (!edge.priced) edge.dead = true
       break
     }
     await new Promise(resolve => setTimeout(resolve, READ_RETRY_MS[attempt]))
   }
-  return { priced: unpriced.size, widened: narrow.size }
+  return { priced: unpriced.size, widened: narrow.size, unread: unread.length }
 }
 
 /** Gives each edge its pool's state and ticks as they are now; returns those whose read failed. */
@@ -821,6 +826,9 @@ export function taxedTradeError(tokenIn, tokenOut) {
  * `valueOnly` asks what the pools would pay, whether or not the contract could make the trade.
  * `wanted` says whether anyone still waits for the answer: once it is false the search stops where it
  * is and returns null.
+ *
+ * When pools don't answer, what is left can pay a fraction of the real price and still look like an
+ * answer. The result is then `incomplete`, without routes: ask again. Only `valueOnly` prices the rest.
  */
 export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys = [], blockedPools = [], resaleCheck = true, quick = false, enough = null, valueOnly = false, wanted = () => true } = {}) {
   const startedAt = Date.now()
@@ -831,10 +839,15 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
 
   // The pool list, the factory lookups and the server's screening states load side by side.
   const primed = primeScreenStates()
-  const core = corePools([inNode, outNode])
+  const missed = []
+  const core = corePools([inNode, outNode], missed)
   core.catch(() => {})
   const feed = await loadPoolFeed({ timeoutMs: FEED_TIMEOUT_MS, maxAgeMs: FEED_MAX_AGE_MS, staleWaitMs: FEED_STALE_WAIT_MS })
-  if (!feed) return null
+  const incomplete = what => {
+    debug(`incomplete: ${what}`)
+    return { routes: [], totalAmountOut: 0n, incomplete: true }
+  }
+  if (!feed) return incomplete('no pool list')
   const feedAt = Date.now()
   const universe = feedUniverse(feed)
   const extra = await core
@@ -843,7 +856,8 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
 
   await primed
   const primedAt = Date.now()
-  const states = await loadStates(pools, { maxAge: SCREEN_MAX_AGE_MS })
+  const states = await loadStates(pools, { maxAge: SCREEN_MAX_AGE_MS, missed })
+  if (missed.length && !valueOnly) return incomplete(`${missed.length} screen reads without an answer`)
   const statesAt = Date.now()
   const blocked = new Set(blockedRouteKeys)
   const blockedPoolIds = new Set(blockedPools.map(id => String(id).toLowerCase()))
@@ -879,6 +893,7 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   // be another trip. Three rounds of that find what six without it did, and at times a better path
   // six never reached (50 AETHER → UNI paid 17% more). `until` is when the caller stops waiting.
   let tripMs = 0
+  let unread = 0
   const search = async (probes, label, rounds, { stateOf = null, extra = [], until = Infinity } = {}) => {
     let found = []
     const searchedFrom = Date.now()
@@ -901,6 +916,10 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
       const work = await pricePaths(reading, round ? [] : extra)
       tripMs = Date.now() - t1
       debug(`${label} round ${round}: ${found.length} candidates (${t1 - t0}ms), ${work.priced} pools to price, ${work.widened} to widen (${Date.now() - t1}ms)`)
+      if (work.unread) {
+        unread += work.unread
+        if (!valueOnly) break
+      }
       if (!work.priced && !work.widened) break
       if (enough && found.some(path => usable(path) && simulatePath(path, amountIn, edge => edge.full)?.amountOut >= enough)) break
     }
@@ -920,6 +939,7 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   const firstFound = await search([amountIn, amountIn / 8n].filter(amount => amount > 0n), 'first', REFINE_ROUNDS,
     { extra: [...deepPools(graph, inNode, outNode), ...earlier.flatMap(({ path }) => path.hops.map(({ edge }) => edge))] })
   if (!wanted()) return null
+  if (unread && !valueOnly) return incomplete(`${unread} pools without an answer`)
   firstFound.push(...earlier.map(({ path }) => path))
   // The last round may still have turned up pools nobody had read: ranked by their price alone, a
   // nearly empty one looks best until it is read, and on testnet each round can find more of them.
@@ -1066,12 +1086,13 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
 
 /**
  * The quote the app uses: the local router, falling back to the quoter-based engine when it has
- * nothing (no pool feed yet on a first visit, or no priceable path).
+ * no priceable path. Null while the router's reads are incomplete: that engine would miss them too.
  */
 export async function findRoutes(tokenIn, tokenOut, amountRaw, options = {}) {
   try {
     const local = await findLocalRoutes(tokenIn, tokenOut, amountRaw, options)
     if (local?.routes?.length) return local
+    if (local?.incomplete) return null
   } catch (error) {
     debug('local router failed', error)
   }

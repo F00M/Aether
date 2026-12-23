@@ -13,6 +13,8 @@ export type UseQuoteArgs = {
   slippage: string;
   swapper?: `0x${string}`;
   blockedRouteKeys?: string[];
+  /** While true, a price that comes in late waits: a swap is going out on the quote on screen. */
+  holdRef?: { readonly current: boolean };
 };
 
 export type UseQuoteResult = {

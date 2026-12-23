@@ -62,7 +62,10 @@ export async function readSlots(slots, ethCall) {
   return chunks.flatMap((chunk, i) => answers[i] ?? chunk.map(() => null))
 }
 
-/** Multicall3 reads ({ target, data }) → hex return data per call, or null where it failed. */
+/**
+ * Multicall3 reads ({ target, data }) → hex return data per call, null where the call reverted, or
+ * undefined where its chunk got no answer.
+ */
 export async function readCalls(calls, ethCall) {
   const chunks = []
   for (let i = 0; i < calls.length; i += CALLS_PER_MULTICALL) chunks.push(calls.slice(i, i + CALLS_PER_MULTICALL))
@@ -74,11 +77,12 @@ export async function readCalls(calls, ethCall) {
       return null
     }
   }))
-  return chunks.flatMap((chunk, i) => answers[i] ?? chunk.map(() => null))
+  return chunks.flatMap((chunk, i) => answers[i] ?? chunk.map(() => undefined))
 }
 
-// Each decoder answers a state for a pool that can trade, null for one that cannot (no price or
-// no liquidity), and undefined when the read itself failed and nothing is known.
+// Each decoder answers a state for a pool that can trade, null for one that cannot (no price, no
+// liquidity, or a contract that reverts), and undefined when the read got no answer and nothing is
+// known.
 function decodeV4(slot0, liquidity) {
   if (slot0 === null || liquidity === null) return undefined
   const sqrtPriceX96 = slot0 & ((1n << 160n) - 1n)
@@ -93,7 +97,8 @@ function decodeV4(slot0, liquidity) {
 }
 
 function decodeV3(slot0, liquidity) {
-  if (slot0 === null || liquidity === null) return undefined
+  if (slot0 === undefined || liquidity === undefined) return undefined
+  if (slot0 === null || liquidity === null) return null
   const state = {
     sqrtPriceX96: wordAt(slot0, 0),
     tick: Number(signed(wordAt(slot0, 1), 256)),
@@ -103,7 +108,8 @@ function decodeV3(slot0, liquidity) {
 }
 
 function decodeV2(reserves) {
-  if (reserves === null) return undefined
+  if (reserves === undefined) return undefined
+  if (reserves === null) return null
   const reserve0 = wordAt(reserves, 0)
   const reserve1 = wordAt(reserves, 1)
   return reserve0 > 0n && reserve1 > 0n ? { reserve0, reserve1 } : null

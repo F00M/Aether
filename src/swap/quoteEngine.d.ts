@@ -43,6 +43,8 @@ export type SplitResult = {
   balancedRejected?: boolean;
   /** Local router: the share of every transfer each end's token keeps for itself, 0 to 1. */
   tokenTax?: { in: number; out: number };
+  /** Local router: some pools didn't answer, so there are no routes yet. Ask again. */
+  incomplete?: boolean;
 };
 
 export function findSplitRoutes(

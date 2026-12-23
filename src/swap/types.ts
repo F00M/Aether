@@ -139,6 +139,8 @@ export type Quote = {
   provisional?: boolean;
   /** Set once the FULL scan has landed (the fast first paint and local estimates are not final). */
   final?: boolean;
+  /** Some pools aren't answering, so Aether has no price yet and keeps trying; other venues still attach. */
+  incomplete?: boolean;
   /** Set when the local math crossed a tick range and is no longer exact. */
   approx?: boolean;
 };

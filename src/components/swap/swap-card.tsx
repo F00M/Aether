@@ -160,6 +160,8 @@ export function SwapCard() {
   const [lifiExecBroken, setLifiExecBroken] = useState(false);
   // The user's explicit route pick from the routes panel; null = follow the best route.
   const [pinnedVenue, setPinnedVenue] = useState<Venue | null>(null);
+  /** Up from the click until that approval and swap are over: a late Aether price waits for it. */
+  const holdQuoteRef = useRef(false);
   const [execSteps, setExecSteps] = useState<ExecStep[] | null>(null);
   const keepFinishedSteps = useRef(false);
   const [isExecutingLifi, setIsExecutingLifi] = useState(false);
@@ -184,6 +186,7 @@ export function SwapCard() {
     slippage: activeSlippage,
     swapper: address,
     blockedRouteKeys,
+    holdRef: holdQuoteRef,
   });
 
   const {
@@ -210,6 +213,9 @@ export function SwapCard() {
     swapAwaitingWallet ||
     (Boolean(sentSwapHash) && sentSwapStatus === "pending") ||
     (Boolean(txHash) && receiptStatus === "pending");
+  useEffect(() => {
+    holdQuoteRef.current = swapAfterApproval || swapInFlight;
+  }, [swapAfterApproval, swapInFlight]);
 
   const { writeContract, data: pendingTxHash, error: approveSendError } = useWriteContract();
   const { status: pendingStatus } = useWaitForTransactionReceipt({ hash: pendingTxHash });
@@ -333,7 +339,7 @@ export function SwapCard() {
   const venueOuts = useMemo(() => {
     const outs: Partial<Record<Venue, bigint>> = {};
     if (!quote || quote.provisional || isWrapMode) return outs;
-    outs.aether = BigInt(quote.totalAmountOut);
+    if (!quote.incomplete) outs.aether = BigInt(quote.totalAmountOut);
     if (!apiExecBroken && quote.apiQuote?.raw) outs.api = BigInt(quote.apiQuote.amountOut);
     if (!lifiExecBroken && lifiQuote) outs.lifi = BigInt(lifiQuote.amountOut);
     return outs;
@@ -370,10 +376,13 @@ export function SwapCard() {
   const quoteForOtherAmount = Boolean(quote?.amountIn !== undefined && amountIn && quote.amountIn !== amountIn);
   // An amount below the token's last decimal is 0 on chain, so no quote is coming for it.
   const amountTooSmall = Number.parseFloat(amountIn) > 0 && parseUnits(amountIn, tokenIn.decimals) === 0n;
+  // Aether is still waiting for pools to answer and no other venue has a price: nothing to show yet.
+  const unpriced = Boolean(quote?.incomplete && activeVenue === "aether");
   // An amount with no quote yet is one on its way, from the first render on: the loading flag only
   // turns on once the quote hook's effect has run, 300 ms after the last keystroke.
   const awaitingQuote =
     quoteLoading ||
+    unpriced ||
     (!amountTooSmall && (quoteForOtherAmount || (!quote && !quoteError && Number.parseFloat(amountIn) > 0)));
   const lifiActive = activeVenue === "lifi";
   const apiWins = activeVenue === "api";
@@ -382,7 +391,7 @@ export function SwapCard() {
   // follow the selection so the number on screen is never another venue's. Amounts come from the
   // raw totals: the 6-decimal strings dropped digits from small outputs.
   const activeOut = useMemo(() => {
-    if (!quote) return null;
+    if (!quote || unpriced) return null;
     // The quote's own amount: while a new amount is being quoted, the previous quote is still on
     // screen, and dividing its output by the new input showed a rate that never existed.
     const amountInNum = parseFloat(quote.amountIn ?? amountIn);
@@ -398,7 +407,7 @@ export function SwapCard() {
     }
     const out = fromRaw(quote.totalAmountOut);
     return { formatted: quote.amountOutFormatted, out, min: parseFloat(quote.minOutFormatted), rate: rateOf(out), via: isWrapMode ? null : "Aether" };
-  }, [quote, lifiActive, lifiQuote, apiWins, amountIn, tokenOut.decimals, isWrapMode]);
+  }, [quote, unpriced, lifiActive, lifiQuote, apiWins, amountIn, tokenOut.decimals, isWrapMode]);
 
   // Price impact of the venue that executes, as a fraction; null when there is no figure for it.
   // Aether measures its own routes against their pools' current price, bounded by what the output
@@ -727,6 +736,12 @@ export function SwapCard() {
         return;
       }
       // fall through: execute via the aggregator path below
+    }
+
+    // Another venue was tried and failed; Aether has no routes to take over with yet.
+    if (quote.incomplete) {
+      setPreflightError("That route could not execute, so nothing was sent. Aether's price is still loading.");
+      return;
     }
 
     let executable;
@@ -1269,7 +1284,7 @@ export function SwapCard() {
       const timer = setTimeout(recheckAllowances, 1500);
       return () => clearTimeout(timer);
     }
-    if (!quote || quote.provisional || quoteLoading || settling || isPreflighting || isExecutingLifi) return;
+    if (!quote || quote.provisional || quoteLoading || unpriced || settling || isPreflighting || isExecutingLifi) return;
     setSwapAfterApproval(false);
     sendSwapAfterApproval();
   }, [
@@ -1284,6 +1299,7 @@ export function SwapCard() {
     allowanceRechecks,
     quote,
     quoteLoading,
+    unpriced,
     settling,
     isPreflighting,
     isExecutingLifi,
@@ -1322,7 +1338,7 @@ export function SwapCard() {
   );
 
   // A quote for an earlier amount is not shown as this amount's answer: its figures wait for the new one.
-  const outPending = quoteForOtherAmount || (awaitingQuote && !quote);
+  const outPending = quoteForOtherAmount || unpriced || (awaitingQuote && !quote);
   const amountOutText = outPending ? "" : activeOut ? formatAmount(activeOut.out) : "0";
   const [amountInRef, amountInFitSize] = useAmountFontSize<HTMLInputElement>(amountIn || "0.0");
   const [amountOutRef, amountOutFitSize] = useAmountFontSize<HTMLSpanElement>(amountOutText);
@@ -1460,7 +1476,7 @@ export function SwapCard() {
           <div className="rounded-field border border-line bg-inset px-4 pb-3.5 pt-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[13px] font-medium text-ink-2">To</span>
-              {isWrapMode || !quote || quoteForOtherAmount ? null : quote.provisional ? (
+              {isWrapMode || !quote || quoteForOtherAmount || unpriced ? null : quote.provisional ? (
                 <span className="text-[13px] text-ink-2">Estimate</span>
               ) : refining && !pinnedVenue ? (
                 <span className="text-[13px] text-ink-2">Searching more routes…</span>
@@ -1543,7 +1559,7 @@ export function SwapCard() {
                   <dt className="shrink-0 text-ink-2">
                     {lifiActive && lifiQuote ? `Fee (${(lifiQuote.feePct * 100).toFixed(2)}%)` : aetherFee ? aetherFee.label : "Fee"}
                   </dt>
-                  {!quote || quote.provisional || quoteForOtherAmount ? (
+                  {!quote || quote.provisional || quoteForOtherAmount || unpriced ? (
                     <dd className="nums text-right text-ink-2">{pendingValue}</dd>
                   ) : lifiActive && lifiQuote ? (
                     <dd className="nums min-w-0 truncate text-right text-ink-2">
@@ -1571,7 +1587,7 @@ export function SwapCard() {
                 <dt className="shrink-0 text-ink-2">Price impact</dt>
                 {isWrapMode ? (
                   <dd className="nums text-accent">0.00%</dd>
-                ) : !quote || quote.provisional || quoteForOtherAmount ? (
+                ) : !quote || quote.provisional || quoteForOtherAmount || unpriced ? (
                   <dd className="nums text-ink-2">{pendingValue}</dd>
                 ) : impactText ? (
                   <dd className={`nums ${impactPct > HIGH_IMPACT_PCT ? "text-neg" : impactPct > 0.1 ? "text-warn" : "text-ink-2"}`}>
@@ -1602,6 +1618,10 @@ export function SwapCard() {
           {/* Warnings and notes sit under the button, as on Uniswap: they arrive with a quote or after
               a click, and above it they pushed the button down just as it was about to be pressed. */}
           {quoteError ? <Notice tone="neg">{quoteError}</Notice> : null}
+
+          {quote?.incomplete && !quoteForOtherAmount ? (
+            <Notice tone="warn">Some pools aren&apos;t answering, so Aether has no reliable price yet. Trying again…</Notice>
+          ) : null}
 
           {!isWrapMode && quote && impactPct > HIGH_IMPACT_PCT ? (
             <Notice tone="neg">High price impact: you receive about {impactPct.toFixed(2)}% less than the current rate.</Notice>
@@ -1635,7 +1655,7 @@ export function SwapCard() {
             quote={quoteForOtherAmount ? null : quote}
             tokenIn={tokenIn}
             tokenOut={tokenOut}
-            quoteLoading={awaitingQuote || refining}
+            quoteLoading={awaitingQuote || refining || Boolean(quote?.incomplete)}
             // "0", or less than the token can carry, gets no routes: its placeholders never filled in.
             amountIn={Number.parseFloat(amountIn) > 0 && !amountTooSmall ? amountIn : ""}
             activeVenue={activeVenue}

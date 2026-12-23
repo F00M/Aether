@@ -33,6 +33,10 @@ const API_SANITY_MIN_LOCAL_BPS = 9950n
 const LIFI_REFRESH_AGE_MS = 15_000
 // A route search this fresh answers another run for the same trade.
 const SEARCH_SHARE_MS = 5_000
+// Pauses before the router is asked again when pools didn't answer it (the last one repeats). After
+// this many repeats the quote says so and the other venues can be used meanwhile.
+const UNREAD_RETRY_MS = [1_500, 3_000, 5_000, 10_000]
+const UNREAD_TELL_AFTER = 1
 
 // Tags a LI.FI quote with how it compares to the Aether total on screen. Unavailable results pass
 // through untouched so the routes panel can say LI.FI had nothing.
@@ -338,7 +342,7 @@ async function screenDeadRoutes({ publicClient, swapper, split, tokenIn, tokenOu
   }
 }
 
-export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, blockedRouteKeys = [] }) {
+export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, blockedRouteKeys = [], holdRef }) {
   const [quote, setQuote] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
@@ -473,13 +477,14 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
 
         // `final` marks the full scan's result. The fast first paint is routinely well below the
         // final split, so the swap card only lets another venue win against a final number.
-        const showSplit = (split, { final = false } = {}) => {
+        const showSplit = (split, { final = false, incomplete = false } = {}) => {
           displayedQuote = {
             ...buildRouteQuote({
               split, apiQuote: latestApiQuote, lifiQuote: latestLifiQuote, tokenIn, tokenOut, amountIn, slippage,
             }),
             ...(apiUnavailable && !latestApiQuote ? { apiUnavailable: true } : {}),
             final,
+            ...(incomplete ? { incomplete } : {}),
             runId: runSeq,
           }
           if (isCurrentRun()) {
@@ -498,7 +503,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
           const search = { endedAt: null }
           search.routes = findLocalRoutes(tokenIn, tokenOut, amountRaw, { ...blocks, wanted: () => tradeRef.current === trade })
           trade.searches.set(key, search)
-          // One that found nothing is not worth sharing: asking again may.
+          // One that found nothing, or not every pool, is not worth sharing: asking again may.
           search.routes.then(split => {
             if (split?.routes?.length) search.endedAt = Date.now()
             else trade.searches.delete(key)
@@ -512,12 +517,31 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         // The local router answers from pool state read in bulk: one pass, exact numbers. The
         // quoter-based engine below runs only when it has nothing (a first visit before the pool
         // feed exists, or no priceable path).
-        let local = null
-        try {
-          local = await searchRoutes()
-        } catch (error) {
+        const searchOnce = () => searchRoutes().catch(error => {
           console.warn('Local router failed:', error)
+          return null
+        })
+        // Pools that didn't answer (the RPC is refusing or down) leave no price worth showing, and the
+        // quoter engine would miss them too: the router is asked until it has them all.
+        const askRouter = async () => {
+          let answer = await searchOnce()
+          for (let attempt = 0; answer?.incomplete && isCurrentRun(); attempt++) {
+            if (attempt === UNREAD_TELL_AFTER) {
+              showSplit({ routes: [], totalAmountOut: 0n }, { final: true, incomplete: true })
+              // Not an answer: an error that ends this run still replaces it.
+              hadDisplay = false
+              setLoading(false)
+            }
+            await new Promise(resolve => setTimeout(resolve, UNREAD_RETRY_MS[Math.min(attempt, UNREAD_RETRY_MS.length - 1)]))
+            // Another venue's swap may be under way by now: what it was clicked on stays on screen
+            // until it is over.
+            if (!isCurrentRun() || holdRef?.current) continue
+            const next = await searchOnce()
+            if (!holdRef?.current) answer = next
+          }
+          return answer
         }
+        let local = await askRouter()
         if (!isCurrentRun()) return
         let usedLocal = Boolean(local?.routes?.length)
         if (!usedLocal && tradesTaxedToken(tokenIn, tokenOut)) throw taxedTradeError(tokenIn, tokenOut)
@@ -553,13 +577,12 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         const tradeValueUsd = stableIn ? amountInNum : stableOut ? fastScanOut : 0
         const enableMixed = fastScanImpact > 0.02 || tradeValueUsd >= 50000
         const requote = () => (usedLocal
-          ? searchRoutes()
+          ? askRouter()
           : findSplitRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys: blockedKeys(), enableMixed }))
         if (!usedLocal) {
-          // Nothing the first time is usually a read that failed or a pool list that came too late,
-          // and the quoter engine finds far less than the router does: ask it again before that
-          // engine's answer goes final.
-          local = await searchRoutes().catch(() => null)
+          // The quoter engine finds far less than the router does: ask it again before that engine's
+          // answer goes final.
+          local = await askRouter()
           if (!isCurrentRun()) return
           usedLocal = Boolean(local?.routes?.length)
         }
@@ -648,7 +671,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
       cancelRef.current = true
       clearTimeout(timer)
     }
-  }, [tokenIn, tokenOut, amountIn, slippage, swapper, blockedRouteKeys, blockedRouteSignature, publicClient])
+  }, [tokenIn, tokenOut, amountIn, slippage, swapper, blockedRouteKeys, blockedRouteSignature, publicClient, holdRef])
 
   const refresh = useCallback((options = {}) => {
     // keepCache: the caller just ran a fresh scan itself (cache is warm and current, quotes

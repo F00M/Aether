@@ -47,14 +47,16 @@ function buildCards(quote: Quote, approvalTxs: VenueExtraTxs): Card[] {
   const protocols = ["V2", "V3", "V4"].filter((p) => shares.has(p)).join(", ");
   const pools = protocols ? `Uniswap ${protocols}` : "Uniswap";
 
-  cards.push({
-    venue: "aether",
-    name: "Aether",
-    detail: `${paths === 1 ? "1 path" : `${paths} paths`} · ${pools}`,
-    amountOut: BigInt(quote.totalAmountOut),
-    fee: quote.aetherFeeBps ? `Fee ${formatFee(quote.aetherFeeBps)}` : "No fee",
-    steps: APPROVE_THEN_SWAP(approvalTxs.aether ?? 0),
-  });
+  if (!quote.incomplete) {
+    cards.push({
+      venue: "aether",
+      name: "Aether",
+      detail: `${paths === 1 ? "1 path" : `${paths} paths`} · ${pools}`,
+      amountOut: BigInt(quote.totalAmountOut),
+      fee: quote.aetherFeeBps ? `Fee ${formatFee(quote.aetherFeeBps)}` : "No fee",
+      steps: APPROVE_THEN_SWAP(approvalTxs.aether ?? 0),
+    });
+  }
 
   if (quote.apiQuote?.amountOut) {
     cards.push({
@@ -236,6 +238,7 @@ export function RoutesPanel({
             );
           })}
 
+          {quote.incomplete ? <MissingVenue venue="aether" name="Aether" text="Waiting for pools…" /> : null}
           {apiMissing ? <MissingVenue venue="api" name="Uniswap" text="No quote" /> : null}
           {apiPending ? <MissingVenue venue="api" name="Uniswap" text="Waiting for a quote…" /> : null}
           {lifiMissing ? <MissingVenue venue="lifi" name="LI.FI" text="No quote" title={lifiMissing.reason} /> : null}
