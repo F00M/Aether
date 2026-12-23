@@ -359,9 +359,10 @@ function withDeadline(promise, ms, fallback) {
  * Brings the feed up to date (throttled, in-flight deduped) and returns the freshest snapshot the
  * deadline allows. Past the deadline the previous snapshot (or null on a cold first load) comes
  * back while the scan keeps running and lands for the next quote. A caller that can do without the
- * pools of the last `maxAgeMs` gets a feed that recent at once, and the scan runs behind it.
+ * pools of the last `maxAgeMs` gets a feed that recent at once, and the scan runs behind it. An older
+ * one comes back after `staleWaitMs`; only a caller with no feed at all waits out `timeoutMs`.
  */
-export function loadPoolFeed({ timeoutMs = 8_000, maxAgeMs = 0 } = {}) {
+export function loadPoolFeed({ timeoutMs = 8_000, maxAgeMs = 0, staleWaitMs = timeoutMs } = {}) {
   ensureLoaded()
   const now = Date.now()
   if (!inflight && now - lastRefreshAt >= FEED_REFRESH_MS) {
@@ -372,7 +373,10 @@ export function loadPoolFeed({ timeoutMs = 8_000, maxAgeMs = 0 } = {}) {
   }
   if (snapshot && now - caughtUpAt < maxAgeMs) return Promise.resolve(snapshot)
   if (!inflight) return indexing ? withDeadline(indexing.then(() => snapshot), timeoutMs, () => snapshot) : Promise.resolve(snapshot)
-  return withDeadline(inflight, timeoutMs, () => snapshot)
+  const scan = inflight
+  const wait = Math.min(staleWaitMs, timeoutMs)
+  return withDeadline(scan, wait, () => snapshot)
+    .then(feed => feed ?? withDeadline(scan, timeoutMs - wait, () => snapshot))
 }
 
 /**

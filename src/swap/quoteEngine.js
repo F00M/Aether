@@ -237,6 +237,9 @@ function getTradeScaleConfig(amountRaw, tokenIn) {
 const UNISWAP_API_URL = '/api/uniswap/quote'
 const UNISWAP_SWAP_URL = '/api/uniswap/swap'
 let uniswapApiNotConfigured = false
+// A quote needs a `swapper`; without a connected wallet this stands in, as on LI.FI. Such a quote is
+// only ever shown: the swap asks again for the connected wallet, and fetchUniswapApiSwap refuses it.
+const QUOTE_PLACEHOLDER = '0x000000000000000000000000000000000000dEaD'
 
 export function resolveAddress(token) {
   if (token.address === 'ETH') return WETH
@@ -259,7 +262,7 @@ const UNISWAP_API_HEADERS = {
 }
 
 export async function fetchUniswapApiQuote({ tokenIn, tokenOut, amountRaw, slippage, swapper }) {
-  if (uniswapApiNotConfigured || !swapper || typeof window === 'undefined') return null
+  if (uniswapApiNotConfigured || typeof window === 'undefined') return null
 
   try {
     const response = await fetch(UNISWAP_API_URL, {
@@ -272,7 +275,7 @@ export async function fetchUniswapApiQuote({ tokenIn, tokenOut, amountRaw, slipp
         tokenIn: resolveApiToken(tokenIn),
         tokenOut: resolveApiToken(tokenOut),
         amount: amountRaw,
-        swapper,
+        swapper: swapper ?? QUOTE_PLACEHOLDER,
         generatePermitAsTransaction: false,
         slippageTolerance: Number.parseFloat(slippage || '0.5'),
         routingPreference: 'BEST_PRICE',
@@ -331,6 +334,10 @@ export async function fetchUniswapApiQuote({ tokenIn, tokenOut, amountRaw, slipp
 // higher is the one that executes). Approvals for this path are the same Permit2 → Universal
 // Router flow the app already uses for its non-Aether swaps (x-permit2-disabled: no signature).
 export async function fetchUniswapApiSwap(apiRaw) {
+  const recipients = [apiRaw.quote?.swapper, apiRaw.quote?.output?.recipient]
+  if (recipients.some(address => address?.toLowerCase() === QUOTE_PLACEHOLDER.toLowerCase())) {
+    throw new Error('Uniswap API quote was made without a wallet')
+  }
   const response = await fetch(UNISWAP_SWAP_URL, {
     method: 'POST',
     headers: UNISWAP_API_HEADERS,

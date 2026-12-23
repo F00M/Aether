@@ -7,7 +7,7 @@ export function findLocalRoutes(
   tokenIn: Token,
   tokenOut: Token,
   amountRaw: string,
-  options?: { blockedRouteKeys?: string[]; blockedPools?: string[]; resaleCheck?: boolean; quick?: boolean; enough?: bigint; valueOnly?: boolean },
+  options?: { blockedRouteKeys?: string[]; blockedPools?: string[]; resaleCheck?: boolean; quick?: boolean; enough?: bigint; valueOnly?: boolean; wanted?: () => boolean },
 ): Promise<SplitResult | null>;
 
 export function tradesTaxedToken(tokenIn: Token, tokenOut: Token): boolean;

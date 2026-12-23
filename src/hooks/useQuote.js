@@ -31,6 +31,8 @@ const API_SANITY_MIN_LOCAL_BPS = 9950n
 // LI.FI is rate-limited without an API key, so it's re-asked less eagerly than the Uniswap API:
 // once per run, plus one refresh when the full scan lands if the number in hand is older than this.
 const LIFI_REFRESH_AGE_MS = 15_000
+// A route search this fresh answers another run for the same trade.
+const SEARCH_SHARE_MS = 5_000
 
 // Tags a LI.FI quote with how it compares to the Aether total on screen. Unavailable results pass
 // through untouched so the routes panel can say LI.FI had nothing.
@@ -346,6 +348,13 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
   const runSeqRef = useRef(0)
   const blockedRouteSignature = blockedRouteKeys.join('|')
   const pairRef = useRef(null)
+  // The trade being quoted and its route searches. Routes don't depend on the wallet, but connecting
+  // one starts a new run: it takes over the search under way instead of doing it all again beside it,
+  // which on a slow network made that first quote take 19s. A search for a trade no longer asked
+  // about stops.
+  const tradeRef = useRef(null)
+
+  useEffect(() => () => { tradeRef.current = null }, [])
 
   useEffect(() => {
     // A new amount keeps the previous quote on screen until the new one lands; a new pair (a flip,
@@ -363,12 +372,16 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
       // Nothing to quote, so nothing for refresh() to re-run: the previous run still held the old
       // pair and amount, and refreshing after a swap cleared the form put that quote back on screen.
       runRef.current = null
+      tradeRef.current = null
       setQuote(null)
       setError(null)
       // A run cut short by this change leaves the flag up, as it no longer reports its end.
       setLoading(false)
       return
     }
+    const tradeKey = `${pair}|${amountIn}`
+    if (tradeRef.current?.key !== tradeKey) tradeRef.current = { key: tradeKey, searches: new Map() }
+
     // An error answers the input that produced it; through the typing debounce the new input is
     // "on its way", not failed.
     setError(null)
@@ -476,7 +489,22 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         }
 
         const blockedKeys = () => withDeadRouteKeys(tokenIn, tokenOut, blockedRouteKeys)
-        const blocks = () => ({ blockedRouteKeys: blockedKeys(), blockedPools: deadPoolIds(tokenIn, tokenOut) })
+        const trade = tradeRef.current
+        const searchRoutes = () => {
+          const blocks = { blockedRouteKeys: blockedKeys(), blockedPools: deadPoolIds(tokenIn, tokenOut) }
+          const key = JSON.stringify(blocks)
+          const held = trade.searches.get(key)
+          if (held && (held.endedAt === null || Date.now() - held.endedAt < SEARCH_SHARE_MS)) return held.routes
+          const search = { endedAt: null }
+          search.routes = findLocalRoutes(tokenIn, tokenOut, amountRaw, { ...blocks, wanted: () => tradeRef.current === trade })
+          trade.searches.set(key, search)
+          // One that found nothing is not worth sharing: asking again may.
+          search.routes.then(split => {
+            if (split?.routes?.length) search.endedAt = Date.now()
+            else trade.searches.delete(key)
+          }, () => trade.searches.delete(key))
+          return search.routes
+        }
 
         // One cached read, started alongside the scan so it never adds to the wait.
         const feeLoaded = loadAetherFee(publicClient, swapper)
@@ -486,7 +514,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         // feed exists, or no priceable path).
         let local = null
         try {
-          local = await findLocalRoutes(tokenIn, tokenOut, amountRaw, blocks())
+          local = await searchRoutes()
         } catch (error) {
           console.warn('Local router failed:', error)
         }
@@ -525,13 +553,13 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         const tradeValueUsd = stableIn ? amountInNum : stableOut ? fastScanOut : 0
         const enableMixed = fastScanImpact > 0.02 || tradeValueUsd >= 50000
         const requote = () => (usedLocal
-          ? findLocalRoutes(tokenIn, tokenOut, amountRaw, blocks())
+          ? searchRoutes()
           : findSplitRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys: blockedKeys(), enableMixed }))
         if (!usedLocal) {
           // Nothing the first time is usually a read that failed or a pool list that came too late,
           // and the quoter engine finds far less than the router does: ask it again before that
           // engine's answer goes final.
-          local = await findLocalRoutes(tokenIn, tokenOut, amountRaw, blocks()).catch(() => null)
+          local = await searchRoutes().catch(() => null)
           if (!isCurrentRun()) return
           usedLocal = Boolean(local?.routes?.length)
         }
@@ -630,6 +658,8 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
     // After the caches: a swap empties the form, and the next amount typed must not be priced on
     // the pools as they were before it.
     if (!runRef.current) return
+    // A refresh is after prices read now, not the ones an earlier search holds.
+    if (tradeRef.current) tradeRef.current = { key: tradeRef.current.key, searches: new Map() }
     cancelRef.current = false
     runRef.current()
   }, [])

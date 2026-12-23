@@ -35,8 +35,12 @@ const TOP_PATHS = 64
 // Pools with a price nobody can trade at fill the top of the list until they are read: at 64 paths
 // a round, six rounds ended before the real ones came up, and 1 LINK → UNI paid 14% less.
 const READ_PATHS = 500
-// Rounds of reading pools for the first search and for each later one; each is a trip to the RPC.
+// Rounds of reading pools for the first search and for each later one; each is a trip to the RPC,
+// and they run one after another. On a slow network six took 11s of a 19s quote, so past
+// SEARCH_BUDGET_MS the first search ends after ENOUGH_ROUNDS.
 const REFINE_ROUNDS = 6
+const ENOUGH_ROUNDS = 3
+const SEARCH_BUDGET_MS = 2_000
 const MARGIN_ROUNDS = 3
 // The search ranks by what a pool seems to pay, and thin pools with a wild price seem to pay most: 50
 // USDC → UNI read those for six rounds and never the deepest USDC/WETH pool, 3.5% behind two plain
@@ -75,6 +79,9 @@ const FEED_TIMEOUT_MS = 8_000
 // A pool list this recent is searched as it is while the blocks since are read: waiting for those
 // took 0.9-1.3s of nearly every quote, and they rarely hold a new pool.
 const FEED_MAX_AGE_MS = 2 * 60_000
+// How long a quote waits for those blocks when the list in hand is older, as the stored one is on
+// every page load. On a slow network they took 5s.
+const FEED_STALE_WAIT_MS = 1_500
 // How long the first search waits for tokens to be checked for a transfer tax.
 const TAX_PROBE_TIMEOUT_MS = 2_000
 // Above this price impact the output is also priced by selling it back (see the end of
@@ -332,9 +339,9 @@ function keepBest(map, node, out, make) {
 /**
  * Best paths (up to four pools, no token twice) from inNode to outNode for `amountIn`, best first.
  * `stateOf` prices pools as a split has left them; without it, as they stand. `filling` keeps to
- * pools already priced and to paths that take the whole amount.
+ * pools already priced and to paths that take the whole amount. Pools in `skip` are passed over.
  */
-function enumeratePaths(graph, inNode, outNode, amountIn, limit, { stateOf = null, filling = false } = {}) {
+function enumeratePaths(graph, inNode, outNode, amountIn, limit, { stateOf = null, filling = false, skip = null } = {}) {
   const { adjacency } = graph
   // Edges that finish the trade, by the token they start from.
   const finishing = new Map()
@@ -364,7 +371,7 @@ function enumeratePaths(graph, inNode, outNode, amountIn, limit, { stateOf = nul
       for (const edge of edgesFrom(mid)) {
         const to = otherNode(edge.desc, mid)
         if (to !== outNode && (!keep(to) || isTaxed(to))) continue
-        if (filling && !edge.priced) continue
+        if ((filling && !edge.priced) || skip?.has(edge)) continue
         for (const prefix of prefixes) {
           if (prefix.nodes.includes(to)) continue
           const step = hopSwap(edge, mid, prefix.out, stateOf, !filling)
@@ -812,8 +819,10 @@ export function taxedTradeError(tokenIn, tokenOut) {
  * search stops at the first path that pays that much instead of looking for the best. A high price
  * impact comes with `impactCheck`, a promise of the checked { priceImpact, referenceAmountOut }.
  * `valueOnly` asks what the pools would pay, whether or not the contract could make the trade.
+ * `wanted` says whether anyone still waits for the answer: once it is false the search stops where it
+ * is and returns null.
  */
-export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys = [], blockedPools = [], resaleCheck = true, quick = false, enough = null, valueOnly = false } = {}) {
+export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys = [], blockedPools = [], resaleCheck = true, quick = false, enough = null, valueOnly = false, wanted = () => true } = {}) {
   const startedAt = Date.now()
   const paidIn = BigInt(amountRaw)
   const inNode = tokenNode(tokenIn)
@@ -824,7 +833,7 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   const primed = primeScreenStates()
   const core = corePools([inNode, outNode])
   core.catch(() => {})
-  const feed = await loadPoolFeed({ timeoutMs: FEED_TIMEOUT_MS, maxAgeMs: FEED_MAX_AGE_MS })
+  const feed = await loadPoolFeed({ timeoutMs: FEED_TIMEOUT_MS, maxAgeMs: FEED_MAX_AGE_MS, staleWaitMs: FEED_STALE_WAIT_MS })
   if (!feed) return null
   const feedAt = Date.now()
   const universe = feedUniverse(feed)
@@ -865,10 +874,18 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
 
   // Find candidates, then read fresh state and ticks for every pool they use; repeat until the
   // best candidates are all priced exactly (a pool that only looked good inside its current
-  // range drops out on the next round).
-  const search = async (probes, label, rounds, { stateOf = null, extra = [] } = {}) => {
+  // range drops out on the next round). Each round also reads the pools that come up without the
+  // ones it is about to read: many of those turn out nearly empty, and what takes their place would
+  // be another trip. Three rounds of that find what six without it did, and at times a better path
+  // six never reached (50 AETHER → UNI paid 17% more). `until` is when the caller stops waiting.
+  let tripMs = 0
+  const search = async (probes, label, rounds, { stateOf = null, extra = [], until = Infinity } = {}) => {
     let found = []
+    const searchedFrom = Date.now()
     for (let round = 0; round < rounds; round++) {
+      if (!wanted()) break
+      if (round && Date.now() + tripMs > until) break
+      if (round >= ENOUGH_ROUNDS && Date.now() - searchedFrom > SEARCH_BUDGET_MS) break
       const byKey = new Map()
       const reading = []
       const t0 = Date.now()
@@ -876,10 +893,13 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
         const paths = enumeratePaths(graph, inNode, outNode, amount, READ_PATHS, { stateOf })
         reading.push(...paths)
         for (const path of paths.slice(0, TOP_PATHS)) byKey.set(pathKey(path), path)
+        const skip = new Set(paths.flatMap(path => path.hops.map(hop => hop.edge)).filter(edge => !edge.priced))
+        if (skip.size) reading.push(...enumeratePaths(graph, inNode, outNode, amount, READ_PATHS, { stateOf, skip }))
       }
       found = [...byKey.values()]
       const t1 = Date.now()
       const work = await pricePaths(reading, round ? [] : extra)
+      tripMs = Date.now() - t1
       debug(`${label} round ${round}: ${found.length} candidates (${t1 - t0}ms), ${work.priced} pools to price, ${work.widened} to widen (${Date.now() - t1}ms)`)
       if (!work.priced && !work.widened) break
       if (enough && found.some(path => usable(path) && simulatePath(path, amountIn, edge => edge.full)?.amountOut >= enough)) break
@@ -899,6 +919,7 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   const earlier = recallSplit(graph, pair, amountIn)
   const firstFound = await search([amountIn, amountIn / 8n].filter(amount => amount > 0n), 'first', REFINE_ROUNDS,
     { extra: [...deepPools(graph, inNode, outNode), ...earlier.flatMap(({ path }) => path.hops.map(({ edge }) => edge))] })
+  if (!wanted()) return null
   firstFound.push(...earlier.map(({ path }) => path))
   // The last round may still have turned up pools nobody had read: ranked by their price alone, a
   // nearly empty one looks best until it is read, and on testnet each round can find more of them.
@@ -942,9 +963,11 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   const marginEnd = splitAt + MARGIN_BUDGET_MS
   for (let pass = 0; !quick && split && slice > 0n && pass < MARGIN_PASSES; pass++) {
     const left = marginEnd - Date.now()
-    if (left <= 0) break
+    // A pass is a trip or two: with trips this slow it would run out of time and only delay the
+    // quote.
+    if (left < tripMs * 2 || !wanted()) break
     const after = split.after
-    const searching = search([slice * 2n], `margin ${pass}`, MARGIN_ROUNDS, { stateOf: edge => after.get(edge) ?? edge.full })
+    const searching = search([slice * 2n], `margin ${pass}`, MARGIN_ROUNDS, { stateOf: edge => after.get(edge) ?? edge.full, until: marginEnd })
     searching.catch(() => {})
     const searched = await withDeadline(searching, left, null)
     if (!searched) {
@@ -1018,6 +1041,7 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
         quick: true,
         enough: paidIn,
         valueOnly: true,
+        wanted,
       }), RESALE_CHECK_MS, null)
     // What the tokens keep of their transfers, on the way there and back, is no price impact.
     const kept = ((1 - transferTax(inNode)) * (1 - transferTax(outNode))) ** 4
