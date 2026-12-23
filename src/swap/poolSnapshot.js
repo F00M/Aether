@@ -1,10 +1,11 @@
 // The server's copy of the pool feed and of every pool's state (src/app/api/pool-snapshot). A
 // browser with nothing stored starts from these instead of reading five million blocks of logs and
-// ~17k pools itself, which took 40s or more and often never finished. Both are optional: when the
-// server can't answer, the router reads the chain directly as before.
+// ~17k pools itself, which took 40s or more and often never finished. The states are optional: when
+// the server can't answer, the router reads the chain directly. The feed is not, on a first visit.
 import { seedStates } from './poolState'
 
-const FEED_FETCH_TIMEOUT_MS = 8_000
+// ~750 KB compressed, over 4s on a slow line. No quote waits this long for it (see loadPoolFeed).
+const FEED_FETCH_TIMEOUT_MS = 45_000
 // A server that has just started reads every pool before its first answer (~6-8s, longer when its
 // upstreams are slow); after that it answers at once. Screening waits up to STATES_WAIT_MS for it:
 // reading ~17k pools here instead costs ~1,200 RPC calls and longer still. The fetch itself runs

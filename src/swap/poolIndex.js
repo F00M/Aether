@@ -2,7 +2,7 @@
 //
 // Instead of a hand-curated bridge list, transit candidates for A→B are DERIVED from data:
 // every pool a token belongs to is learned from factory creation events (V2 PairCreated,
-// V3 PoolCreated) plus the V4 Initialize discovery, giving a neighbor graph. The candidates
+// V3 PoolCreated) plus the pool feed, giving a neighbor graph. The candidates
 // are the tokens connected to BOTH endpoints, ranked by connectivity and capped. The graph
 // only SELECTS candidates — pool existence per fee tier and actual value are still validated
 // by getPool/quotes in the engine, so a stale or partial index can never produce a wrong price.
@@ -19,7 +19,8 @@ import {
   WETH,
 } from './quoteConfig'
 import { toEventSelector } from 'viem'
-import { addressTopic, discoverV4PoolsForCurrency, fetchRawLogs, getLatestBlockNumber } from './quoteProviders'
+import { coreTokens } from './corePairs'
+import { addressTopic, fetchRawLogs, getLatestBlockNumber } from './quoteProviders'
 import { FEED_RECENT_BLOCKS, feedNeighbors, loadPoolFeed } from './poolFeed'
 import { screenCorridors } from './corridorScreen'
 import { bridgeTokens } from './autoHubs'
@@ -61,9 +62,16 @@ const FACTORY_WINDOW_LOOKBACK = 3_000_000n
 const TRANSIT_SOFT_TIMEOUT_MS = 12_000
 
 // WETH is every token's counterparty on Sepolia: enumerating its neighbors returns thousands of
-// logs (the same reason V4 discovery skips native ETH). It's never needed as a scan target —
-// as an endpoint, single-sided mode handles it; as a transit, it's pinned unconditionally.
+// logs. It's never needed as a scan target — as an endpoint, single-sided mode handles it; as a
+// transit, it's pinned unconditionally.
 const UNSCANNABLE = new Set([WETH.toLowerCase(), ETH_ADDRESS])
+
+// The app's own tokens need no scan either: the pool feed has all their V4 pools and every V2 and V3
+// pool of theirs a route can cross, old ones included (scripts/build-pool-feed.mjs). Scanned anyway,
+// each cost up to 270 log queries, and their replies held up the price reads of the quote beside
+// them. An imported token can be missing from the feed: its only old pool leads nowhere else.
+const LISTED = new Set(coreTokens())
+const needsScan = key => !UNSCANNABLE.has(key) && !LISTED.has(key)
 
 function loadStore() {
   try {
@@ -84,12 +92,13 @@ const catchUpAt = new Map()   // token -> when its history is next scanned
 
 /**
  * The tokens this one was ever pooled with, as far as they are known here: { neighbor: [v2Count,
- * v3Count] }, or null when its history was never scanned. Answers at once; a history not looked at
- * lately (or never) is caught up behind it, for the next quote. The scan's log queries can take
- * seconds, which every first quote of a token used to wait for.
+ * v3Count] }, or null when its history was never scanned or needs no scan. Answers at once; a history
+ * not looked at lately (or never) is caught up behind it, for the next quote. The scan's log queries
+ * can take seconds, which every first quote of a token used to wait for.
  */
 export function knownNeighbors(address) {
   const key = address.toLowerCase()
+  if (!needsScan(key)) return null
   if (Date.now() >= (catchUpAt.get(key) ?? 0)) {
     catchUpAt.set(key, Infinity)
     const next = wait => catchUpAt.set(key, Date.now() + wait)
@@ -161,35 +170,17 @@ async function scanTokenNeighbors(key) {
   return { neighbors, complete }
 }
 
-async function v4NeighborCounts(address) {
-  const key = address.toLowerCase()
-  if (UNSCANNABLE.has(key)) return {}
-  try {
-    const pools = await discoverV4PoolsForCurrency(key)
-    const counts = {}
-    for (const pool of pools) {
-      let other = pool.currency0.toLowerCase() === key ? pool.currency1.toLowerCase() : pool.currency0.toLowerCase()
-      // Normalize native ETH to WETH so V4 edges land on the same graph node as V2/V3 edges.
-      if (other === ETH_ADDRESS) other = WETH.toLowerCase()
-      if (other !== key) counts[other] = (counts[other] ?? 0) + 1
-    }
-    return counts
-  } catch {
-    return {}
-  }
-}
-
-// Edges between a side's endpoint and `addr`. poolIndex counts cover the endpoint's full V2/V3
-// history, the feed covers every endpoint (WETH/ETH included) for recent V2/V3 and all of V4 —
-// the same pool can be in both, so take the larger count per protocol rather than the sum.
+// Edges between a side's endpoint and `addr`. poolIndex counts cover a scanned endpoint's full V2/V3
+// history, the feed covers every endpoint — the same pool can be in both, so take the larger count
+// per protocol rather than the sum.
 function edgeCount(side, addr) {
   const [v2, v3] = side.neighbors?.[addr] ?? [0, 0]
   const f = side.feed.get(addr)
-  return Math.max(v2, f?.v2 ?? 0) + Math.max(v3, f?.v3 ?? 0) + Math.max(side.v4?.[addr] ?? 0, f?.v4 ?? 0)
+  return Math.max(v2, f?.v2 ?? 0) + Math.max(v3, f?.v3 ?? 0) + (f?.v4 ?? 0)
 }
 
 function sideNeighborKeys(side) {
-  return new Set([...Object.keys(side.neighbors ?? {}), ...Object.keys(side.v4 ?? {}), ...side.feed.keys()])
+  return new Set([...Object.keys(side.neighbors ?? {}), ...side.feed.keys()])
 }
 
 function withDeadline(promise, ms, fallbackValue) {
@@ -220,14 +211,11 @@ export async function getTransitCandidates(addrIn, addrOut, max = MAX_TRANSIT_CA
   const startedAt = Date.now()
   const inKey = addrIn.toLowerCase()
   const outKey = addrOut.toLowerCase()
-  const scannable = [inKey, outKey].filter(key => !UNSCANNABLE.has(key))
+  const scannable = [inKey, outKey].filter(needsScan)
 
   const [results, feed] = await Promise.all([
     withDeadline(
-      Promise.all([
-        ...scannable.map(key => getTokenNeighbors(key)),
-        ...scannable.map(key => v4NeighborCounts(key)),
-      ]),
+      Promise.all(scannable.map(key => getTokenNeighbors(key))),
       TRANSIT_SOFT_TIMEOUT_MS,
       null,
     ),
@@ -237,7 +225,8 @@ export async function getTransitCandidates(addrIn, addrOut, max = MAX_TRANSIT_CA
   const legacy = [WETH, ...bridgeTokens()].filter(addr =>
     addr.toLowerCase() !== inKey && addr.toLowerCase() !== outKey)
 
-  if (scannable.length === 0 || (!results && !feed)) return { addresses: legacy, fromGraph: false, screened: null }
+  const known = feed || (scannable.length > 0 && results)
+  if (!known || (UNSCANNABLE.has(inKey) && UNSCANNABLE.has(outKey))) return { addresses: legacy, fromGraph: false, screened: null }
 
   const sides = [inKey, outKey].map(key => {
     const i = scannable.indexOf(key)
@@ -245,9 +234,8 @@ export async function getTransitCandidates(addrIn, addrOut, max = MAX_TRANSIT_CA
     return {
       key,
       neighbors: scan?.neighbors ?? {},
-      v4: results && i >= 0 ? results[scannable.length + i] : {},
       feed: feedNeighbors(feed, key),
-      // An unscannable endpoint (WETH) is only as complete as the feed that stands in for it.
+      // An endpoint that isn't scanned is only as complete as the feed that stands in for it.
       complete: i >= 0 ? Boolean(scan?.complete) : Boolean(feed),
     }
   })

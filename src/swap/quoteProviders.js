@@ -112,21 +112,46 @@ const byLatency = urls => [...urls].sort((a, b) => (latencyMs.get(a) ?? 1e6) - (
 // quota thrown away per query. That was the wait behind the Stats
 // skeleton and most of a cold pool-feed build. The endpoint that serves a range another one
 // has just refused is remembered: the next ranged query goes straight to it. If it ever refuses or
-// fails, it is forgotten and the ordinary walk finds the next one.
+// fails, it is forgotten and another walk finds the next one (see sendRangedLogs).
 const NARROW_LOG_RANGE = 10n
 let logsServer = null
+// The narrowest range each endpoint has refused, so no walk asks it for that much again. Without
+// this, four new tokens in a fresh browser cost 1,000 refused calls, and with the only endpoint that
+// serves wide ranges resting for a minute, 3,200: more than the proxy allows in one. Prices then
+// had their own reads refused. One that has served a range before, or that gave another reason, is
+// asked again sooner.
+const LOG_REFUSAL_MS = 10 * 60_000
+const LOG_REFUSAL_BRIEF_MS = 60_000
+const RANGE_RE = /block|range/i
+// How many benched endpoints a walk still tries when no other is left.
+const BENCHED_LOG_TRIES = 3
+const logRefusals = new Map()   // url -> { span, until }
+const servedLogs = new Set()
+function refuseLogs(url, span, reason) {
+  const held = logRefusals.get(url)
+  const narrowest = held && held.until > Date.now() && held.span < span ? held.span : span
+  const lasting = RANGE_RE.test(reason) && !servedLogs.has(url)
+  logRefusals.set(url, { span: narrowest, until: Date.now() + (lasting ? LOG_REFUSAL_MS : LOG_REFUSAL_BRIEF_MS) })
+}
+function mayServeLogs(url, span) {
+  const held = logRefusals.get(url)
+  return !held || held.until <= Date.now() || span < held.span
+}
 function rememberLogsServer(url) {
+  servedLogs.add(url)
   if (logsServer === url) return
   logsServer = url
   persistRpcHealth()
 }
-function isRangedLogQuery(method, params) {
-  if (method !== 'eth_getLogs') return false
+/** How many blocks a log query spans when that is more than any endpoint serves, or null. */
+function logRange(method, params) {
+  if (method !== 'eth_getLogs') return null
   const filter = params?.[0]
   try {
-    return BigInt(filter.toBlock) - BigInt(filter.fromBlock) > NARROW_LOG_RANGE
+    const span = BigInt(filter.toBlock) - BigInt(filter.fromBlock)
+    return span > NARROW_LOG_RANGE ? span : null
   } catch {
-    return false   // 'latest', a block hash, a missing bound: leave it to the ordinary path
+    return null   // 'latest', a block hash, a missing bound: leave it to the ordinary path
   }
 }
 
@@ -415,16 +440,63 @@ function shardedTransport() {
     else if (!timer) timer = setTimeout(flush, BATCH_WAIT_MS)
   }
 
-  // A ranged log query, sent on its own to the endpoint known to serve ranges. Anything short of
-  // an answer puts it back on the ordinary path, which fails over as it always did.
-  async function sendToLogsServer(item) {
-    const url = logsServer
+  // One try of a ranged log query on one endpoint: 'served', 'failed', or 'over' when the proxy's
+  // budget is spent and no other endpoint would answer either.
+  async function tryLogs(url, item, span) {
     try {
       const [response] = await postOne(url, [item.payload])
-      if (response && !response.error) return item.resolve(response.result)
-    } catch { /* fall through */ }
-    if (logsServer === url) logsServer = null
-    enqueue(item)
+      if (response && !response.error) {
+        item.resolve(response.result)
+        rememberLogsServer(url)
+        return 'served'
+      }
+      refuseLogs(url, span, String(response?.error?.message ?? ''))
+    } catch (error) {
+      if (error?.final) return 'over'
+      // Some refuse a range with an HTTP 400. Any other failure benches the endpoint.
+      if (error?.message === 'HTTP 400') refuseLogs(url, span, 'range')
+    }
+    return 'failed'
+  }
+
+  // A ranged log query goes to the endpoint known to serve ranges. When there is none, one query at a
+  // time looks for it and the others wait for what it finds: walking the endpoints side by side, each
+  // of them asked every one that refuses.
+  let logsSearch = null
+  async function sendRangedLogs(item, span) {
+    const tried = new Set()
+    for (;;) {
+      const known = logsServer
+      if (known && !tried.has(known) && !isBenched(known) && mayServeLogs(known, span)) {
+        tried.add(known)
+        const outcome = await tryLogs(known, item, span)
+        if (outcome === 'served') return
+        if (logsServer === known) logsServer = null
+        if (outcome === 'over') break
+        continue
+      }
+      if (logsSearch) {
+        await logsSearch
+        continue
+      }
+      let found
+      logsSearch = new Promise(resolve => { found = resolve })
+      try {
+        const left = healthyFirst(ALL_RPC_URLS).filter(url => !tried.has(url) && mayServeLogs(url, span))
+        const healthy = left.filter(url => !isBenched(url))
+        for (const url of healthy.length ? healthy : left.slice(0, BENCHED_LOG_TRIES)) {
+          tried.add(url)
+          const outcome = await tryLogs(url, item, span)
+          if (outcome === 'served') return
+          if (outcome === 'over') break
+        }
+      } finally {
+        logsSearch = null
+        found()
+      }
+      break
+    }
+    item.reject(new Error('eth_getLogs failed on all providers'))
   }
 
   return () => createTransport({
@@ -436,7 +508,8 @@ function shardedTransport() {
       scanReqs++
       return new Promise((resolve, reject) => {
         const item = { payload: { jsonrpc: '2.0', id: idSeq++, method, params: params ?? [] }, resolve, reject }
-        if (logsServer && !isBenched(logsServer) && isRangedLogQuery(method, item.payload.params)) sendToLogsServer(item)
+        const span = logRange(method, item.payload.params)
+        if (span !== null) sendRangedLogs(item, span)
         else enqueue(item)
       })
     },
@@ -490,9 +563,7 @@ export function invalidateQuoteCache() {
 // marks it alive for the session (a pool can't be un-created); a revert marks it dead for
 // V4_DEAD_POOL_TTL_MS — unless it was ever seen alive, because an alive pool's revert is an
 // amount/liquidity signal (e.g. a whale-size quote on a thin pool), not non-existence, and it
-// must stay quotable at other amounts. Initialize-event discovery clears a dead mark (the event
-// is proof of existence), so an LP created mid-session is re-probed on the next quote — the same
-// recovery contract NEGATIVE_CACHE_TTL_MS gives V2/V3.
+// must stay quotable at other amounts.
 const V4_DEAD_POOL_TTL_MS = 600_000
 // Multi-hop combos revert amount-dependently even on real pools, so a combo is only remembered
 // as dead when at least one leg has never proven alive (≈ guessed pool that doesn't exist), and
@@ -532,54 +603,12 @@ function markV4PoolDead(pool) {
   if (v4LivenessCache.get(key) !== true) setLimitedCache(v4LivenessCache, key, { at: Date.now() })
 }
 
-// A discovered Initialize event proves the pool exists on-chain — drop any dead mark so the next
-// quote probes it fresh (it may have been marked dead before its LP existed).
-function clearV4DeadMark(pool) {
-  const key = v4LivenessKey(pool)
-  if (v4LivenessCache.get(key) !== true) v4LivenessCache.delete(key)
-}
-
 export function v4PoolKnownLive(pool) {
   return v4LivenessCache.get(v4LivenessKey(pool)) === true
 }
 
-// --- V4 pool discovery via PoolManager Initialize events ---------------------------------------
-// V4 has no on-chain getPool(), so guessing poolKeys (fee/tickSpacing/hooks) is the only other
-// option and it misses non-standard fee tiers. Initialize events enumerate every pool that was
-// ever created for a currency, with EXACT fee/tickSpacing/hooks — no guessing. Cached per
-// currency so a hub like ETH is scanned once per session and reused across pairs.
-const V4_INITIALIZE_EVENT = {
-  type: 'event', name: 'Initialize',
-  inputs: [
-    { name: 'id', type: 'bytes32', indexed: true },
-    { name: 'currency0', type: 'address', indexed: true },
-    { name: 'currency1', type: 'address', indexed: true },
-    { name: 'fee', type: 'uint24', indexed: false },
-    { name: 'tickSpacing', type: 'int24', indexed: false },
-    { name: 'hooks', type: 'address', indexed: false },
-    { name: 'sqrtPriceX96', type: 'uint160', indexed: false },
-    { name: 'tick', type: 'int24', indexed: false },
-  ],
-}
-// Generous because discovery competes with the rest of a quote's RPC burst; it's cached per
-// currency for the session, so this only costs the first quote of a session, never repeats.
-const V4_DISCOVERY_TIMEOUT_MS = 15000
-// V4 on Sepolia is recent; this lookback covers its full history while staying small enough that
-// public RPCs (which cap getLogs ranges) only need a handful of windows.
-const V4_DISCOVERY_LOOKBACK = 1_200_000n
-const V4_LOG_WINDOW = 45000n
-// Past this age a cache hit still serves instantly but also kicks a background re-scan, so a V4
-// pool the owner creates mid-session shows up within a couple of quotes instead of after a reload.
-const V4_RESOLVED_REFRESH_MS = 120_000
-const v4ResolvedCache = new Map()  // currency -> { pools, at } (background-refreshed when stale)
-const v4InflightCache = new Map()  // currency -> in-flight scan promise (shared, dropped on settle)
-
-function withSoftTimeout(promise, ms, fallbackValue) {
-  return Promise.race([
-    Promise.resolve(promise).catch(() => fallbackValue),
-    new Promise(resolve => setTimeout(() => resolve(fallbackValue), ms)),
-  ])
-}
+// How many blocks one window of a split log query spans.
+const LOG_WINDOW = 45_000n
 
 export async function getLatestBlockNumber() {
   return client.getBlockNumber().catch(() => 0n)
@@ -598,8 +627,8 @@ async function readWindows(ranges, query) {
   return { logs: [first, ...rest].flat(), complete: failed === 0 }
 }
 
-// Generic resilient event fetch, shared by V4 Initialize discovery and the pool-index factory
-// scans. Fast path is ONE query over [fromBlock, toBlock] for capable RPCs; providers that cap
+// Generic resilient event fetch for the activity list. Fast path is ONE query over
+// [fromBlock, toBlock] for capable RPCs; providers that cap
 // getLogs ranges get parallel windows instead — but only back to `windowFloor` (a full-history
 // fromBlock of 0 would mean thousands of windows). Returns { logs, complete } — `complete` is
 // false when any window failed, so callers can use the partial result NOW without freezing it
@@ -612,8 +641,8 @@ export async function fetchEventLogs({ address, event, args, fromBlock, toBlock,
   } catch {
     const floor = windowFloor > fromBlock ? windowFloor : fromBlock
     const ranges = []
-    for (let to = toBlock; to > floor; to -= (V4_LOG_WINDOW + 1n)) {
-      const from = to - V4_LOG_WINDOW > floor ? to - V4_LOG_WINDOW : floor
+    for (let to = toBlock; to > floor; to -= (LOG_WINDOW + 1n)) {
+      const from = to - LOG_WINDOW > floor ? to - LOG_WINDOW : floor
       ranges.push([from, to])
     }
     // The windowed fallback only covers back to `windowFloor`: complete relative to that floor.
@@ -627,7 +656,7 @@ export async function fetchEventLogs({ address, event, args, fromBlock, toBlock,
 // viem against 6ms sliced by hand (the page froze for those two seconds on the first quote, and for
 // far longer on a phone). A caller that only wants a few fixed fields reads them off the hex itself.
 // `topics` filters on the indexed fields after the event's own topic (null = any), see addressTopic.
-/** @param {{ address: any, topic0: string, topics?: (string | string[] | null)[], fromBlock: bigint, toBlock: bigint, windowFloor?: bigint }} filter */
+/** @param {{ address: any, topic0: string | string[], topics?: (string | string[] | null)[], fromBlock: bigint, toBlock: bigint, windowFloor?: bigint }} filter */
 export async function fetchRawLogs({ address, topic0, topics = [], fromBlock, toBlock, windowFloor = fromBlock }) {
   if (fromBlock > toBlock) return { logs: [], complete: true }
   const query = (from, to) => client.request({
@@ -639,8 +668,8 @@ export async function fetchRawLogs({ address, topic0, topics = [], fromBlock, to
   } catch {
     const floor = windowFloor > fromBlock ? windowFloor : fromBlock
     const ranges = []
-    for (let to = toBlock; to > floor; to -= (V4_LOG_WINDOW + 1n)) {
-      const from = to - V4_LOG_WINDOW > floor ? to - V4_LOG_WINDOW : floor
+    for (let to = toBlock; to > floor; to -= (LOG_WINDOW + 1n)) {
+      const from = to - LOG_WINDOW > floor ? to - LOG_WINDOW : floor
       ranges.push([from, to])
     }
     return readWindows(ranges, query)
@@ -649,86 +678,6 @@ export async function fetchRawLogs({ address, topic0, topics = [], fromBlock, to
 
 /** An address as the 32-byte topic an indexed address field is filtered by. */
 export const addressTopic = address => `0x${address.slice(2).toLowerCase().padStart(64, '0')}`
-
-const TOPIC_V4_INITIALIZE = toEventSelector(V4_INITIALIZE_EVENT)
-const topicAddress = topic => `0x${topic.slice(26)}`.toLowerCase()
-const dataWord = (data, index) => data.slice(2 + index * 64, 2 + (index + 1) * 64)
-
-async function getInitLogs(topics) {
-  const latest = await getLatestBlockNumber()
-  if (latest === 0n) return { logs: [], complete: false }
-  const floor = latest > V4_DISCOVERY_LOOKBACK ? latest - V4_DISCOVERY_LOOKBACK : 0n
-  return fetchRawLogs({ address: POOL_MANAGER, topic0: TOPIC_V4_INITIALIZE, topics, fromBlock: floor, toBlock: latest })
-}
-
-function fetchV4PoolsForCurrency(key, currency) {
-  let scan = v4InflightCache.get(key)
-  if (!scan) {
-    scan = (async () => {
-      // currency0/currency1 are indexed (topics 2 and 3, after the pool id); query both positions
-      // to find every pool touching it. The logs are read as raw hex, see fetchRawLogs.
-      const [asC0, asC1] = await Promise.all([
-        getInitLogs([null, addressTopic(currency)]),
-        getInitLogs([null, null, addressTopic(currency)]),
-      ])
-      const pools = []
-      const seen = new Set()
-      for (const log of [...asC0.logs, ...asC1.logs]) {
-        // data = fee, tickSpacing, hooks, sqrtPriceX96, tick: one 32-byte word each.
-        if (log?.topics?.length !== 4 || !(log.data?.length >= 2 + 5 * 64)) continue
-        // Only no-hook pools: the swap path settles with hookData '0x' and can't drive arbitrary hooks.
-        if (`0x${dataWord(log.data, 2).slice(24)}` !== ETH_ADDRESS) continue
-        const c0 = topicAddress(log.topics[2])
-        const c1 = topicAddress(log.topics[3])
-        const fee = parseInt(dataWord(log.data, 0).slice(-8), 16)
-        // `| 0` restores the sign of a sign-extended int24.
-        const tickSpacing = parseInt(dataWord(log.data, 1).slice(-8), 16) | 0
-        const id = `evt_${c0}_${c1}_${fee}_${tickSpacing}`
-        if (seen.has(id)) continue
-        seen.add(id)
-        pools.push({ id, currency0: c0, currency1: c1, fee, tickSpacing, hooks: ETH_ADDRESS, token0IsEth: c0 === ETH_ADDRESS })
-      }
-      return { pools, complete: asC0.complete && asC1.complete }
-    })()
-    // Session-cache from the UNDERLYING scan, not the timeout-raced view: a slow scan still lands
-    // for the NEXT quote even when this quote's soft timeout already returned [] (the completed
-    // result used to be discarded — a new pool stayed invisible for the whole session). Cache only
-    // COMPLETE scans; partial ones are served once and re-scanned next quote.
-    scan
-      .then(({ pools, complete }) => {
-        v4InflightCache.delete(key)
-        pools.forEach(clearV4DeadMark)
-        if (complete && pools.length) v4ResolvedCache.set(key, { pools, at: Date.now() })
-      })
-      .catch(() => v4InflightCache.delete(key))
-    v4InflightCache.set(key, scan)
-  }
-  return withSoftTimeout(scan.then(result => result.pools), V4_DISCOVERY_TIMEOUT_MS, [])
-}
-
-// Returns executable (no-hook) V4 pools that contain `currency`, in the same shape as V4_POOLS.
-// `background: true` (used by the fast scan) returns cached pools instantly and warms the cache
-// in the background without blocking — the slow getLogs scan never sits on the fast path. The
-// full scan calls it without `background` to await + populate the cache.
-export async function discoverV4PoolsForCurrency(currency, { background = false } = {}) {
-  const key = currency.toLowerCase()
-  // Native ETH (0x0) is currency0 of nearly every V4 pool, so enumerating it returns thousands
-  // of logs and times out. It's unnecessary: ETH-paired pools are already covered by the base
-  // pool set, and any specific ETH/X pool is found by enumerating X (the non-ETH endpoint).
-  if (key === ETH_ADDRESS) return []
-  const hit = v4ResolvedCache.get(key)
-  if (hit) {
-    // Stale-while-revalidate: never block the current quote on a re-scan (the in-flight dedupe
-    // in fetchV4PoolsForCurrency keeps concurrent stale hits from double-scanning).
-    if (Date.now() - hit.at > V4_RESOLVED_REFRESH_MS) fetchV4PoolsForCurrency(key, currency)
-    return hit.pools
-  }
-  if (background) {
-    fetchV4PoolsForCurrency(key, currency)  // fire-and-forget warm; populates cache for next quote
-    return []
-  }
-  return fetchV4PoolsForCurrency(key, currency)
-}
 
 function setLimitedCache(cache, key, value) {
   if (cache.size >= MAX_CACHE_ENTRIES) {

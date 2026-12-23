@@ -49,7 +49,6 @@ import {
   v4PoolSet,
 } from './quoteConfig'
 import {
-  discoverV4PoolsForCurrency,
   getDecimals,
   poolExists,
   queryPool,
@@ -688,40 +687,24 @@ async function findV4Routes(tokenIn, tokenOut, amountRaw, probeAmountRaw = amoun
     })
     poolSource = 'feed'
   } else {
-    // Cold start (feed not built yet): the guess ladder + event discovery, as before.
+    // Cold start (no feed yet): the guess ladder.
     // Fast scan skips exotic-tier GUESSES that never proved alive — its job is a quick first
     // price from the pools that usually hold liquidity.
     const basePools = options.fast
       ? v4PoolSet().filter(pool => !pool.exotic || v4PoolKnownLive(pool))
       : v4PoolSet()
-    // Event-log discovery (getLogs) is the slowest, heaviest step. Fast scan uses it in
-    // BACKGROUND mode (cached/non-blocking); hub↔hub pairs skip it (the base pools cover their
-    // standard tiers, and the getLogs burst would drown the critical direct quotes).
-    let discoveredPools = []
-    if (!bothHubs) {
-      const endpoints = [...new Set([
-        tokenIn.address === 'ETH' ? ETH_ADDRESS : tokenIn.address.toLowerCase(),
-        tokenOut.address === 'ETH' ? ETH_ADDRESS : tokenOut.address.toLowerCase(),
-      ])]
-      try {
-        const lists = await Promise.all(endpoints.map(currency =>
-          discoverV4PoolsForCurrency(currency, { background: options.fast })
-        ))
-        discoveredPools = lists.flat()
-      } catch { /* degrade to base + guessed */ }
-    }
     const seenPoolKeys = new Set()
-    const guessedAndDiscovered = []
-    for (const pool of [...basePools, ...dynamicV4PoolsFor(tokenIn, tokenOut, basePools), ...discoveredPools]) {
+    const guessed = []
+    for (const pool of [...basePools, ...dynamicV4PoolsFor(tokenIn, tokenOut, basePools)]) {
       const poolKey = v4PoolKey(pool)
       if (seenPoolKeys.has(poolKey)) continue
       seenPoolKeys.add(poolKey)
-      guessedAndDiscovered.push(pool)
+      guessed.push(pool)
     }
-    pools = withFeedV4Pools(guessedAndDiscovered, feedPairs, {
+    pools = withFeedV4Pools(guessed, feedPairs, {
       include: options.fast ? v4PoolKnownLive : undefined,
     })
-    poolSource = 'guess+discovery'
+    poolSource = 'guess'
   }
   // Make every pool (incl. event-discovered `evt_…`) findable by id for later re-quoting.
   registerV4Pools(pools)

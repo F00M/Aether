@@ -19,7 +19,8 @@
 
 
 import { v4PoolId } from './poolReads'
-import { client, discoverV4PoolsForCurrency } from './quoteProviders'
+import { feedV4PoolsBetween, poolFeedSnapshot } from './poolFeed'
+import { client } from './quoteProviders'
 import { poolAbi, v2FactoryAbi, v2PairAbi } from './quoteAbis'
 import { ETH_ADDRESS, FEE_TIERS, POOL_FACTORY, V2_FACTORY, V4_POOLS, WETH } from './quoteConfig'
 
@@ -242,28 +243,20 @@ async function fetchStates(pools) {
 /* -------------------------------------------------------------- estimate */
 
 /**
- * V4 pools touching either side.
- *
- * Two sources, because the engine uses both: the curated V4_POOLS list in
- * quoteConfig (which is what the main pairs actually route through — the
- * Initialize-event cache stays cold for them), plus event discovery for
- * anything long-tail. `background: true` keeps the latter from ever blocking:
- * a cold cache returns [] and warms itself for the next quote.
+ * V4 pools between the two sides: the curated V4_POOLS and every one the pool feed knows. ETH and
+ * WETH are different V4 currencies and either can stand for the other here.
  */
-async function collectV4Pools(tokenIn, tokenOut) {
-  const currencies = [tokenIn, tokenOut]
-    .map(t => (t.address === 'ETH' ? ETH_ADDRESS : t.address))
-    .filter(a => a.toLowerCase() !== ETH_ADDRESS)
-
-  const discovered = await Promise.all(
-    [...new Set(currencies)].map(c =>
-      discoverV4PoolsForCurrency(c, { background: true }).catch(() => []),
-    ),
-  )
+function collectV4Pools(tokenIn, tokenOut) {
+  const currencies = token => {
+    const address = token.address === 'ETH' ? ETH_ADDRESS : token.address.toLowerCase()
+    return address === ETH_ADDRESS || address === WETH.toLowerCase() ? [ETH_ADDRESS, WETH] : [address]
+  }
+  const feed = poolFeedSnapshot()
+  const listed = currencies(tokenIn).flatMap(a => currencies(tokenOut).flatMap(b => feedV4PoolsBetween(feed, a, b)))
 
   const seen = new Set()
   const out = []
-  for (const pool of [...V4_POOLS, ...discovered.flat()]) {
+  for (const pool of [...V4_POOLS, ...listed]) {
     if (!pool?.currency0 || !pool?.currency1) continue
     const id = `${pool.currency0.toLowerCase()}-${pool.currency1.toLowerCase()}-${pool.fee}-${pool.tickSpacing}`
     if (seen.has(id)) continue
@@ -286,10 +279,8 @@ export async function localEstimate({ tokenIn, tokenOut, amountIn, raw = false }
   const outAddr = asErc20(tokenOut).toLowerCase()
   if (inAddr === outAddr) return null
 
-  const [direct, v4Pools] = await Promise.all([
-    findDirectPools(tokenIn, tokenOut),
-    collectV4Pools(tokenIn, tokenOut),
-  ])
+  const direct = await findDirectPools(tokenIn, tokenOut)
+  const v4Pools = collectV4Pools(tokenIn, tokenOut)
 
   const candidates = direct.map(p => ({
     ...p,

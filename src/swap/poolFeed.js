@@ -6,17 +6,16 @@
 // meant transit ranking never knew whether a USDC neighbour could actually reach ETH, and a V4 pool
 // with an unusual fee (86%, 11%, 0.9%…) was only visible when its OTHER token happened to be an
 // endpoint. Measured live: the ETH/zkLTC 86% pool that paid 16,361 USDC for 0.001 WETH was
-// invisible to WETH→USDC for exactly these reasons. One UNFILTERED creation scan answers both: it
-// is ~3k pools per protocol over 1.2M blocks, fetched in a handful of windowed getLogs, then kept
-// current with one getLogs per protocol per refresh.
+// invisible to WETH→USDC for exactly these reasons. One UNFILTERED list answers both: the
+// server hands it over whole, and it is then kept current with one getLogs per protocol per refresh.
 //
 // Same contract as poolIndex: the feed only NOMINATES pools and corridors. Every price still comes
-// from the quoter / execute() simulation, so a stale or partial feed can hide a route but never
-// invent one.
+// from the quoter / execute() simulation, so a stale feed can hide a route but never
+// invent one. An empty or partial one hides nearly all of them, so it is never handed out.
 import { ETH_ADDRESS, POOL_FACTORY, POOL_MANAGER, V2_FACTORY, WETH } from './quoteConfig'
 import { fetchRawLogs, getLatestBlockNumber } from './quoteProviders'
 import {
-  FEED_LOOKBACK, TOPIC_V2_PAIR_CREATED, TOPIC_V3_POOL_CREATED, TOPIC_V4_INITIALIZE, V4_DEPLOY_BLOCK,
+  TOPIC_V2_PAIR_CREATED, TOPIC_V3_POOL_CREATED, TOPIC_V4_INITIALIZE,
   decodeStored, emptyRaw, encodeStored, mergeRows, rowKey, v2Row, v3Row, v4Row,
 } from './poolFeedRows'
 import { fetchServerFeed } from './poolSnapshot'
@@ -31,13 +30,17 @@ const FEED_SUSPECT_LOGS = 5_000
 const FEED_MIN_WINDOW = 10_000n
 // Sepolia makes a block every ~12s; refreshing faster only re-asks for blocks that don't exist.
 const FEED_REFRESH_MS = 15_000
+// With no list at all there is nothing to search, so the server is asked again sooner than that.
+const FEED_RETRY_MS = 3_000
 // How far (in blocks, ~1h) the stored copy may trail the in-memory one before it is rewritten when
 // no pool was added in between.
 const FEED_PERSIST_GAP = 300
 // A stored copy further behind than this (~17h) is not caught up block by block: many endpoints
-// only serve narrow log ranges, so a long gap — or no copy at all, five million blocks of V4 —
-// could take minutes or never finish. The server's copy (src/app/api/pool-snapshot/feed) is
-// taken instead and only the last few blocks are read here.
+// only serve narrow log ranges, so a long gap could take minutes or never finish. The server's copy
+// (src/app/api/pool-snapshot/feed) is taken instead and only the last few blocks are read here. A
+// browser with no copy at all waits for the server's: reading five million blocks itself took 3,200
+// calls that nearly every endpoint refused, and the empty list it was left with priced 10 USDC at
+// 0.0002 ETH instead of 0.0079.
 const SERVER_FEED_GAP = 5_000n
 // "Recent" = created inside roughly the last week. Fresh pools are where Sepolia mispricing lives
 // (nobody has arbitraged them yet), so transit ranking reserves room for them.
@@ -207,7 +210,7 @@ function seenRows() {
 
 /**
  * Adds the pools these logs announce that the feed doesn't have yet; resolves to how many were new.
- * A first visit reads ~17k logs at once, so it pauses between slices like the index build does.
+ * A long gap can bring thousands of logs, so it pauses between slices like the index build does.
  */
 async function mergeLogs({ v4Logs, v3Logs, v2Logs }) {
   const known = seenRows()
@@ -277,26 +280,34 @@ async function refreshFeed() {
   // New rows are merged into the same arrays the index is being built from: let it finish first.
   if (indexing) await indexing
   const startedAt = Date.now()
+  const first = raw.to === 0
+  if (first) {
+    askedForOld = true
+    await adoptServerFeed()
+    if (raw.to === 0) {
+      lastRefreshAt = Date.now() - FEED_REFRESH_MS + FEED_RETRY_MS
+      return null
+    }
+  }
   const latest = await getLatestBlockNumber()
   if (latest === 0n) return snapshot
-  // A copy without the older V2/V3 pools (stored before the server listed them, or scanned here
-  // when it could not answer) takes the server's too, asked for once per page.
+  // A copy without the older V2/V3 pools (stored before the server listed them) takes the server's
+  // too, asked for once per page.
   const missingOld = !raw.full && !askedForOld
-  if (missingOld || latest - BigInt(raw.to) > SERVER_FEED_GAP) {
+  if (!first && (missingOld || latest - BigInt(raw.to) > SERVER_FEED_GAP)) {
     askedForOld = true
     await adoptServerFeed()
   }
-  const recentFloor = latest > FEED_LOOKBACK ? latest - FEED_LOOKBACK : 0n
-  const fromBlock = raw.to > 0 ? BigInt(raw.to) + 1n : null
-  if (fromBlock !== null && fromBlock > latest) {
+  const fromBlock = BigInt(raw.to) + 1n
+  if (fromBlock > latest) {
     caughtUpAt = startedAt
     return snapshot
   }
 
   const [v4, v3, v2] = await Promise.all([
-    scanRange(POOL_MANAGER, TOPIC_V4_INITIALIZE, fromBlock ?? V4_DEPLOY_BLOCK, latest),
-    scanRange(POOL_FACTORY, TOPIC_V3_POOL_CREATED, fromBlock ?? recentFloor, latest),
-    scanRange(V2_FACTORY, TOPIC_V2_PAIR_CREATED, fromBlock ?? recentFloor, latest),
+    scanRange(POOL_MANAGER, TOPIC_V4_INITIALIZE, fromBlock, latest),
+    scanRange(POOL_FACTORY, TOPIC_V3_POOL_CREATED, fromBlock, latest),
+    scanRange(V2_FACTORY, TOPIC_V2_PAIR_CREATED, fromBlock, latest),
   ])
 
   // Partial logs are still merged (dedupe makes a later re-scan of the same range harmless), but
@@ -327,7 +338,7 @@ async function refreshFeed() {
 
   if (globalThis.__AETHER_DEBUG) {
     console.log(`[dbg] pool feed: ${v4.logs.length} v4 / ${v3.logs.length} v3 / ${v2.logs.length} v2 logs, +${added} pools`,
-      `from ${fromBlock ?? 'genesis'} → ${latest}`, complete ? 'complete' : 'PARTIAL', snapshot.counts)
+      `from ${fromBlock} → ${latest}`, complete ? 'complete' : 'PARTIAL', snapshot.counts)
   }
   return snapshot
 }
