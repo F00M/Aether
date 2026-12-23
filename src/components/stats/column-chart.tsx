@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 export type ColumnDatum = {
   key: string | number;
@@ -17,8 +17,10 @@ const PLOT_HEIGHT = 176;
 // Room above the tallest column for its cap label.
 const HEADROOM = 18;
 const MAX_TICK_LABELS = 5;
-// Room one date label needs on the axis ("Dec 16" plus a gap), so a phone shows fewer of them.
-const LABEL_ROOM_PX = 64;
+// From the middle of one date label ("Dec 16") to the end of the axis: half of that label, a gap,
+// and the whole of the first or last label, which are drawn inwards from the edge. Two labels in
+// the middle need less, so this is the only distance to keep.
+const LABEL_ROOM_PX = 76;
 
 /** Next 1/2/5 × 10ⁿ at or above the value, so the axis tops out on a clean number. */
 function niceCeiling(value: number): number {
@@ -57,18 +59,21 @@ export function ColumnChart({
 
   const axisRef = useRef<HTMLDivElement>(null);
   const [axisWidth, setAxisWidth] = useState(0);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const axis = axisRef.current;
     if (!axis) return;
+    setAxisWidth(axis.clientWidth);
     const observer = new ResizeObserver(() => setAxisWidth(axis.clientWidth));
     observer.observe(axis);
     return () => observer.disconnect();
   }, []);
-  const fits = axisWidth ? Math.max(2, Math.floor(axisWidth / LABEL_ROOM_PX)) : MAX_TICK_LABELS;
-  const step = Math.max(1, Math.ceil(data.length / Math.min(MAX_TICK_LABELS, fits)));
+  const slot = axisWidth / data.length;
   const lastIndex = data.length - 1;
-  // Every `step`-th column is labelled, plus the last one — unless that lands on top of its neighbour.
-  const labelled = (index: number) => index === lastIndex || (index % step === 0 && lastIndex - index >= step);
+  // How many columns a label keeps clear of the axis' ends, counted from the middle of its own.
+  const clear = slot ? LABEL_ROOM_PX / slot - 0.5 : lastIndex;
+  const step = Math.max(1, Math.ceil(data.length / MAX_TICK_LABELS), Math.ceil(clear));
+  // The first and the last column are named, and every `step`-th between them that has the room.
+  const labelled = (index: number) => index === 0 || index === lastIndex || (index % step === 0 && lastIndex - index >= clear);
 
   const shown = active != null ? data[active] : null;
   const share = (index: number) => ((index + 0.5) / data.length) * 100;
@@ -150,7 +155,7 @@ export function ColumnChart({
         </div>
       </div>
 
-      <div ref={axisRef} className="mt-1.5 flex pl-11" aria-hidden="true">
+      <div ref={axisRef} className="ml-11 mt-1.5 flex" aria-hidden="true">
         {data.map((datum, index) => (
           <span
             key={datum.key}
@@ -171,7 +176,7 @@ export function ColumnTable({ data, columns }: { data: ColumnDatum[]; columns: [
   return (
     <div className="overflow-y-auto" style={{ maxHeight: PLOT_HEIGHT + 18 }}>
       <table className="w-full text-[13px]">
-        <thead className="sticky top-0 bg-surface text-left text-[12px] font-medium uppercase tracking-[0.06em] text-ink-3">
+        <thead className="sticky top-0 bg-surface text-left text-[12px] font-medium text-ink-2">
           <tr>
             <th scope="col" className="py-1.5 font-medium">
               {columns[0]}

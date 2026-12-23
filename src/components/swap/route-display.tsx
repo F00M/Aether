@@ -340,7 +340,7 @@ function RouteFlow({
               <span
                 key={node.key}
                 aria-hidden="true"
-                className="pointer-events-none absolute flex -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-surface"
+                className="pointer-events-none absolute flex -translate-x-1/2 -translate-y-1/2 rounded-full bg-surface ring-2 ring-surface"
                 style={{ left: node.x + BAR_PX / 2, top: node.y + node.h / 2 }}
               >
                 <TokenIcon token={node.token} size="xs" />

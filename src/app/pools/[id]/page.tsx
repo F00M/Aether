@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 
+import { Page } from "@/components/page";
 import { PoolView } from "@/components/pools/pool-view";
 
 export const metadata: Metadata = {
@@ -14,8 +15,8 @@ export default async function PoolPage({ params }: { params: Promise<{ id: strin
   if (!/^0x([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(id)) notFound();
 
   return (
-    <div className="mx-auto max-w-[1240px] px-5 py-6 lg:px-8 lg:py-10">
+    <Page>
       <PoolView id={id as `0x${string}`} />
-    </div>
+    </Page>
   );
 }

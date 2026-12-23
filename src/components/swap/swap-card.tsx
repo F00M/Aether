@@ -17,6 +17,7 @@ import {
 import { ExecutionSteps, type ExecStep } from "@/components/swap/execution-steps";
 import { RoutesPanel } from "@/components/swap/routes-panel";
 import { TokenSelector } from "@/components/swap/token-selector";
+import { PageTitle } from "@/components/page";
 import { notify } from "@/components/ui/toaster";
 import { TokenIcon } from "@/components/ui/token-icon";
 import { TOKENS } from "@/config/tokens";
@@ -41,7 +42,7 @@ import {
   classifyFailingRoutes,
 } from "@/swap/aetherBuilder";
 import { sanitizeAmount } from "@/lib/amount-input";
-import { formatAmount } from "@/lib/format";
+import { formatAmount, formatFee } from "@/lib/format";
 import { autoVenue, type VenueExtraTxs } from "@/lib/venue";
 import { RefreshButton } from "@/components/ui/refresh-button";
 import { fetchLifiQuote, LIFI_DIAMOND } from "@/swap/lifi";
@@ -1173,11 +1174,10 @@ export function SwapCard() {
   };
 
   const balanceLabel = useMemo(() => {
-    if (!address) return "0";
     if (balanceFormatted === null) return "…";
     const val = parseFloat(balanceFormatted);
     return Number.isNaN(val) ? "0" : formatAmount(val);
-  }, [balanceFormatted, address]);
+  }, [balanceFormatted]);
 
   const approvalLabel = useMemo(() => {
     if (isETH || isWrapMode) return null;
@@ -1295,9 +1295,12 @@ export function SwapCard() {
     const bps = quote?.aetherFeeBps ?? 0;
     if (!quote || !bps || isWrapMode || lifiActive || apiWins) return null;
     // The total on screen is already net (gross − gross × bps / 10000), so this recovers the fee.
-    const taken = (BigInt(quote.totalAmountOut) * BigInt(bps)) / BigInt(10000 - bps);
+    // A discount can leave part of a basis point, hence the finer unit.
+    const share = BigInt(Math.round(bps * 10000));
+    const taken = (BigInt(quote.totalAmountOut) * share) / (100_000_000n - share);
+    const discount = quote.aetherFeeDiscountBps ?? 0;
     return {
-      percent: (bps / 100).toFixed(2),
+      label: discount ? `Fee (${formatFee(bps)}, ${discount / 100}% off)` : `Fee (${formatFee(bps)})`,
       amount: formatAmount(Number(formatUnits(taken, tokenOut.decimals))),
     };
   }, [quote, isWrapMode, lifiActive, apiWins, tokenOut.decimals]);
@@ -1335,317 +1338,320 @@ export function SwapCard() {
       : `1 ${tokenIn.symbol} = ${formatAmount(activeOut.rate)} ${tokenOut.symbol}`;
 
   return (
-    <div className="mx-auto grid w-full min-w-0 max-w-[480px] grid-cols-1 items-start gap-5 lg:max-w-none lg:grid-cols-[minmax(0,460px)_minmax(0,1fr)]">
-      <section className="min-w-0 rounded-card border border-line bg-surface p-4 shadow-card">
-        <header className="mb-3 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <h2 className="text-[15px] font-semibold tracking-tight">{title}</h2>
-            <RefreshButton
-              busy={refreshing || quotePending}
-              disabled={!canRefresh}
-              label="Refresh price and balance"
-              onClick={() => void handleRefresh()}
-            />
-          </div>
-          {wrongNetwork ? (
-            <span className="rounded-md border border-neg/25 bg-neg/8 px-2 py-1 text-[12px] font-medium text-neg">
-              Wrong network
-            </span>
-          ) : null}
-        </header>
+    // One column is centred, as on other DEXs; beside the routes the card starts at the page's own edge.
+    <div className="mx-auto w-full min-w-0 max-w-[480px] lg:max-w-none">
+      <PageTitle title={title}>
+        <RefreshButton
+          busy={refreshing || quotePending}
+          disabled={!canRefresh}
+          label="Refresh price and balance"
+          onClick={() => void handleRefresh()}
+        />
+        {wrongNetwork ? (
+          <span className="ml-auto rounded-md border border-neg/25 bg-neg/8 px-2 py-1 text-[12px] font-medium text-neg">
+            Wrong network
+          </span>
+        ) : null}
+      </PageTitle>
 
-        {/* From */}
-        <div className="rounded-field border border-line bg-inset px-4 pb-3.5 pt-3 focus-within:border-accent/60">
-          <div className="flex items-center justify-between gap-2">
-            <label htmlFor="amount-in" className="text-[13px] font-medium text-ink-2">
-              From
-            </label>
-            <div className="flex items-center gap-2">
-              {approvalLabel && !isETH ? (
-                <span className="nums text-[12px] font-medium text-accent">{approvalLabel}</span>
-              ) : null}
-              <button
-                type="button"
-                onClick={() => fillBalanceShare(100)}
-                // The padding is tap area only; the negative margin keeps the row's height.
-                className="nums -my-2.5 whitespace-nowrap py-2.5 text-[13px] text-ink-2 transition-colors hover:text-accent"
-              >
-                Balance: {balanceLabel}
-                {/* On a phone a long balance and its symbol broke the row in two; the token is named below it. */}
-                {address && balanceFormatted !== null ? <span className="max-sm:hidden"> {tokenIn.symbol}</span> : null}
-              </button>
+      <div className="grid grid-cols-1 items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,460px)_minmax(0,1fr)]">
+        <section className="min-w-0 rounded-card border border-line bg-surface p-4 shadow-card">
+          {/* From */}
+          <div className="rounded-field border border-line bg-inset px-4 pb-3.5 pt-3 focus-within:border-accent/60">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="amount-in" className="text-[13px] font-medium text-ink-2">
+                From
+              </label>
+              <div className="flex items-center gap-2">
+                {approvalLabel && !isETH ? (
+                  <span className="nums text-[12px] font-medium text-accent">{approvalLabel}</span>
+                ) : null}
+                {/* No wallet has no balance to state; "0" would be a claim about one. */}
+                {address || isReconnecting ? (
+                  <button
+                    type="button"
+                    onClick={() => fillBalanceShare(100)}
+                    // The padding is tap area only; the negative margin keeps the row's height.
+                    className="nums -my-2.5 whitespace-nowrap py-2.5 text-[13px] text-ink-2 transition-colors hover:text-accent"
+                  >
+                    Balance: {balanceLabel}
+                    {/* On a phone a long balance and its symbol broke the row in two; the token is named below it. */}
+                    {balanceFormatted !== null ? <span className="max-sm:hidden"> {tokenIn.symbol}</span> : null}
+                  </button>
+                ) : null}
+              </div>
             </div>
-          </div>
 
-          {/* The amount shrinks its font to fit. The row keeps the height of the largest size, so the
-              box around it doesn't shrink with it. */}
-          <div className="mt-1 flex h-[45px] items-center gap-3">
-            <input
-              id="amount-in"
-              value={amountIn}
-              onChange={(e) => {
-                const next = sanitizeAmount(e.target.value);
-                if (next !== null) setAmountIn(next);
-              }}
-              placeholder="0.0"
-              inputMode="decimal"
-              autoComplete="off"
-              ref={amountInRef}
-              style={{ fontSize: amountFontSize }}
-              // The field's box already shows focus; a ring around the digits as well was one too many.
-              className="amount-input min-w-0 flex-1 bg-transparent outline-none placeholder:text-ink-3 focus-visible:outline-none"
-            />
-            <TokenButton token={tokenIn} onClick={() => setSelectorFor("in")} />
-          </div>
-
-          {/* Present whenever a wallet is connected, disabled until there is something to spend:
-              the row arriving with the balance used to push everything below it down. It is also
-              there while the last wallet reconnects after a page load: arriving with the address
-              a moment after the page, it moved everything below 40px. */}
-          {address || isReconnecting ? (
-            <div className="mt-2 flex items-center gap-2" role="group" aria-label="Use a share of the balance">
-              {BALANCE_SHARES.map((share) => (
-                <button
-                  key={share}
-                  type="button"
-                  disabled={!spendable}
-                  onClick={() => fillBalanceShare(share)}
-                  title={
-                    isETH
-                      ? `${share === 100 ? "All" : `${share}%`} of the balance, after keeping ${formatUnits(ETH_GAS_RESERVE, 18)} ETH for gas`
-                      : undefined
-                  }
-                  className="h-8 min-w-12 rounded-lg border border-line bg-surface px-3 text-[13px] font-medium text-ink-2 transition-colors hover:border-line-2 hover:text-ink disabled:cursor-not-allowed disabled:text-ink-3 disabled:hover:border-line disabled:hover:text-ink-3"
-                >
-                  {share === 100 ? "Max" : `${share}%`}
-                </button>
-              ))}
-            </div>
-          ) : null}
-        </div>
-
-        {/* Flip */}
-        <div className="relative z-10 -my-2.5 flex justify-center">
-          <button
-            type="button"
-            onClick={handleFlip}
-            aria-label="Switch tokens"
-            className="group flex size-9 items-center justify-center rounded-xl border border-line bg-surface text-ink-2 shadow-sm transition-colors hover:border-line-2 hover:text-ink"
-          >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 16 16"
-              fill="none"
-              aria-hidden="true"
-              className="transition-transform duration-200 group-hover:rotate-180"
-            >
-              <path
-                d="M8 2v12M5 10l3 3 3-3M5 6l3-3 3 3"
-                stroke="currentColor"
-                strokeWidth="1.6"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+            {/* The amount shrinks its font to fit. The row keeps the height of the largest size, so the
+                box around it doesn't shrink with it. */}
+            <div className="mt-1 flex h-[45px] items-center gap-3">
+              <input
+                id="amount-in"
+                value={amountIn}
+                onChange={(e) => {
+                  const next = sanitizeAmount(e.target.value);
+                  if (next !== null) setAmountIn(next);
+                }}
+                placeholder="0.0"
+                inputMode="decimal"
+                autoComplete="off"
+                ref={amountInRef}
+                style={{ fontSize: amountFontSize }}
+                // The field's box already shows focus; a ring around the digits as well was one too many.
+                className="amount-input min-w-0 flex-1 bg-transparent outline-none placeholder:text-ink-3 focus-visible:outline-none"
               />
-            </svg>
-          </button>
-        </div>
+              <TokenButton token={tokenIn} onClick={() => setSelectorFor("in")} />
+            </div>
 
-        {/* To */}
-        <div className="rounded-field border border-line bg-inset px-4 pb-3.5 pt-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[13px] font-medium text-ink-2">To</span>
-            {isWrapMode || !quote || quoteForOtherAmount ? null : quote.provisional ? (
-              <span className="text-[13px] text-ink-2">Estimate</span>
-            ) : refining && !pinnedVenue ? (
-              <span className="text-[13px] text-ink-2">Searching more routes…</span>
-            ) : activeOut?.via ? (
-              <span className="text-[13px] text-ink-2">via {activeOut.via}</span>
+            {/* Present whenever a wallet is connected, disabled until there is something to spend:
+                the row arriving with the balance used to push everything below it down. It is also
+                there while the last wallet reconnects after a page load: arriving with the address
+                a moment after the page, it moved everything below 40px. */}
+            {address || isReconnecting ? (
+              <div className="mt-2 flex items-center gap-2" role="group" aria-label="Use a share of the balance">
+                {BALANCE_SHARES.map((share) => (
+                  <button
+                    key={share}
+                    type="button"
+                    disabled={!spendable}
+                    onClick={() => fillBalanceShare(share)}
+                    title={
+                      isETH
+                        ? `${share === 100 ? "All" : `${share}%`} of the balance, after keeping ${formatUnits(ETH_GAS_RESERVE, 18)} ETH for gas`
+                        : undefined
+                    }
+                    className="h-8 min-w-12 rounded-lg border border-line bg-surface px-3 text-[13px] font-medium text-ink-2 transition-colors hover:border-line-2 hover:text-ink disabled:cursor-not-allowed disabled:text-ink-3 disabled:hover:border-line disabled:hover:text-ink-3"
+                  >
+                    {share === 100 ? "Max" : `${share}%`}
+                  </button>
+                ))}
+              </div>
             ) : null}
           </div>
 
-          <div className="mt-1 flex h-[45px] items-center gap-3">
-            <span
-              ref={amountOutRef}
-              style={{ fontSize: amountFontSize }}
-              className={`amount-input min-w-0 flex-1 truncate transition-colors ${
-                quote?.provisional ? "text-ink-3" : ""
-              }`}
+          {/* Flip */}
+          <div className="relative z-10 -my-2.5 flex justify-center">
+            <button
+              type="button"
+              onClick={handleFlip}
+              aria-label="Switch tokens"
+              className="group flex size-9 items-center justify-center rounded-xl border border-line bg-surface text-ink-2 shadow-sm transition-colors hover:border-line-2 hover:text-ink"
             >
-              {outPending ? (
-                <span className="skeleton skeleton-text align-middle" />
-              ) : (
-                amountOutText
-              )}
-            </span>
-            <TokenButton token={tokenOut} onClick={() => setSelectorFor("out")} />
-          </div>
-        </div>
-
-        {/* Details */}
-        <div className="mt-3 rounded-field border border-line bg-surface px-3.5 py-3">
-          {!isWrapMode ? (
-            <div className="mb-2.5 flex items-center justify-between">
-              <span className="text-[13px] text-ink-2">Slippage</span>
-              <span
-                title={`The swap fails rather than pay less than the minimum shown, ${activeSlippage}% below the quote`}
-                className="flex items-center gap-1.5 text-[13px] font-medium text-accent"
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+                className="transition-transform duration-200 group-hover:rotate-180"
               >
-                <span className="size-1.5 rounded-full bg-accent" />
-                Auto
-              </span>
-            </div>
-          ) : null}
+                <path
+                  d="M8 2v12M5 10l3 3 3-3M5 6l3-3 3 3"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          </div>
 
-          {/* The rows are the same before, during and after a quote — only their values change.
-              They used to appear with the quote, and the Swap button jumped 69px each time. */}
-          <dl className="space-y-1.5 text-[13px]">
-            <div className={DETAIL_ROW}>
-              <dt className="shrink-0 text-ink-2">Rate</dt>
-              <dd className="min-w-0">
-                {quote && activeOut && !quoteForOtherAmount ? (
-                  <button
-                    type="button"
-                    onClick={() => setRateTapped((value) => !value)}
-                    title="Show the rate the other way round"
-                    // The tap area reaches past the text through ::after. Padding with a negative
-                    // margin made the row's box 16px taller whenever a rate replaced the dash.
-                    className="nums relative block max-w-full text-right after:absolute after:inset-x-0 after:-inset-y-2 after:content-[''] hover:text-accent"
-                  >
-                    <span className="block truncate">{rateText}</span>
-                  </button>
-                ) : (
-                  pendingValue
-                )}
-              </dd>
+          {/* To */}
+          <div className="rounded-field border border-line bg-inset px-4 pb-3.5 pt-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[13px] font-medium text-ink-2">To</span>
+              {isWrapMode || !quote || quoteForOtherAmount ? null : quote.provisional ? (
+                <span className="text-[13px] text-ink-2">Estimate</span>
+              ) : refining && !pinnedVenue ? (
+                <span className="text-[13px] text-ink-2">Searching more routes…</span>
+              ) : activeOut?.via ? (
+                <span className="text-[13px] text-ink-2">via {activeOut.via}</span>
+              ) : null}
             </div>
-            <div className={DETAIL_ROW}>
-              <dt className="shrink-0 text-ink-2">
-                {isWrapMode ? (
-                  "You receive"
+
+            <div className="mt-1 flex h-[45px] items-center gap-3">
+              <span
+                ref={amountOutRef}
+                style={{ fontSize: amountFontSize }}
+                className={`amount-input min-w-0 flex-1 truncate transition-colors ${
+                  quote?.provisional ? "text-ink-3" : ""
+                }`}
+              >
+                {outPending ? (
+                  <span className="skeleton skeleton-text align-middle" />
                 ) : (
-                  <>
-                    Min received
-                  </>
+                  amountOutText
                 )}
-              </dt>
-              <dd className="nums min-w-0 truncate text-right">
-                {quote && activeOut && !quoteForOtherAmount ? `${formatAmount(activeOut.min, { roundDown: true })} ${tokenOut.symbol}` : pendingValue}
-              </dd>
+              </span>
+              <TokenButton token={tokenOut} onClick={() => setSelectorFor("out")} />
             </div>
-            {isWrapMode ? null : (
+          </div>
+
+          {/* Details */}
+          <div className="mt-3 rounded-field border border-line bg-surface px-3.5 py-3">
+            {!isWrapMode ? (
+              <div className="mb-2.5 flex items-center justify-between">
+                <span className="text-[13px] text-ink-2">Slippage</span>
+                <span
+                  title={`The swap fails rather than pay less than the minimum shown, ${activeSlippage}% below the quote`}
+                  className="flex items-center gap-1.5 text-[13px] font-medium text-accent"
+                >
+                  <span className="size-1.5 rounded-full bg-accent" />
+                  Auto
+                </span>
+              </div>
+            ) : null}
+
+            {/* The rows are the same before, during and after a quote — only their values change.
+                They used to appear with the quote, and the Swap button jumped 69px each time. */}
+            <dl className="space-y-1.5 text-[13px]">
+              <div className={DETAIL_ROW}>
+                <dt className="shrink-0 text-ink-2">Rate</dt>
+                <dd className="min-w-0">
+                  {quote && activeOut && !quoteForOtherAmount ? (
+                    <button
+                      type="button"
+                      onClick={() => setRateTapped((value) => !value)}
+                      title="Show the rate the other way round"
+                      // The tap area reaches past the text through ::after. Padding with a negative
+                      // margin made the row's box 16px taller whenever a rate replaced the dash.
+                      className="nums relative block max-w-full text-right after:absolute after:inset-x-0 after:-inset-y-2 after:content-[''] hover:text-accent"
+                    >
+                      <span className="block truncate">{rateText}</span>
+                    </button>
+                  ) : (
+                    pendingValue
+                  )}
+                </dd>
+              </div>
               <div className={DETAIL_ROW}>
                 <dt className="shrink-0 text-ink-2">
-                  {lifiActive && lifiQuote ? `Fee (${(lifiQuote.feePct * 100).toFixed(2)}%)` : aetherFee ? `Fee (${aetherFee.percent}%)` : "Fee"}
+                  {isWrapMode ? (
+                    "You receive"
+                  ) : (
+                    <>
+                      Min received
+                    </>
+                  )}
                 </dt>
-                {!quote || quote.provisional || quoteForOtherAmount ? (
-                  <dd className="nums text-right text-ink-2">{pendingValue}</dd>
-                ) : lifiActive && lifiQuote ? (
-                  <dd className="nums min-w-0 truncate text-right text-ink-2">
-                    {formatAmount((activeOut?.out ?? 0) * (lifiQuote.feePct / (1 - lifiQuote.feePct)))} {tokenOut.symbol}
-                  </dd>
-                ) : aetherFee ? (
-                  <dd
-                    title="Taken from the output. The amount above is what you receive."
-                    className="nums min-w-0 truncate text-right text-ink-2"
-                  >
-                    {aetherFee.amount} {tokenOut.symbol}
+                <dd className="nums min-w-0 truncate text-right">
+                  {quote && activeOut && !quoteForOtherAmount ? `${formatAmount(activeOut.min, { roundDown: true })} ${tokenOut.symbol}` : pendingValue}
+                </dd>
+              </div>
+              {isWrapMode ? null : (
+                <div className={DETAIL_ROW}>
+                  <dt className="shrink-0 text-ink-2">
+                    {lifiActive && lifiQuote ? `Fee (${(lifiQuote.feePct * 100).toFixed(2)}%)` : aetherFee ? aetherFee.label : "Fee"}
+                  </dt>
+                  {!quote || quote.provisional || quoteForOtherAmount ? (
+                    <dd className="nums text-right text-ink-2">{pendingValue}</dd>
+                  ) : lifiActive && lifiQuote ? (
+                    <dd className="nums min-w-0 truncate text-right text-ink-2">
+                      {formatAmount((activeOut?.out ?? 0) * (lifiQuote.feePct / (1 - lifiQuote.feePct)))} {tokenOut.symbol}
+                    </dd>
+                  ) : aetherFee ? (
+                    <dd
+                      title="Taken from the output. The amount above is what you receive."
+                      className="nums min-w-0 truncate text-right text-ink-2"
+                    >
+                      {aetherFee.amount} {tokenOut.symbol}
+                    </dd>
+                  ) : (
+                    <dd className="min-w-0 truncate text-right text-ink-2">None</dd>
+                  )}
+                </div>
+              )}
+              {taxedEnds.map(({ symbol, kept }) => (
+                <div key={symbol} className={DETAIL_ROW} title={`${symbol} takes this from every transfer. The amounts shown already count it.`}>
+                  <dt className="shrink-0 text-ink-2">{symbol} transfer fee</dt>
+                  <dd className="nums min-w-0 truncate text-right">{kept}%</dd>
+                </div>
+              ))}
+              <div className={DETAIL_ROW}>
+                <dt className="shrink-0 text-ink-2">Price impact</dt>
+                {isWrapMode ? (
+                  <dd className="nums text-accent">0.00%</dd>
+                ) : !quote || quote.provisional || quoteForOtherAmount ? (
+                  <dd className="nums text-ink-2">{pendingValue}</dd>
+                ) : impactText ? (
+                  <dd className={`nums ${impactPct > HIGH_IMPACT_PCT ? "text-neg" : impactPct > 0.1 ? "text-warn" : "text-ink-2"}`}>
+                    {impactText}
                   </dd>
                 ) : (
-                  <dd className="min-w-0 truncate text-right text-ink-2">None</dd>
+                  <dd className="nums text-ink-2">
+                    —
+                  </dd>
                 )}
               </div>
-            )}
-            {taxedEnds.map(({ symbol, kept }) => (
-              <div key={symbol} className={DETAIL_ROW} title={`${symbol} takes this from every transfer. The amounts shown already count it.`}>
-                <dt className="shrink-0 text-ink-2">{symbol} transfer fee</dt>
-                <dd className="nums min-w-0 truncate text-right">{kept}%</dd>
-              </div>
-            ))}
-            <div className={DETAIL_ROW}>
-              <dt className="shrink-0 text-ink-2">Price impact</dt>
-              {isWrapMode ? (
-                <dd className="nums text-accent">0.00%</dd>
-              ) : !quote || quote.provisional || quoteForOtherAmount ? (
-                <dd className="nums text-ink-2">{pendingValue}</dd>
-              ) : impactText ? (
-                <dd className={`nums ${impactPct > HIGH_IMPACT_PCT ? "text-neg" : impactPct > 0.1 ? "text-warn" : "text-ink-2"}`}>
-                  {impactText}
-                </dd>
-              ) : (
-                <dd className="nums text-ink-2">
-                  —
-                </dd>
-              )}
-            </div>
-          </dl>
-        </div>
+            </dl>
+          </div>
 
-        <button
-          type="button"
-          onClick={isConnected ? handleSwapOrApprove : () => openConnectModal?.()}
-          disabled={isDisabled}
-          className={`mt-3 h-[52px] w-full rounded-field text-[15px] font-medium transition-colors ${
-            isDisabled
-              ? "cursor-not-allowed bg-inset-2 text-ink-3"
-              : "bg-ink text-on-fill hover:bg-ink/88"
-          }`}
-        >
-          {buttonLabel()}
-        </button>
+          <button
+            type="button"
+            onClick={isConnected ? handleSwapOrApprove : () => openConnectModal?.()}
+            disabled={isDisabled}
+            className={`mt-3 h-[52px] w-full rounded-field text-[15px] font-medium transition-colors ${
+              isDisabled
+                ? "cursor-not-allowed bg-inset-2 text-ink-3"
+                : "bg-ink text-on-fill hover:bg-ink/88"
+            }`}
+          >
+            {buttonLabel()}
+          </button>
 
-        {/* Warnings and notes sit under the button, as on Uniswap: they arrive with a quote or after
-            a click, and above it they pushed the button down just as it was about to be pressed. */}
-        {quoteError ? <Notice tone="neg">{quoteError}</Notice> : null}
+          {/* Warnings and notes sit under the button, as on Uniswap: they arrive with a quote or after
+              a click, and above it they pushed the button down just as it was about to be pressed. */}
+          {quoteError ? <Notice tone="neg">{quoteError}</Notice> : null}
 
-        {!isWrapMode && quote && impactPct > HIGH_IMPACT_PCT ? (
-          <Notice tone="neg">High price impact: you receive about {impactPct.toFixed(2)}% less than the current rate.</Notice>
+          {!isWrapMode && quote && impactPct > HIGH_IMPACT_PCT ? (
+            <Notice tone="neg">High price impact: you receive about {impactPct.toFixed(2)}% less than the current rate.</Notice>
+          ) : null}
+
+          {needsImpactConsent && quote ? (
+            <label className="mt-2.5 flex min-h-11 cursor-pointer items-center gap-3 rounded-field border border-neg/22 bg-neg/8 px-3.5 py-2.5 text-[13px] leading-relaxed text-neg">
+              <input
+                type="checkbox"
+                checked={impactAccepted}
+                onChange={(event) => setImpactAccepted(event.target.checked)}
+                className="size-5 shrink-0 accent-neg"
+              />
+              <span>Swap anyway, losing about {impactPct.toFixed(2)}%</span>
+            </label>
+          ) : null}
+
+          {/* While the step list is up, a failure is told inside it rather than a second time here. */}
+          {preflightError && !execSteps?.some((step) => step.status === "error") ? <Notice tone="warn">{preflightError}</Notice> : null}
+          {priceMovedNote ? <Notice tone="warn">{priceMovedNote}</Notice> : null}
+
+          {venueNote ? (
+            <p className="mt-2.5 text-[12px] leading-relaxed text-ink-2">{venueNote}</p>
+          ) : null}
+
+          <ExecutionSteps steps={execSteps} error={preflightError} />
+        </section>
+
+        {!isWrapMode ? (
+          <RoutesPanel
+            quote={quoteForOtherAmount ? null : quote}
+            tokenIn={tokenIn}
+            tokenOut={tokenOut}
+            quoteLoading={awaitingQuote || refining}
+            // "0", or less than the token can carry, gets no routes: its placeholders never filled in.
+            amountIn={Number.parseFloat(amountIn) > 0 && !amountTooSmall ? amountIn : ""}
+            activeVenue={activeVenue}
+            autoVenue={bestVenue}
+            pinnedVenue={pinnedVenue && venueOuts[pinnedVenue] !== undefined ? pinnedVenue : null}
+            executableVenues={executableVenues}
+            approvalTxs={approvalTxs}
+            failed={Boolean(quoteError) && !quote && !quoteLoading}
+            onSelectVenue={(venue) => {
+              setPinnedVenue(venue);
+              setPreflightError(null);
+              setPriceMovedNote(null);
+            }}
+          />
         ) : null}
-
-        {needsImpactConsent && quote ? (
-          <label className="mt-2.5 flex min-h-11 cursor-pointer items-center gap-3 rounded-field border border-neg/22 bg-neg/8 px-3.5 py-2.5 text-[13px] leading-relaxed text-neg">
-            <input
-              type="checkbox"
-              checked={impactAccepted}
-              onChange={(event) => setImpactAccepted(event.target.checked)}
-              className="size-5 shrink-0 accent-neg"
-            />
-            <span>Swap anyway, losing about {impactPct.toFixed(2)}%</span>
-          </label>
-        ) : null}
-
-        {/* While the step list is up, a failure is told inside it rather than a second time here. */}
-        {preflightError && !execSteps?.some((step) => step.status === "error") ? <Notice tone="warn">{preflightError}</Notice> : null}
-        {priceMovedNote ? <Notice tone="warn">{priceMovedNote}</Notice> : null}
-
-        {venueNote ? (
-          <p className="mt-2.5 text-[12px] leading-relaxed text-ink-2">{venueNote}</p>
-        ) : null}
-
-        <ExecutionSteps steps={execSteps} error={preflightError} />
-      </section>
-
-      {!isWrapMode ? (
-        <RoutesPanel
-          quote={quoteForOtherAmount ? null : quote}
-          tokenIn={tokenIn}
-          tokenOut={tokenOut}
-          quoteLoading={awaitingQuote || refining}
-          // "0", or less than the token can carry, gets no routes: its placeholders never filled in.
-          amountIn={Number.parseFloat(amountIn) > 0 && !amountTooSmall ? amountIn : ""}
-          activeVenue={activeVenue}
-          autoVenue={bestVenue}
-          pinnedVenue={pinnedVenue && venueOuts[pinnedVenue] !== undefined ? pinnedVenue : null}
-          executableVenues={executableVenues}
-          approvalTxs={approvalTxs}
-          failed={Boolean(quoteError) && !quote && !quoteLoading}
-          onSelectVenue={(venue) => {
-            setPinnedVenue(venue);
-            setPreflightError(null);
-            setPriceMovedNote(null);
-          }}
-        />
-      ) : null}
+      </div>
 
       {selectorFor ? (
         <TokenSelector

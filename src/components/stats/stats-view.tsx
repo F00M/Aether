@@ -1,16 +1,16 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { formatUnits } from "viem";
 
 import { ColumnChart, ColumnTable, type ColumnDatum } from "@/components/stats/column-chart";
 import { Segmented } from "@/components/ui/segmented";
 import { TokenIcon } from "@/components/ui/token-icon";
-import { compact, formatAmount } from "@/lib/format";
+import { compact, formatAmount, formatFigure } from "@/lib/format";
 import { statsQuery } from "@/lib/queries";
 import { loadToken } from "@/swap/activity";
-import { buildStats, type Stats } from "@/swap/stats";
+import { buildStats, type PairTotal, type Stats, type TokenTotal } from "@/swap/stats";
 import type { Token } from "@/swap/types";
 
 const RANGES = [
@@ -21,7 +21,8 @@ const RANGES = [
 type RangeId = (typeof RANGES)[number]["id"];
 
 const REFRESH_MS = 60_000;
-const TOP_PAIRS = 8;
+// Rows a table shows before "Show more".
+const TOP_ROWS = 5;
 
 const formatCount = (value: number) => value.toLocaleString("en-US");
 /** Token amounts span 18 orders of magnitude here; past a million the digits stop mattering. */
@@ -39,6 +40,8 @@ const formatDay = (ms: number, withYear = false) =>
 
 export function StatsView() {
   const [range, setRange] = useState<RangeId>("30d");
+  const [allFees, setAllFees] = useState(false);
+  const [allPairs, setAllPairs] = useState(false);
   const rangeDays = RANGES.find((entry) => entry.id === range)!.days;
 
   const history = useQuery({
@@ -53,11 +56,13 @@ export function StatsView() {
     [history.data, history.dataUpdatedAt, rangeDays],
   );
 
+  const fees = useMemo(() => (allFees ? stats?.fees : stats?.fees.slice(0, TOP_ROWS)) ?? [], [stats, allFees]);
+  const pairs = useMemo(() => (allPairs ? stats?.pairs : stats?.pairs.slice(0, TOP_ROWS)) ?? [], [stats, allPairs]);
+  // Only the tokens on screen are named: the long tail is mostly tokens off the list, each of them a read.
   const tokenAddresses = useMemo(() => {
-    if (!stats) return [];
-    const addresses = [...stats.fees.map((fee) => fee.token), ...stats.pairs.slice(0, TOP_PAIRS).flatMap((pair) => pair.tokens)];
+    const addresses = [...fees.map((fee) => fee.token), ...pairs.flatMap((pair) => pair.tokens)];
     return [...new Set(addresses.map((address) => address.toLowerCase()))].sort();
-  }, [stats]);
+  }, [fees, pairs]);
   const tokens = useQuery({
     queryKey: ["aether-stats-tokens", tokenAddresses],
     queryFn: async () => new Map((await Promise.all(tokenAddresses.map(loadToken))).map((token, index) => [tokenAddresses[index], token])),
@@ -103,9 +108,14 @@ export function StatsView() {
           ) : null}
           <Totals stats={stats} tokenOf={tokenOf} />
           <Charts stats={stats} />
-          <div className="grid gap-4 lg:grid-cols-2">
-            <FeesTable stats={stats} tokenOf={tokenOf} />
-            <PairsTable stats={stats} tokenOf={tokenOf} />
+          {/* Each at its own height: opening one table must not stretch the other. */}
+          <div className="grid items-start gap-4 lg:grid-cols-2">
+            <TableCard title="Fees collected" total={stats.fees.length} expanded={allFees} onExpand={setAllFees} empty="No protocol fee was charged in this range.">
+              <FeesTable fees={fees} tokenOf={tokenOf} />
+            </TableCard>
+            <TableCard title="Most traded pairs" total={stats.pairs.length} expanded={allPairs} onExpand={setAllPairs} empty="No swaps in this range.">
+              <PairsTable pairs={pairs} swaps={stats.swaps} tokenOf={tokenOf} />
+            </TableCard>
           </div>
           <p className="text-[13px] text-ink-2">Only swaps executed by Aether are counted.</p>
         </div>
@@ -125,12 +135,12 @@ function Totals({ stats, tokenOf }: { stats: Stats; tokenOf: (address: string) =
       <Tile label="Wallets" value={formatCount(stats.wallets)} />
       <Tile
         label="Volume"
-        value={ethVolume >= 1e6 ? compact(ethVolume) : formatAmount(ethVolume)}
+        value={formatFigure(ethVolume)}
         unit="ETH"
       />
       <Tile
         label="Fees"
-        value={leadFee ? (leadToken ? formatToken(leadFee.amount, leadToken.decimals) : "…") : "—"}
+        value={leadFee ? (leadToken ? formatFigure(Number(formatUnits(leadFee.amount, leadToken.decimals))) : "…") : "—"}
         unit={leadFee ? leadToken?.symbol : undefined}
         note={stats.fees.length > 1 ? `+${stats.fees.length - 1} more ${stats.fees.length === 2 ? "token" : "tokens"}` : undefined}
       />
@@ -242,97 +252,131 @@ function ChartCard({
   );
 }
 
-function FeesTable({ stats, tokenOf }: { stats: Stats; tokenOf: (address: string) => Token | undefined }) {
+/** A table's card: its first rows, and a button under them for the rest. */
+function TableCard({
+  title,
+  total,
+  expanded,
+  onExpand,
+  empty,
+  children,
+}: {
+  title: string;
+  /** Rows there are in all, shown or not. */
+  total: number;
+  expanded: boolean;
+  onExpand: (expanded: boolean) => void;
+  /** Said instead of the table when it has no rows. */
+  empty: string;
+  children: ReactNode;
+}) {
+  const card = useRef<HTMLElement>(null);
+  const toggle = () => {
+    onExpand(!expanded);
+    // Closing a long table from its foot would leave the page scrolled past it.
+    if (expanded) requestAnimationFrame(() => card.current?.scrollIntoView({ block: "nearest" }));
+  };
+
   return (
-    <section className="rounded-card border border-line bg-surface px-4 pb-3 pt-3.5 shadow-card sm:px-5">
-      <h2 className="text-[14px] font-medium text-ink">Fees collected</h2>
-      {stats.fees.length ? (
-        <table className="mt-3 w-full text-[13px]">
-          <thead className="text-left text-[12px] font-medium uppercase tracking-[0.06em] text-ink-3">
-            <tr>
-              <th scope="col" className="pb-1.5 font-medium">
-                Token
-              </th>
-              <th scope="col" className="pb-1.5 text-right font-medium">
-                Collected
-              </th>
-              <th scope="col" className="pb-1.5 text-right font-medium">
-                Swaps
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {stats.fees.map((fee) => {
-              const token = tokenOf(fee.token);
-              return (
-                <tr key={fee.token} className="border-t border-line">
-                  <th scope="row" className="py-2 text-left font-normal">
-                    <TokenLabel token={token} />
-                  </th>
-                  <td className="nums py-2 text-right text-ink">{token ? formatToken(fee.amount, token.decimals) : "…"}</td>
-                  <td className="nums py-2 text-right text-ink-2">{formatCount(fee.swaps)}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      ) : (
-        <p className="mt-4 pb-2 text-[13px] text-ink-2">No protocol fee was charged in this range.</p>
-      )}
+    <section ref={card} className="min-w-0 scroll-mt-20 rounded-card border border-line bg-surface px-4 pb-3 pt-3.5 shadow-card sm:px-5">
+      <h2 className="text-[14px] font-medium text-ink">{title}</h2>
+      {total ? children : <p className="mt-4 pb-2 text-[13px] text-ink-2">{empty}</p>}
+      {total > TOP_ROWS ? (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-label={`${expanded ? "Show less" : "Show more"}: ${title}`}
+          onClick={toggle}
+          className="mt-1 flex h-10 w-full items-center justify-center gap-1.5 rounded-lg text-[13px] font-medium text-ink-2 transition-colors hover:bg-inset hover:text-ink"
+        >
+          {expanded ? "Show less" : "Show more"}
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true" className={`transition-transform ${expanded ? "rotate-180" : ""}`}>
+            <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+      ) : null}
     </section>
   );
 }
 
-function PairsTable({ stats, tokenOf }: { stats: Stats; tokenOf: (address: string) => Token | undefined }) {
-  const top = stats.pairs.slice(0, TOP_PAIRS);
+const tableHead = "text-left text-[12px] font-medium text-ink-2";
+
+function FeesTable({ fees, tokenOf }: { fees: TokenTotal[]; tokenOf: (address: string) => Token | undefined }) {
   return (
-    <section className="rounded-card border border-line bg-surface px-4 pb-3 pt-3.5 shadow-card sm:px-5">
-      <h2 className="text-[14px] font-medium text-ink">Most traded pairs</h2>
-      {top.length ? (
-        // Fixed layout: the pair column takes what the other two leave and cuts a long name short,
-        // instead of every row wrapping differently on a phone.
-        <table className="mt-3 w-full table-fixed text-[13px]">
-          <thead className="text-left text-[12px] font-medium uppercase tracking-[0.06em] text-ink-3">
-            <tr>
-              <th scope="col" className="pb-1.5 font-medium">
-                Pair
+    <table className="mt-3 w-full text-[13px]">
+      <thead className={tableHead}>
+        <tr>
+          <th scope="col" className="pb-1.5 font-medium">
+            Token
+          </th>
+          <th scope="col" className="pb-1.5 text-right font-medium">
+            Collected
+          </th>
+          <th scope="col" className="pb-1.5 text-right font-medium">
+            Swaps
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {fees.map((fee) => {
+          const token = tokenOf(fee.token);
+          return (
+            <tr key={fee.token} className="border-t border-line">
+              <th scope="row" className="py-2 text-left font-normal">
+                <TokenLabel token={token} />
               </th>
-              <th scope="col" className="w-14 pb-1.5 text-right font-medium">
-                Swaps
-              </th>
-              {/* On a phone the share is its number alone; the bar comes back when there is room. */}
-              <th scope="col" className="w-16 pb-1.5 pl-4 text-right font-medium sm:w-[38%] sm:text-left">
-                Share
-              </th>
+              <td className="nums py-2 text-right text-ink">{token ? formatToken(fee.amount, token.decimals) : "…"}</td>
+              <td className="nums py-2 text-right text-ink-2">{formatCount(fee.swaps)}</td>
             </tr>
-          </thead>
-          <tbody>
-            {top.map((pair) => {
-              const share = stats.swaps ? (pair.swaps / stats.swaps) * 100 : 0;
-              return (
-                <tr key={pair.tokens.join("/")} className="border-t border-line">
-                  <th scope="row" className="py-2 text-left font-normal">
-                    <PairLabel first={tokenOf(pair.tokens[0])} second={tokenOf(pair.tokens[1])} />
-                  </th>
-                  <td className="nums py-2 text-right text-ink">{formatCount(pair.swaps)}</td>
-                  <td className="py-2 pl-4">
-                    <span className="flex items-center justify-end gap-2">
-                      {/* A meter: the track is a lighter step of the fill's own colour. */}
-                      <span className="hidden h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-accent-wash sm:block" aria-hidden="true">
-                        <span className="block h-full rounded-full bg-accent" style={{ width: `${share}%` }} />
-                      </span>
-                      <span className="nums w-11 shrink-0 text-right text-[12px] text-ink-2">{share.toFixed(1)}%</span>
-                    </span>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      ) : (
-        <p className="mt-4 pb-2 text-[13px] text-ink-2">No swaps in this range.</p>
-      )}
-    </section>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+}
+
+function PairsTable({ pairs, swaps, tokenOf }: { pairs: PairTotal[]; swaps: number; tokenOf: (address: string) => Token | undefined }) {
+  return (
+    // Fixed layout: the pair column takes what the other two leave and cuts a long name short,
+    // instead of every row wrapping differently on a phone.
+    <table className="mt-3 w-full table-fixed text-[13px]">
+      <thead className={tableHead}>
+        <tr>
+          <th scope="col" className="pb-1.5 font-medium">
+            Pair
+          </th>
+          <th scope="col" className="w-14 pb-1.5 text-right font-medium">
+            Swaps
+          </th>
+          {/* On a phone the share is its number alone; the bar comes back when there is room. */}
+          <th scope="col" className="w-16 pb-1.5 pl-4 text-right font-medium sm:w-[38%] sm:text-left">
+            Share
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {pairs.map((pair) => {
+          const share = swaps ? (pair.swaps / swaps) * 100 : 0;
+          return (
+            <tr key={pair.tokens.join("/")} className="border-t border-line">
+              <th scope="row" className="py-2 text-left font-normal">
+                <PairLabel first={tokenOf(pair.tokens[0])} second={tokenOf(pair.tokens[1])} />
+              </th>
+              <td className="nums py-2 text-right text-ink">{formatCount(pair.swaps)}</td>
+              <td className="py-2 pl-4">
+                <span className="flex items-center justify-end gap-2">
+                  {/* A meter: the track is a lighter step of the fill's own colour. */}
+                  <span className="hidden h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-accent-wash sm:block" aria-hidden="true">
+                    <span className="block h-full rounded-full bg-accent" style={{ width: `${share}%` }} />
+                  </span>
+                  <span className="nums w-11 shrink-0 text-right text-[12px] text-ink-2">{share.toFixed(1)}%</span>
+                </span>
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
   );
 }
 
@@ -355,7 +399,7 @@ function PairLabel({ first, second }: { first: Token | undefined; second: Token 
 function TokenLabel({ token }: { token: Token | undefined }) {
   if (!token) return <span className="skeleton inline-block h-4 w-16 rounded align-middle" />;
   return (
-    <span className="inline-flex items-center gap-1.5">
+    <span className="flex items-center gap-2">
       <TokenIcon token={token} size="sm" />
       <span className="text-ink">{token.symbol}</span>
     </span>

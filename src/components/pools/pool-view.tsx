@@ -8,12 +8,14 @@ import { useAccount } from "wagmi";
 import { AddLiquidityForm } from "@/components/pools/add-liquidity-form";
 import { currentPrice, feeLabel, formatPriceValue, formatTokenAmount, hasPrice, orientationOf, versionLabel } from "@/components/pools/pool-format";
 import { MissingNote, Notice, PairIcons, PositionCard, TokenName, card, outlineButton, positionKey, stagger } from "@/components/pools/pool-parts";
-import { CHART_RANGES, bucketize, summarize, tvlOf, type ChartRangeId } from "@/components/pools/pool-stats";
+import { CHART_RANGES, bucketize, summarize, tvlOf, unitOf, type ChartRangeId } from "@/components/pools/pool-stats";
 import { PriceChart } from "@/components/pools/price-chart";
 import { RemoveLiquidityModal } from "@/components/pools/remove-liquidity-modal";
 import { usePositions } from "@/components/pools/use-positions";
+import { useUsdcPrices } from "@/components/pools/use-usdc-prices";
+import { pageTitle } from "@/components/page";
 import { Segmented } from "@/components/ui/segmented";
-import { compact, formatFigure, shortenAddress } from "@/lib/format";
+import { compact, formatFigure, formatUsdc, shortenAddress } from "@/lib/format";
 import { poolQuery } from "@/lib/queries";
 import type { Pool, Position } from "@/swap/liquidity";
 import { loadLiquidityProfile, loadPoolHistory } from "@/swap/poolData";
@@ -64,12 +66,15 @@ function LoadedPool({ pool }: { pool: Pool }) {
   const owned = usePositions(account);
   const mine = owned.positions.filter((position) => position.pool.id.toLowerCase() === key);
 
-  const summary = summarize(pool, orientation, history.data);
+  const prices = useUsdcPrices();
+  const unit = prices ? unitOf(pool, orientation, prices) : null;
+  const summary = unit && history.data ? summarize(pool, orientation, unit, history.data) : null;
   const trades = history.data;
   const buckets = useMemo(() => (trades ? bucketize(pool, orientationOf(pool), trades, range) : null), [pool, trades, range]);
   const quote = orientation.quote.symbol;
-  const unit = `${quote} per ${orientation.base.symbol}`;
-  const pending = history.isPending ? null : "—";
+  const priceUnit = `${quote} per ${orientation.base.symbol}`;
+  const pending = history.isPending || !prices ? null : "—";
+  const value = (amount: number) => (unit?.symbol === "USDC" ? formatUsdc(amount) : formatFigure(amount));
 
   return (
     <div>
@@ -80,7 +85,7 @@ function LoadedPool({ pool }: { pool: Pool }) {
           </svg>
         </Link>
         <PairIcons pool={pool} />
-        <h1 className="text-[22px] font-semibold tracking-[-0.02em] sm:text-[26px]">
+        <h1 className={pageTitle}>
           <TokenName token={orientation.base} /> / <TokenName token={orientation.quote} />
         </h1>
         <span className="rounded-lg bg-inset px-2.5 py-1 text-[13px] font-medium text-ink-2">Uniswap {versionLabel(pool)} · {feeLabel(pool.fee)}</span>
@@ -98,10 +103,10 @@ function LoadedPool({ pool }: { pool: Pool }) {
           stack on the left beside the form; on a phone the form follows the figures, since adding
           liquidity is what the page is for. */}
       <div className="grid grid-cols-1 items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,440px)] lg:grid-rows-[auto_auto_auto_1fr]">
-        <dl className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4 lg:col-start-1 lg:row-start-1">
-          <Figure label="TVL" value={formatFigure(summary?.tvl ?? tvlOf(pool, orientation))} unit={quote} />
-          <Figure label="Volume 24h" value={summary ? formatFigure(summary.volume24h) : pending} unit={quote} />
-          <Figure label="Fees 24h" value={summary ? formatFigure(summary.fees24h) : pending} unit={quote} />
+        <dl className="grid min-w-0 grid-cols-2 gap-3 sm:gap-4 wide:grid-cols-4 lg:grid-cols-2 xl:grid-cols-4 lg:col-start-1 lg:row-start-1">
+          <Figure label="TVL" value={unit ? value(tvlOf(pool, unit)) : prices ? "—" : null} unit={unit?.symbol} estimate />
+          <Figure label="Volume 24h" value={summary ? value(summary.volume24h) : pending} unit={unit?.symbol} estimate />
+          <Figure label="Fees 24h" value={summary ? value(summary.fees24h) : pending} unit={unit?.symbol} estimate />
           <Figure label="APR" value={summary ? (summary.apr === null ? "—" : `${summary.apr >= 1000 ? compact(summary.apr) : summary.apr.toFixed(2)}%`) : pending} />
         </dl>
 
@@ -123,7 +128,7 @@ function LoadedPool({ pool }: { pool: Pool }) {
                 <h2 className="text-[13px] text-ink-2">Price</h2>
                 <p className="mt-0.5 flex flex-wrap items-baseline gap-x-2">
                   <span className="nums text-[26px] font-medium leading-tight tracking-[-0.02em] text-ink">{hasPrice(pool, orientation) ? formatPriceValue(currentPrice(pool, orientation)) : "—"}</span>
-                  <span className="text-[13px] text-ink-2">{unit}</span>
+                  <span className="text-[13px] text-ink-2">{priceUnit}</span>
                 </p>
               </div>
               <Segmented label="Chart range" size="sm" value={range} onChange={setRange} options={CHART_RANGES.map((entry) => ({ value: entry.id, label: entry.label }))} />
@@ -131,7 +136,7 @@ function LoadedPool({ pool }: { pool: Pool }) {
 
             {buckets ? (
               <div className="animate-fade">
-                <PriceChart buckets={buckets} unit={unit} quoteSymbol={quote} intraday={range === "24h"} />
+                <PriceChart buckets={buckets} unit={priceUnit} quoteSymbol={quote} intraday={range === "24h"} />
               </div>
             ) : history.isError ? (
               <div className="flex h-[280px] flex-col items-center justify-center gap-3 text-center lg:h-[392px]">
@@ -208,15 +213,18 @@ function PoolId({ id }: { id: string }) {
   );
 }
 
-function Figure({ label, value, unit }: { label: string; value: string | null; unit?: string }) {
+/** `estimate` marks a figure worked out from the prices of the pools, not read as such. */
+function Figure({ label, value, unit, estimate = false }: { label: string; value: string | null; unit?: string; estimate?: boolean }) {
   return (
     <div className={`${card} min-w-0 px-3.5 py-3 sm:px-4 sm:py-3.5`}>
-      <dt className="flex items-baseline justify-between gap-2 text-[13px] text-ink-2">
-        {label}
+      <dt className="flex items-baseline justify-between gap-1 text-[13px] text-ink-2">
+        <span className="whitespace-nowrap">{label}</span>
         {unit && value !== null && value !== "—" ? <span className="truncate text-[12px] text-ink-2">{unit}</span> : null}
       </dt>
       <dd className="nums mt-1 truncate text-[22px] font-semibold leading-tight tracking-[-0.02em] text-ink">
-        {value === null ? <span className="skeleton inline-block h-6 w-20 rounded align-middle" aria-label="Loading" /> : value}
+        {value === null ? <span className="skeleton inline-block h-6 w-20 rounded align-middle" aria-label="Loading" /> : null}
+        {estimate && value !== null && value !== "—" ? <span className="font-normal text-ink-3">≈ </span> : null}
+        {value}
       </dd>
     </div>
   );
@@ -231,7 +239,7 @@ function PoolSkeleton() {
       </div>
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,440px)]">
         <div className="space-y-5">
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4">
+          <div className="grid grid-cols-2 gap-3 sm:gap-4 wide:grid-cols-4 lg:grid-cols-2 xl:grid-cols-4">
             {Array.from({ length: 4 }, (_, index) => (
               <span key={index} className="skeleton h-[76px] rounded-card" />
             ))}

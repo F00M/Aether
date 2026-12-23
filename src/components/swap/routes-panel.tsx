@@ -3,7 +3,7 @@
 import { formatUnits } from "viem";
 import { AetherMark } from "@/components/brand";
 import { RouteDisplay, pathRows } from "@/components/swap/route-display";
-import { formatAmount } from "@/lib/format";
+import { formatAmount, formatFee } from "@/lib/format";
 import { venueExtraTxs, type VenueExtraTxs } from "@/lib/venue";
 import type { LifiQuote, Quote, Token, Venue } from "@/swap/types";
 
@@ -16,6 +16,9 @@ type Card = {
   steps: string;
 };
 
+// The count never ends a line with its word on the next one.
+const ONE_TX = "1\u00a0transaction";
+
 const LIFI_STEP_NAMES = (lifi: Extract<LifiQuote, { amountOut: string }>) => {
   const steps = [
     lifi.wrapInput ? "Wrap" : null,
@@ -23,12 +26,12 @@ const LIFI_STEP_NAMES = (lifi: Extract<LifiQuote, { amountOut: string }>) => {
     "Swap",
     lifi.unwrapOutput ? "Unwrap" : null,
   ].filter(Boolean);
-  return steps.length === 1 ? "1 transaction" : `${steps.length} transactions: ${steps.join(", ").toLowerCase()}`;
+  return steps.length === 1 ? ONE_TX : `${steps.length}\u00a0transactions: ${steps.join(", ").toLowerCase()}`;
 };
 
 // Aether and the Uniswap API swap in one transaction, after any approval still missing.
 const APPROVE_THEN_SWAP = (approvals: number) =>
-  approvals === 0 ? "1 transaction" : `${approvals + 1} transactions: ${"approve, ".repeat(approvals)}swap`;
+  approvals === 0 ? ONE_TX : `${approvals + 1}\u00a0transactions: ${"approve, ".repeat(approvals)}swap`;
 
 function buildCards(quote: Quote, approvalTxs: VenueExtraTxs): Card[] {
   const cards: Card[] = [];
@@ -49,7 +52,7 @@ function buildCards(quote: Quote, approvalTxs: VenueExtraTxs): Card[] {
     name: "Aether",
     detail: `${paths === 1 ? "1 path" : `${paths} paths`} · ${pools}`,
     amountOut: BigInt(quote.totalAmountOut),
-    fee: quote.aetherFeeBps ? `Fee ${(quote.aetherFeeBps / 100).toFixed(2)}%` : "No fee",
+    fee: quote.aetherFeeBps ? `Fee ${formatFee(quote.aetherFeeBps)}` : "No fee",
     steps: APPROVE_THEN_SWAP(approvalTxs.aether ?? 0),
   });
 
@@ -233,9 +236,9 @@ export function RoutesPanel({
             );
           })}
 
-          {apiMissing ? <MissingVenue venue="api" name="Uniswap" text="No route" /> : null}
+          {apiMissing ? <MissingVenue venue="api" name="Uniswap" text="No quote" /> : null}
           {apiPending ? <MissingVenue venue="api" name="Uniswap" text="Waiting for a quote…" /> : null}
-          {lifiMissing ? <MissingVenue venue="lifi" name="LI.FI" text="No route" title={lifiMissing.reason} /> : null}
+          {lifiMissing ? <MissingVenue venue="lifi" name="LI.FI" text="No quote" title={lifiMissing.reason} /> : null}
           {lifiPending ? <MissingVenue venue="lifi" name="LI.FI" text="Waiting for a quote…" /> : null}
 
         </div>

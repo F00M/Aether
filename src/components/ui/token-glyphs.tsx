@@ -106,6 +106,8 @@ export function LinkGlyph({ size }: GlyphProps) {
         <stop offset="0" stopColor="#2E63DD" />
         <stop offset="1" stopColor="#2D4CE0" />
       </linearGradient>
+      {/* The mark is a ring: without this its middle showed whatever the icon was laid over. */}
+      <path fill="#fff" d="M250,95l134,77.5v155L250,405l-134-77.5v-155L250,95z" />
       <path
         fill="url(#aetherLinkGlyph)"
         d="M250,6l-44.8,25.7l-122,70.5L38.5,128v244l44.8,25.7l123.1,70.5l44.8,25.7l44.8-25.7l120.9-70.5l44.8-25.7V128l-44.8-25.7l-122-70.5C294.8,31.8,250,6,250,6z M128,320.5v-141L250,109l122,70.5v141L250,391L128,320.5z"
@@ -210,7 +212,8 @@ export function PepeGlyph({ size }: GlyphProps) {
 export function AetherGlyph({ size }: GlyphProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
-      <circle cx="16" cy="16" r="16" fill="#fefefe" />
+      {/* The hairline keeps the disc's edge on a white page, where it cut into the icon beside it unseen. */}
+      <circle cx="16" cy="16" r="15.5" fill="#fefefe" stroke="#020202" strokeOpacity=".16" />
       <g transform="translate(8.24 6.05) scale(0.6987)" fill="none">
         <path d={AETHER_MARK.stroke} stroke="#020202" strokeWidth={AETHER_MARK.strokeWidth} strokeLinejoin="round" />
         <path d={AETHER_MARK.foot} fill="#020202" />

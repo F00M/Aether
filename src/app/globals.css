@@ -52,6 +52,11 @@
   --shadow-lift: 0 2px 4px rgb(18 18 15 / 0.05), 0 16px 32px -16px rgb(18 18 15 / 0.18);
 
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* From here up the menu stands beside the page; below it waits behind a button. */
+  --breakpoint-rail: 600px;
+  /* A tablet's width of page beside that menu: room for a table and four figures in a row. */
+  --breakpoint-wide: 844px;
 }
 
 html {
@@ -230,6 +235,23 @@ input:not([type="checkbox"]):not([type="radio"]):focus-visible {
   }
 }
 
+/* The menu on a phone: a panel from the left edge. */
+@keyframes drawer-in {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: none;
+  }
+}
+.animate-drawer {
+  animation: drawer-in 260ms var(--ease-out);
+}
+.drawer-closing {
+  transform: translateX(-100%);
+  transition: transform 180ms ease-in;
+}
+
 /* Placeholder while data loads. A slow opacity pulse rather than a moving gradient: a gradient
    repaints every skeleton on every frame, which is exactly when the page is busiest. */
 @keyframes skeleton-pulse {
@@ -316,8 +338,8 @@ input:not([type="checkbox"]):not([type="radio"]):focus-visible {
 
 /* Segmented control: equal columns with one thumb that slides to the chosen one. The thumb is
    placed from `--segments` and `--active` alone, so it is right in the server's HTML already.
-   `display` is left to a utility (grid / hidden md:grid): rules here sit outside Tailwind's
-   layers and would beat `hidden`. */
+   `display` is left to a utility: rules here sit outside Tailwind's layers and would beat
+   `hidden`. */
 .segmented {
   position: relative;
   grid-template-columns: repeat(var(--segments), minmax(0, 1fr));
@@ -335,19 +357,33 @@ input:not([type="checkbox"]):not([type="radio"]):focus-visible {
     opacity 150ms;
 }
 
+/* The mark behind the current page in the menu, moved down one row per page from `--active`. */
+.nav-mark {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  transform: translateY(calc(var(--active) * 100%));
+  transition:
+    transform 260ms var(--ease-out),
+    opacity 150ms;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-pop,
   .animate-fade,
   .animate-rise,
   .animate-page,
   .animate-dialog,
+  .animate-drawer,
   .skeleton {
     animation: none;
   }
   .pressable,
   .card-interactive,
   .segmented-thumb,
+  .nav-mark,
   .dialog-closing,
+  .drawer-closing,
   .overlay-closing {
     transition: none;
   }

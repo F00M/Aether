@@ -8,19 +8,21 @@ import { useAccount } from "wagmi";
 
 import { currentPrice, feeLabel, formatPriceValue, hasPrice, orientationOf, versionLabel } from "@/components/pools/pool-format";
 import { MissingNote, Notice, PairIcons, PositionCard, TokenName, card, outlineButton, positionKey, solidButton, stagger } from "@/components/pools/pool-parts";
-import { summarizeDay, tvlOf } from "@/components/pools/pool-stats";
+import { summarizeDay, tvlOf, unitOf } from "@/components/pools/pool-stats";
 import { RemoveLiquidityModal } from "@/components/pools/remove-liquidity-modal";
 import { usePositions } from "@/components/pools/use-positions";
 import { Segmented } from "@/components/ui/segmented";
 import { TOKENS } from "@/config/tokens";
-import { compact, formatFigure } from "@/lib/format";
+import { compact, formatFigure, formatUsdc } from "@/lib/format";
 import { poolsDayQuery, poolsQuery, v4PoolsQuery } from "@/lib/queries";
 import { V3_FEE_TIERS, isWeth, type Pool, type PoolVersion, type Position } from "@/swap/liquidity";
 import type { PoolDay } from "@/swap/poolData";
+import { usdcPrices, type UsdcPrices } from "@/swap/poolPrices";
 import type { Token } from "@/swap/types";
 
 const REFRESH_MS = 60_000;
 const DAY_REFRESH_MS = 5 * 60_000;
+const NO_PRICES: UsdcPrices = new Map();
 
 type Tab = "pools" | "positions";
 type Dialog = { kind: "remove" | "collect"; position: Position } | null;
@@ -35,7 +37,12 @@ export function PoolsView() {
   // Both, or nothing yet: the two are listed by pair, so the later one would land between the rows
   // already on screen. A version that failed for good leaves the other's list up.
   const loading = v3.isPending || v4.isPending;
-  const pools = useMemo(() => (loading || (!v3.data && !v4.data) ? undefined : byPair([...(v3.data ?? []), ...(v4.data ?? [])])), [loading, v3.data, v4.data]);
+  const [pools, prices] = useMemo(() => {
+    if (loading || (!v3.data && !v4.data)) return [undefined, NO_PRICES];
+    const all = [...(v3.data ?? []), ...(v4.data ?? [])];
+    const worth = usdcPrices(all);
+    return [byPair(all, worth), worth];
+  }, [loading, v3.data, v4.data]);
   const day = useQuery({ ...poolsDayQuery(pools), enabled: Boolean(pools?.length), refetchInterval: DAY_REFRESH_MS, staleTime: 60_000 });
   const owned = usePositions(address);
   const missing = [v3, v4].filter((query) => query.isError && !query.data);
@@ -67,6 +74,7 @@ export function PoolsView() {
         {tab === "pools" ? (
           <PoolBrowser
             pools={pools}
+            prices={prices}
             day={day.data?.byPool}
             dayLoading={day.isPending && Boolean(pools?.length)}
             loading={loading}
@@ -102,7 +110,8 @@ const VERSION_OPTIONS = [
 ] as const;
 const FEE_OPTIONS = [{ value: "all", label: "All" }, ...V3_FEE_TIERS.map((tier) => ({ value: String(tier.fee), label: tier.label }))];
 // The list's columns from a tablet up; a phone shows the pair and two figures.
-const ROW_GRID = "md:grid-cols-[minmax(0,1.7fr)_repeat(4,minmax(0,1fr))_20px]";
+// The price names its own token, so it takes the most room of the figures.
+const ROW_GRID = "wide:grid-cols-[minmax(0,1.8fr)_minmax(0,1.25fr)_minmax(0,1fr)_minmax(0,1.1fr)_minmax(0,0.6fr)_20px]";
 
 const tokenRank = new Map((TOKENS as Token[]).filter((token) => token.address !== "ETH").map((token, index) => [token.address.toLowerCase(), index]));
 const WETH_RANK = (TOKENS as Token[]).filter((token) => token.address !== "ETH").findIndex(isWeth);
@@ -115,11 +124,12 @@ const SHALLOW_SHARE = 0.01;
  * pair like ETH / USDC has dozens with next to nothing in them; those go below every pair's real
  * pools, and the ones that cannot trade at all below those.
  */
-function byPair(pools: Pool[]): Pool[] {
+function byPair(pools: Pool[], prices: UsdcPrices): Pool[] {
   const rank = (token: Token) => tokenRank.get(token.address.toLowerCase()) ?? WETH_RANK;
   const entries = pools.map((pool) => {
     const [a, b] = [rank(pool.token0), rank(pool.token1)].sort((x, y) => x - y);
-    return { pool, pair: a * 1_000 + b, tvl: tvlOf(pool, orientationOf(pool)) || 0 };
+    const unit = unitOf(pool, orientationOf(pool), prices);
+    return { pool, pair: a * 1_000 + b, tvl: unit ? tvlOf(pool, unit) : 0 };
   });
   const deepest = new Map<number, number>();
   for (const { pool, pair, tvl } of entries) if (pool.liquidity > 0n) deepest.set(pair, Math.max(deepest.get(pair) ?? 0, tvl));
@@ -129,6 +139,7 @@ function byPair(pools: Pool[]): Pool[] {
 
 function PoolBrowser({
   pools,
+  prices,
   day,
   dayLoading,
   loading,
@@ -137,6 +148,7 @@ function PoolBrowser({
   onRetry,
 }: {
   pools: Pool[] | undefined;
+  prices: UsdcPrices;
   day: Map<string, PoolDay> | undefined;
   dayLoading: boolean;
   loading: boolean;
@@ -215,23 +227,26 @@ function PoolBrowser({
       {missing ? <MissingNote what={`Uniswap ${missing} pools`} onRetry={onRetry} /> : null}
 
       {shown.length ? (
-        <div className={`${card} overflow-hidden`}>
-          <div className={`hidden gap-4 border-b border-line px-5 py-2.5 text-[12px] font-medium text-ink-2 md:grid ${ROW_GRID}`}>
-            <span>Pool</span>
-            <span className="text-right">Price</span>
-            <span className="text-right">TVL</span>
-            <span className="text-right">Volume 24h</span>
-            <span className="text-right">APR</span>
-            <span />
+        <>
+          <div className={`${card} overflow-hidden`}>
+            <div className={`hidden gap-4 border-b border-line px-5 py-2.5 text-[12px] font-medium text-ink-2 wide:grid ${ROW_GRID}`}>
+              <span>Pool</span>
+              <span className="text-right">Price</span>
+              <span className="text-right">TVL (USDC)</span>
+              <span className="whitespace-nowrap text-right">Volume 24h (USDC)</span>
+              <span className="text-right">APR</span>
+              <span />
+            </div>
+            <ul>
+              {shown.map((pool, index) => (
+                <li key={pool.id} className="animate-rise border-b border-line last:border-0" style={stagger(index)}>
+                  <PoolRow pool={pool} prices={prices} day={day?.get(pool.id.toLowerCase())} dayLoading={dayLoading} />
+                </li>
+              ))}
+            </ul>
           </div>
-          <ul>
-            {shown.map((pool, index) => (
-              <li key={pool.id} className="animate-rise border-b border-line last:border-0" style={stagger(index)}>
-                <PoolRow pool={pool} day={day?.get(pool.id.toLowerCase())} dayLoading={dayLoading} />
-              </li>
-            ))}
-          </ul>
-        </div>
+          <p className="text-[13px] text-ink-2">TVL and volume are estimates, valued at the prices of these pools.</p>
+        </>
       ) : (
         <Notice
           text="No pool matches these filters."
@@ -255,26 +270,29 @@ function PoolBrowser({
   );
 }
 
-/** One pool as a row; the whole row is the link to its page. Every figure is in the pool's quote token. */
-function PoolRow({ pool, day, dayLoading }: { pool: Pool; day: PoolDay | undefined; dayLoading: boolean }) {
+/** One pool as a row; the whole row is the link to its page. The price is in the pool's quote token, the rest in USDC. */
+function PoolRow({ pool, prices, day, dayLoading }: { pool: Pool; prices: UsdcPrices; day: PoolDay | undefined; dayLoading: boolean }) {
   const orientation = orientationOf(pool);
   const liquid = pool.liquidity > 0n;
-  const summary = summarizeDay(pool, orientation, day);
-  const quote = orientation.quote.symbol;
+  const unit = unitOf(pool, orientation, prices);
+  const summary = unit ? summarizeDay(pool, orientation, unit, day) : null;
   const pending = <span className="skeleton inline-block h-3.5 w-12 rounded align-middle" aria-label="Loading" />;
-  const apr = !liquid || summary.apr === null ? "—" : `${summary.apr >= 1000 ? compact(summary.apr) : summary.apr.toFixed(2)}%`;
-  const inQuote = (figure: string) => (
+  const apr = !liquid || !summary || summary.apr === null ? "—" : `${summary.apr >= 1000 ? compact(summary.apr) : summary.apr.toFixed(2)}%`;
+  const withUnit = (figure: string, symbol: string) => (
     <>
       {figure}
-      <span className="text-[12px] text-ink-2"> {quote}</span>
+      <span className="text-[12px] text-ink-2"> {symbol}</span>
     </>
   );
-  const tvl = Number.isFinite(summary.tvl) ? inQuote(formatFigure(summary.tvl)) : "—";
+  const inUsdc = unit?.symbol === "USDC";
+  const value = (amount: number) => (inUsdc ? formatUsdc(amount) : formatFigure(amount));
+  // The column heads say USDC; only a pool that could not be valued in it names its own unit.
+  const cell = (amount: number) => (inUsdc || !unit ? value(amount) : withUnit(value(amount), unit.symbol));
 
   return (
     <Link
       href={`/pools/${pool.id}`}
-      className={`group grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 transition-colors hover:bg-inset md:gap-4 md:px-5 ${ROW_GRID}`}
+      className={`group grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 transition-colors hover:bg-inset wide:gap-4 wide:px-5 ${ROW_GRID}`}
     >
       <span className="flex min-w-0 items-center gap-3">
         <PairIcons pool={pool} size="md" />
@@ -290,20 +308,20 @@ function PoolRow({ pool, day, dayLoading }: { pool: Pool; day: PoolDay | undefin
       </span>
 
       {/* A phone: value locked over the APR. */}
-      <span className="min-w-0 text-right md:hidden">
-        <span className="nums block truncate text-[14px] text-ink">{tvl}</span>
+      <span className="min-w-0 text-right wide:hidden">
+        <span className="nums block truncate text-[14px] text-ink">{summary && unit ? withUnit(value(summary.tvl), unit.symbol) : "—"}</span>
         <span className="nums block text-[12px] text-ink-2">APR {dayLoading ? pending : apr}</span>
       </span>
 
-      <span className="nums hidden truncate text-right text-[14px] text-ink md:block">
-        {hasPrice(pool, orientation) ? inQuote(formatPriceValue(currentPrice(pool, orientation))) : "—"}
+      <span className="nums hidden truncate text-right text-[14px] text-ink wide:block">
+        {hasPrice(pool, orientation) ? withUnit(formatPriceValue(currentPrice(pool, orientation)), orientation.quote.symbol) : "—"}
       </span>
-      <span className="nums hidden truncate text-right text-[14px] text-ink md:block">{tvl}</span>
-      <span className="nums hidden truncate text-right text-[14px] text-ink md:block">
-        {dayLoading ? pending : summary.volume24h > 0 ? inQuote(formatFigure(summary.volume24h)) : "—"}
+      <span className="nums hidden truncate text-right text-[14px] text-ink wide:block">{summary ? cell(summary.tvl) : "—"}</span>
+      <span className="nums hidden truncate text-right text-[14px] text-ink wide:block">
+        {dayLoading ? pending : summary && summary.volume24h > 0 ? cell(summary.volume24h) : "—"}
       </span>
-      <span className={`nums hidden text-right text-[14px] md:block ${liquid && summary.apr ? "text-accent" : "text-ink-2"}`}>{dayLoading ? pending : apr}</span>
-      <span aria-hidden="true" className="hidden justify-end text-ink-3 transition-transform duration-200 group-hover:translate-x-0.5 md:flex">
+      <span className={`nums hidden text-right text-[14px] wide:block ${liquid && summary?.apr ? "text-accent" : "text-ink-2"}`}>{dayLoading ? pending : apr}</span>
+      <span aria-hidden="true" className="hidden justify-end text-ink-3 transition-transform duration-200 group-hover:translate-x-0.5 wide:flex">
         <ArrowIcon />
       </span>
     </Link>
@@ -319,7 +337,7 @@ function PoolSkeletons() {
       </div>
       <ul className={`${card} overflow-hidden`}>
         {Array.from({ length: 8 }, (_, index) => (
-          <li key={index} className="flex items-center gap-3 border-b border-line px-4 py-3 last:border-0 md:px-5">
+          <li key={index} className="flex items-center gap-3 border-b border-line px-4 py-3 last:border-0 wide:px-5">
             <span className="skeleton size-[26px] rounded-full" />
             <span className="flex-1 space-y-1.5">
               <span className="skeleton block h-4 w-32 rounded" />
