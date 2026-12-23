@@ -11,7 +11,7 @@ import {
   classifyFailingRoutes,
   quoteCanUseAether,
 } from '../swap/aetherBuilder'
-import { aetherFeeBps, loadAetherFee, netOfAetherFee } from '../swap/aetherFee'
+import { aetherFeeBps, aetherFeeDiscountBps, loadAetherFee, netOfAetherFee } from '../swap/aetherFee'
 import { calibrateLocal, invalidateLocalState, localEstimate } from '../swap/localQuote'
 import { fetchLifiQuote } from '../swap/lifi'
 import { findLocalRoutes, taxedTradeError, tradesTaxedToken } from '../swap/pathRouter'
@@ -174,6 +174,7 @@ function buildRouteQuote({ split, apiQuote, lifiQuote, tokenIn, tokenOut, amount
     lifiQuote: compareLifi(lifiQuote, split.totalAmountOut, tokenOut),
     sharedPoolsMerged: split.sharedPoolsMerged ?? 0,
     aetherFeeBps: split.aetherFeeBps ?? 0,
+    aetherFeeDiscountBps: split.aetherFeeDiscountBps ?? 0,
     tokenTax: split.tokenTax ?? null,
   }
 }
@@ -211,9 +212,10 @@ const splitAmountIn = split =>
 // The engine's total is what the pools pay out; execute() keeps the protocol fee before paying the
 // recipient, so the number that goes on screen is net of it. A set Aether can't run is left as it
 // is: the swap card only sends through the diamond, and its preflight reports such a set as failing.
+const aetherFeeNow = () => ({ aetherFeeBps: aetherFeeBps(), aetherFeeDiscountBps: aetherFeeDiscountBps() })
 function netSplit(split) {
   if (!split?.routes?.length || !quoteCanUseAether({ routes: split.routes })) return split
-  return { ...split, totalAmountOut: netOfAetherFee(split.totalAmountOut), aetherFeeBps: Number(aetherFeeBps()) }
+  return { ...split, totalAmountOut: netOfAetherFee(split.totalAmountOut), ...aetherFeeNow() }
 }
 
 // A revert that says "this wallet can't fund the swap yet" (no approval, balance short) rather than
@@ -477,7 +479,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         const blocks = () => ({ blockedRouteKeys: blockedKeys(), blockedPools: deadPoolIds(tokenIn, tokenOut) })
 
         // One cached read, started alongside the scan so it never adds to the wait.
-        const feeLoaded = loadAetherFee(publicClient)
+        const feeLoaded = loadAetherFee(publicClient, swapper)
 
         // The local router answers from pool state read in bulk: one pass, exact numbers. The
         // quoter-based engine below runs only when it has nothing (a first visit before the pool
@@ -559,7 +561,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         // execute() returns what the recipient gets, so a simulated total is already net of the fee.
         const engineAmountOut = fullSplit.totalAmountOut
         let finalSplit = executedTotal
-          ? { ...fullSplit, engineAmountOut, totalAmountOut: executedTotal, executedTotalSimulated: true, aetherFeeBps: Number(aetherFeeBps()) }
+          ? { ...fullSplit, engineAmountOut, totalAmountOut: executedTotal, executedTotalSimulated: true, ...aetherFeeNow() }
           : netSplit({ ...fullSplit, engineAmountOut })
         // The output is settled; only a high price impact is still being checked, which takes 1-2s.
         // The output goes on screen meanwhile, with no impact figure and Swap still waiting.

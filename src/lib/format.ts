@@ -74,9 +74,21 @@ export function formatFigure(value: number): string {
   return formatAmount(value);
 }
 
+/** A value in USDC, where anything under a cent says no more than that. */
+export function formatUsdc(value: number): string {
+  if (value > 0 && value < 0.01) return "<0.01";
+  if (value > 0 && value < 1) return value.toFixed(2);
+  return formatFigure(value);
+}
+
 export function formatPercent(value: number, digits = 2): string {
   if (!Number.isFinite(value)) return "—";
   return `${value.toFixed(digits)}%`;
+}
+
+/** A fee given in bps, with the third decimal only when it has one: 0.30%, 0.225%. */
+export function formatFee(bps: number): string {
+  return `${(bps / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 3 })}%`;
 }
 
 export function formatSignedPercent(value: number, digits = 2): string {

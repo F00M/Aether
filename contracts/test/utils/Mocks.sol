@@ -101,6 +101,12 @@ contract MockWeth is MockToken(0) {
 
 contract MockContract {}
 
+contract GasBurner {
+    fallback() external {
+        while (true) {}
+    }
+}
+
 contract MockV2Pair {
     address private token0;
     address private token1;

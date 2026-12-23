@@ -2,12 +2,13 @@ pragma solidity ^0.8.24;
 
 import { IERC20V2, IWETH9V2, SafeTransferV2 } from "../libraries/LibAsset.sol";
 import { LibAether } from "../libraries/LibAether.sol";
+import { LibFeeDiscount } from "../libraries/LibFeeDiscount.sol";
 import { LibPoolSwap } from "../libraries/LibPoolSwap.sol";
 
 contract AetherSwapFacet {
     using SafeTransferV2 for IERC20V2;
 
-    string public constant VERSION = "3.5.0";
+    string public constant VERSION = "3.6.0";
 
     enum LegType {
         RETIRED_0,
@@ -303,7 +304,8 @@ contract AetherSwapFacet {
 
     function _takeFee(address asset, uint256 amount) internal returns (uint256 feeAmount) {
         LibAether.Storage storage s = LibAether.store();
-        feeAmount = amount * s.feeBps / 10000;
+        uint256 charged = LibFeeDiscount.BPS - LibFeeDiscount.discountBpsOf(msg.sender);
+        feeAmount = amount * s.feeBps * charged / (LibFeeDiscount.BPS * LibFeeDiscount.BPS);
         _sendAsset(asset, s.feeRecipient, feeAmount);
     }
 

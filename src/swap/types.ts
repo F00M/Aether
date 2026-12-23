@@ -131,6 +131,8 @@ export type Quote = {
   executedTotalSimulated?: boolean;
   /** Aether's protocol fee in bps, already taken out of `totalAmountOut`. 0 when none applies. */
   aetherFeeBps?: number;
+  /** The share of that fee this wallet's locked AETHER already took off, in bps. */
+  aetherFeeDiscountBps?: number;
   /** The share of every transfer each end's token keeps for itself, 0 to 1; the amounts count it already. */
   tokenTax?: { in: number; out: number } | null;
   /** Locally computed stand-in shown before the engine's first real split lands. */

@@ -2,9 +2,11 @@ pragma solidity ^0.8.24;
 
 import { AetherSwapFacet } from "../src/diamond/facets/AetherSwapFacet.sol";
 import { DexManagerFacet } from "../src/diamond/facets/DexManagerFacet.sol";
+import { FeeDiscountFacet } from "../src/diamond/facets/FeeDiscountFacet.sol";
 import { IDiamondCut, IERC173 } from "../src/diamond/interfaces/IDiamond.sol";
 import { IERC20V2, IWETH9V2 } from "../src/diamond/libraries/LibAsset.sol";
 import { LibPoolSwap } from "../src/diamond/libraries/LibPoolSwap.sol";
+import { AetherLock } from "../src/lock/AetherLock.sol";
 import { PoolReader } from "../src/probe/PoolReader.sol";
 import { SwapTest } from "./utils/SwapTest.sol";
 
@@ -29,21 +31,30 @@ contract SepoliaForkTest is SwapTest {
     IERC20V2 private constant USDC = IERC20V2(0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238);
     IERC20V2 private constant SAM = IERC20V2(0x7A16eDeeadA346928C9Bcf616DDFd75777D2Fc6B);
     IERC20V2 private constant LINK = IERC20V2(0x779877A7B0D9E8603169DdbD7836e478b4624789);
+    IERC20V2 private constant AETHER = IERC20V2(0xF3B4326b6Ca2E50C5eE7c82F3aEA3A357aAe262A);
+    address private constant AETHER_HOLDER = 0xC0ffe8d7A16051eEf120C0A0D610b66e51bedd48;
     uint256 private constant AMOUNT = 0.001 ether;
     uint256 private constant BLOCKS_BEHIND = 10;
 
     AetherSwapFacet private constant aether = AetherSwapFacet(DIAMOND);
     DexManagerFacet private constant dex = DexManagerFacet(DIAMOND);
+    AetherLock private vault;
 
     function setUp() public {
         string memory url = vm.envOr("SEPOLIA_RPC_URL", string("https://ethereum-sepolia-rpc.publicnode.com"));
         vm.createSelectFork(url, _latestBlock(url) - BLOCKS_BEHIND);
-        IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](1);
+        IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](2);
         cut[0] = IDiamondCut.FacetCut(
             address(new AetherSwapFacet()), IDiamondCut.FacetCutAction.Replace, swapSelectors()
         );
-        vm.prank(IERC173(DIAMOND).owner());
+        cut[1] = IDiamondCut.FacetCut(
+            address(new FeeDiscountFacet()), IDiamondCut.FacetCutAction.Add, discountSelectors()
+        );
+        vault = new AetherLock(address(AETHER));
+        vm.startPrank(IERC173(DIAMOND).owner());
         IDiamondCut(DIAMOND).diamondCut(cut, address(0), "");
+        FeeDiscountFacet(DIAMOND).setFeeDiscount(address(vault), discountTiers());
+        vm.stopPrank();
 
         vm.deal(alice, 10 ether);
         vm.startPrank(alice);
@@ -53,13 +64,39 @@ contract SepoliaForkTest is SwapTest {
     }
 
     function test_upgradeKeepsConfiguration() public view {
-        require(keccak256(bytes(aether.VERSION())) == keccak256("3.5.0"), "version");
+        require(keccak256(bytes(aether.VERSION())) == keccak256("3.6.0"), "version");
         require(dex.weth() == address(WETH), "weth");
         require(dex.permit2() == PERMIT2, "permit2");
         require(dex.universalRouter() == UNIVERSAL_ROUTER, "router");
         require(dex.allowedExternalTarget(UNIVERSAL_ROUTER), "router target");
         require(dex.allowedExternalTarget(V2_ROUTER), "v2 target");
         require(dex.allowedExternalTarget(POOL_MANAGER), "v4 target");
+    }
+
+    function test_lockedAetherLowersTheFee() public {
+        uint256 before = vm.snapshotState();
+        uint256 full = _wethToUsdc();
+        vm.revertToState(before);
+
+        vm.prank(AETHER_HOLDER);
+        AETHER.transfer(alice, 100_000 ether);
+        vm.startPrank(alice);
+        AETHER.approve(address(vault), 100_000 ether);
+        vault.lock(100_000 ether);
+        vm.stopPrank();
+        uint256 discounted = _wethToUsdc();
+
+        uint256 gross = (full * 10000 + 9969) / 9970;
+        uint256 expected = gross - gross * 21 / 10000;
+        require(discounted + 2 >= expected && discounted <= expected + 2, "discounted output");
+
+        vm.prank(alice);
+        vault.requestUnlock(100_000 ether);
+        eq(FeeDiscountFacet(DIAMOND).feeDiscountBpsOf(alice), 0, "gone at once");
+        vm.warp(block.timestamp + 7 days);
+        vm.prank(alice);
+        vault.withdraw();
+        eq(AETHER.balanceOf(alice), 100_000 ether, "all back");
     }
 
     function test_directPools() public {
@@ -232,6 +269,14 @@ contract SepoliaForkTest is SwapTest {
         }
         require(reach < 0 || nets.length > 0, "ticks in reach");
         return abi.encodePacked(words, nets);
+    }
+
+    function _wethToUsdc() private returns (uint256) {
+        AetherSwapFacet.SwapParams memory params = swap(
+            address(WETH), address(USDC), AMOUNT, legs(poolLeg(address(WETH), address(USDC), 0)), dust(), alice
+        );
+        vm.prank(alice);
+        return aether.execute(params);
     }
 
     function _swapAndCheck(AetherSwapFacet.Leg memory leg) private {

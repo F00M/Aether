@@ -9,6 +9,9 @@
 //   npm run deploy:aggregator -- --upgrade <Facet>             deploy a new version of one facet and
 //                                [--diamond <address>]         cut it in (same address, no re-approvals)
 //                                [--facet-address <address>]    reuse a facet already deployed
+//   npm run deploy:aggregator -- --deploy-lock                 deploy AetherLock, which holds the AETHER
+//                                                              locked for a lower fee; it has no owner and
+//                                                              outlives the diamond, so once is enough
 //   npm run deploy:aggregator -- --configure <address>         apply any missing configuration
 //   npm run deploy:aggregator -- --verify-etherscan            verify the recorded deployment on Etherscan
 //   ... --rpc <url> --no-verify                                e.g. against a local anvil fork
@@ -31,6 +34,7 @@ import {
   formatEther,
   getAddress,
   http,
+  parseEther,
   zeroAddress,
 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
@@ -52,6 +56,7 @@ const FACETS = [
   'DexManagerFacet',
   'EmergencyPauseFacet',
   'ConfigFacet',
+  'FeeDiscountFacet',
   'WithdrawFacet',
   'AetherSwapFacet',
   'PoolCallbackFacet',
@@ -61,6 +66,7 @@ const SOURCES = {
   AetherInit: 'src/diamond/init/AetherInit.sol',
   DiamondCutFacet: 'src/diamond/facets/DiamondCutFacet.sol',
   ...Object.fromEntries(FACETS.map(name => [name, `src/diamond/facets/${name}.sol`])),
+  AetherLock: 'src/lock/AetherLock.sol',
 }
 
 const argv = process.argv.slice(2)
@@ -140,6 +146,14 @@ const CONFIG = {
   // The contract caps this at 100 (1%).
   feeBps: 30,
   feeRecipient: '0xC0ffe8d7A16051eEf120C0A0D610b66e51bedd48',
+  // The share of that fee waived for whoever sends the swap, by the AETHER they have locked. Set once
+  // AetherLock is deployed; the contract caps a discount at 5000 (half the fee).
+  aetherToken: '0xF3B4326b6Ca2E50C5eE7c82F3aEA3A357aAe262A',
+  feeTiers: [
+    { minLocked: parseEther('10000'), discountBps: 1000 },
+    { minLocked: parseEther('100000'), discountBps: 3000 },
+    { minLocked: parseEther('1000000'), discountBps: 5000 },
+  ],
   strictTokenList: false,
   allowedTokens: [],
   paused: false,
@@ -305,13 +319,22 @@ async function missingWrites(address) {
     (CONFIG.feeBps > 0 && feeRecipient.toLowerCase() !== CONFIG.feeRecipient.toLowerCase())
   if (feeDiffers) writes.push(['setFee', [CONFIG.feeRecipient, CONFIG.feeBps]])
   if (paused !== CONFIG.paused) writes.push(['setPaused', [CONFIG.paused]])
+  const lock = readRecord()?.lock
+  const discount = lock ? await read('feeDiscount').catch(() => null) : null
+  if (discount) {
+    const shape = (address, tiers) => [address.toLowerCase(), ...tiers.map(tier => `${tier.minLocked}:${tier.discountBps}`)].join()
+    if (shape(...discount) !== shape(lock, CONFIG.feeTiers)) writes.push(['setFeeDiscount', [lock, CONFIG.feeTiers]])
+  }
   return writes
 }
+
+const describeWrite = ([functionName, args]) =>
+  `${functionName}(${args.map(arg => (Array.isArray(arg) ? arg.map(tier => `${formatEther(tier.minLocked)}: ${tier.discountBps} bps`).join(', ') : arg)).join(', ')})`
 
 async function applyWrites(wallet, address, writes) {
   for (const [functionName, args] of writes) {
     await sendWrite(wallet, address, functionName, args)
-    console.log(`  ${functionName}(${args.join(', ')}) ✓`)
+    console.log(`  ${describeWrite([functionName, args])} ✓`)
   }
   const left = await missingWrites(address)
   console.log(`  Konfigurasi: ${left.length ? `MASIH KURANG ${left.length}` : 'lengkap ✓'}`)
@@ -382,6 +405,7 @@ if (flag('--verify-etherscan')) {
     ['Aether', record.diamond, encodeAbiParameters([{ type: 'address' }, { type: 'address' }], [record.owner, record.facets.DiamondCutFacet])],
     ...Object.entries(record.facets).map(([name, address]) => [name, address, null]),
     ['AetherInit', record.init, null],
+    ...(record.lock ? [['AetherLock', record.lock, encodeAbiParameters([{ type: 'address' }], [CONFIG.aetherToken])]] : []),
   ]
   console.log(`${LF}Verifikasi ${targets.length} kontrak di Etherscan (Sepolia)...`)
   let verified = 0
@@ -414,6 +438,28 @@ if (flag('--verify-etherscan')) {
 }
 
 
+// --deploy-lock: the lock is recorded next to the diamond, and --configure then points the diamond at it.
+if (flag('--deploy-lock')) {
+  const record = readRecord()
+  if (!record?.diamond) throw new Error('contracts/deployments/sepolia.json is missing: deploy the diamond first.')
+  if (record.lock) throw new Error(`AetherLock is already deployed at ${record.lock}. A second one would strand what is locked there.`)
+  console.log(`${LF}AetherLock for ${CONFIG.aetherToken}${rpcNote}`)
+  if (dryRun) {
+    const data = encodeDeployData({ abi: artifactOf('AetherLock').abi, bytecode: artifactOf('AetherLock').bytecode.object, args: [CONFIG.aetherToken] })
+    console.log(`[dry-run] ~${await client.estimateGas({ data })} gas. No transaction was sent.`)
+    process.exit(0)
+  }
+  const { wallet } = await signer(`${LF}Deployer private key (hidden): `)
+  if ((await confirm("  Type 'lock' to deploy: ")) !== 'lock') {
+    console.log('Cancelled. No transaction was sent.')
+    process.exit(0)
+  }
+  const { address } = await deployContract(wallet, 'AetherLock', [CONFIG.aetherToken])
+  writeRecord({ ...record, lock: address })
+  if (verify) await verifyOnBlockscout('AetherLock', address)
+  process.exit(0)
+}
+
 // --configure <address>: apply the configuration above to an existing deployment.
 const configureAddress = option('--configure')
 if (configureAddress) {
@@ -432,7 +478,7 @@ if (configureAddress) {
     process.exit(0)
   }
   console.log(`  Yang belum diatur:`)
-  for (const [functionName, args] of writes) console.log(`    - ${functionName}(${args.join(', ')})`)
+  for (const write of writes) console.log(`    - ${describeWrite(write)}`)
   if (dryRun) {
     console.log('[dry-run] Tidak ada transaksi yang dikirim.')
     process.exit(0)
@@ -549,6 +595,7 @@ const initCalldata = encodeFunctionData({ abi: artifactOf('AetherInit').abi, fun
 const cutReceipt = await sendWrite(wallet, diamond, 'diamondCut', [cut, deployed.AetherInit.address, initCalldata])
 console.log(`  diamondCut + init ✓ (gas ${cutReceipt.gasUsed})`)
 
+const previousLock = readRecord()?.lock
 await applyWrites(wallet, diamond, await missingWrites(diamond))
 const readDiamond = functionName => client.readContract({ address: diamond, abi: DIAMOND_ABI, functionName })
 const [version, owner, facets] = await Promise.all([readDiamond('VERSION'), readDiamond('owner'), readDiamond('facets')])
@@ -563,6 +610,7 @@ writeRecord({
   cutTx: cutReceipt.transactionHash,
   facets: Object.fromEntries(['DiamondCutFacet', ...FACETS].map(name => [name, deployed[name].address])),
   init: deployed.AetherInit.address,
+  ...(previousLock ? { lock: previousLock } : {}),
   deployedAt: new Date().toISOString(),
 })
 

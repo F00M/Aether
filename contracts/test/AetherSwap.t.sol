@@ -6,13 +6,17 @@ import { ConfigFacet } from "../src/diamond/facets/ConfigFacet.sol";
 import { DexManagerFacet } from "../src/diamond/facets/DexManagerFacet.sol";
 import { DiamondCutFacet } from "../src/diamond/facets/DiamondCutFacet.sol";
 import { EmergencyPauseFacet } from "../src/diamond/facets/EmergencyPauseFacet.sol";
+import { FeeDiscountFacet } from "../src/diamond/facets/FeeDiscountFacet.sol";
 import { PoolCallbackFacet } from "../src/diamond/facets/PoolCallbackFacet.sol";
 import { AetherInit } from "../src/diamond/init/AetherInit.sol";
 import { IDiamondCut } from "../src/diamond/interfaces/IDiamond.sol";
 import { LibDiamond } from "../src/diamond/libraries/LibDiamond.sol";
+import { LibFeeDiscount } from "../src/diamond/libraries/LibFeeDiscount.sol";
 import { LibPoolSwap } from "../src/diamond/libraries/LibPoolSwap.sol";
+import { AetherLock } from "../src/lock/AetherLock.sol";
 import { TransferTaxProbe } from "../src/probe/TransferTaxProbe.sol";
 import {
+    GasBurner,
     MockContract,
     MockPoolManager,
     MockToken,
@@ -48,12 +52,13 @@ contract AetherSwapTest is SwapTest {
         other = new MockContract();
 
         diamond = address(new Aether(address(this), address(new DiamondCutFacet())));
-        IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](5);
+        IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](6);
         cut[0] = _add(address(new AetherSwapFacet()), swapSelectors());
         cut[1] = _add(address(new DexManagerFacet()), dexSelectors());
         cut[2] = _add(address(new PoolCallbackFacet()), callbackSelectors());
         cut[3] = _add(address(new ConfigFacet()), _one(ConfigFacet.setFee.selector));
         cut[4] = _add(address(new EmergencyPauseFacet()), _one(EmergencyPauseFacet.setPaused.selector));
+        cut[5] = _add(address(new FeeDiscountFacet()), discountSelectors());
         manager = MockPoolManager(payable(LibPoolSwap.POOL_MANAGER));
         vm.etch(address(manager), address(new MockPoolManager()).code);
         address[] memory targets = new address[](2);
@@ -281,6 +286,98 @@ contract AetherSwapTest is SwapTest {
         eq(usd.balanceOf(alice) - before, _net(ONE - 1000), "dust received");
         eq(usd.balanceOf(feeRecipient), _fee(ONE - 1000), "fee on dust");
         _assertEmpty();
+    }
+
+    function test_lockedTokensLowerTheFee() public {
+        (AetherLock vault, MockToken aether) = _discounts();
+        uint256[4] memory locked = [uint256(9_999 ether), 10_000 ether, 100_000 ether, 1_000_000 ether];
+        uint256[4] memory feePerMillion = [uint256(3000), 2700, 2100, 1500];
+        uint256 held;
+        for (uint256 i; i < locked.length; i++) {
+            aether.mint(alice, locked[i] - held);
+            vm.startPrank(alice);
+            aether.approve(address(vault), type(uint256).max);
+            vault.lock(locked[i] - held);
+            vm.stopPrank();
+            held = locked[i];
+
+            uint256 fee = ONE * feePerMillion[i] / 1_000_000;
+            AetherSwapFacet.SwapParams memory params = _wethToUsd(ONE);
+            params.minAmountOut = ONE - fee;
+            uint256 before = usd.balanceOf(feeRecipient);
+            vm.recordLogs();
+            vm.prank(alice);
+            eq(_execute(params), ONE - fee, "received");
+            (, , uint256 feeAmount) = lastSwap();
+            eq(feeAmount, fee, "event fee");
+            eq(usd.balanceOf(feeRecipient) - before, fee, "fee");
+        }
+
+        vm.prank(mallory);
+        eq(_execute(_wethToUsd(ONE)), _net(ONE), "others pay the full fee");
+
+        vm.prank(alice);
+        vault.requestUnlock(1);
+        vm.prank(alice);
+        eq(_execute(_wethToUsd(ONE)), ONE - ONE * 2100 / 1_000_000, "unlocking stops counting");
+    }
+
+    function test_discountFollowsTheCallerNotTheRecipient() public {
+        (AetherLock vault, MockToken aether) = _discounts();
+        aether.mint(alice, 1_000_000 ether);
+        vm.startPrank(alice);
+        aether.approve(address(vault), type(uint256).max);
+        vault.lock(1_000_000 ether);
+        vm.stopPrank();
+
+        AetherSwapFacet.SwapParams memory params = _wethToUsd(ONE);
+        params.recipient = alice;
+        vm.prank(mallory);
+        eq(_execute(params), _net(ONE), "full fee");
+    }
+
+    function test_brokenLockNeverStopsASwap() public {
+        address[2] memory broken = [address(other), address(new GasBurner())];
+        for (uint256 i; i < broken.length; i++) {
+            FeeDiscountFacet(diamond).setFeeDiscount(broken[i], discountTiers());
+            eq(FeeDiscountFacet(diamond).feeDiscountBpsOf(alice), 0, "no discount");
+            vm.prank(alice);
+            eq(_execute(_wethToUsd(ONE)), _net(ONE), "full fee");
+        }
+    }
+
+    function test_discountSettingsAreChecked() public {
+        (AetherLock vault, ) = _discounts();
+        FeeDiscountFacet facet = FeeDiscountFacet(diamond);
+        LibFeeDiscount.Tier[] memory tiers = discountTiers();
+
+        vm.prank(mallory);
+        vm.expectRevert(LibDiamond.NotOwner.selector);
+        facet.setFeeDiscount(address(vault), tiers);
+        vm.expectRevert(FeeDiscountFacet.InvalidLock.selector);
+        facet.setFeeDiscount(address(0xBEEF), tiers);
+
+        tiers[2].discountBps = 5001;
+        _expectBadTiers(address(vault), tiers);
+        tiers[2].discountBps = 3000;
+        _expectBadTiers(address(vault), tiers);
+        tiers = discountTiers();
+        tiers[1].minLocked = tiers[0].minLocked;
+        _expectBadTiers(address(vault), tiers);
+        tiers = discountTiers();
+        tiers[0].minLocked = 0;
+        _expectBadTiers(address(vault), tiers);
+        _expectBadTiers(address(vault), new LibFeeDiscount.Tier[](9));
+
+        (address lock, LibFeeDiscount.Tier[] memory kept) = facet.feeDiscount();
+        require(lock == address(vault), "lock");
+        eq(kept.length, 3, "tiers");
+        eq(kept[2].minLocked, 1_000_000 ether, "last tier");
+        eq(kept[2].discountBps, 5000, "last discount");
+
+        facet.setFeeDiscount(address(0), new LibFeeDiscount.Tier[](0));
+        (lock, kept) = facet.feeDiscount();
+        require(lock == address(0) && kept.length == 0, "switched off");
     }
 
     function test_retiredLegsAreRefused() public {
@@ -859,6 +956,17 @@ contract AetherSwapTest is SwapTest {
             vm.prank(account);
             tokens[i].approve(diamond, type(uint256).max);
         }
+    }
+
+    function _discounts() private returns (AetherLock vault, MockToken aether) {
+        aether = new MockToken(0);
+        vault = new AetherLock(address(aether));
+        FeeDiscountFacet(diamond).setFeeDiscount(address(vault), discountTiers());
+    }
+
+    function _expectBadTiers(address lock, LibFeeDiscount.Tier[] memory tiers) private {
+        vm.expectRevert(FeeDiscountFacet.InvalidTiers.selector);
+        FeeDiscountFacet(diamond).setFeeDiscount(lock, tiers);
     }
 
     function _add(address facet, bytes4[] memory selectors) private pure returns (IDiamondCut.FacetCut memory) {

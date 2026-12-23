@@ -2,7 +2,9 @@ pragma solidity ^0.8.24;
 
 import { AetherSwapFacet } from "../../src/diamond/facets/AetherSwapFacet.sol";
 import { DexManagerFacet } from "../../src/diamond/facets/DexManagerFacet.sol";
+import { FeeDiscountFacet } from "../../src/diamond/facets/FeeDiscountFacet.sol";
 import { PoolCallbackFacet } from "../../src/diamond/facets/PoolCallbackFacet.sol";
+import { LibFeeDiscount } from "../../src/diamond/libraries/LibFeeDiscount.sol";
 import { LibPoolSwap } from "../../src/diamond/libraries/LibPoolSwap.sol";
 
 interface Vm {
@@ -17,6 +19,7 @@ interface Vm {
     function envOr(string calldata name, string calldata fallback_) external view returns (string memory);
     function etch(address target, bytes calldata code) external;
     function expectRevert(bytes4 selector) external;
+    function expectRevert(bytes calldata data) external;
     function getRecordedLogs() external returns (Log[] memory);
     function prank(address sender) external;
     function recordLogs() external;
@@ -25,6 +28,7 @@ interface Vm {
     function snapshotState() external returns (uint256);
     function startPrank(address sender) external;
     function stopPrank() external;
+    function warp(uint256 timestamp) external;
 }
 
 abstract contract SwapTest {
@@ -61,6 +65,20 @@ abstract contract SwapTest {
         selectors = new bytes4[](2);
         selectors[0] = PoolCallbackFacet.uniswapV3SwapCallback.selector;
         selectors[1] = PoolCallbackFacet.unlockCallback.selector;
+    }
+
+    function discountSelectors() internal pure returns (bytes4[] memory selectors) {
+        selectors = new bytes4[](3);
+        selectors[0] = FeeDiscountFacet.setFeeDiscount.selector;
+        selectors[1] = FeeDiscountFacet.feeDiscount.selector;
+        selectors[2] = FeeDiscountFacet.feeDiscountBpsOf.selector;
+    }
+
+    function discountTiers() internal pure returns (LibFeeDiscount.Tier[] memory tiers) {
+        tiers = new LibFeeDiscount.Tier[](3);
+        tiers[0] = LibFeeDiscount.Tier(10_000 ether, 1000);
+        tiers[1] = LibFeeDiscount.Tier(100_000 ether, 3000);
+        tiers[2] = LibFeeDiscount.Tier(1_000_000 ether, 5000);
     }
 
     function v4Hop(address currencyOut, uint24 fee, int24 tickSpacing)
