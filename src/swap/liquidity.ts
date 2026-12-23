@@ -11,7 +11,8 @@ import { amountsForLiquidity, liquidityForAmounts, rangeSides, sqrtRatioAtTick }
  * Uniswap V3 liquidity through the official NonfungiblePositionManager: reading the pools and a
  * wallet's positions, and encoding the three things a position owner does — open, withdraw,
  * collect. Nothing here is Aether's own contract; a position made on this page is an ordinary
- * Uniswap V3 NFT. The shapes and the deposit math are shared with V4 (liquidityV4.ts).
+ * Uniswap V3 NFT. The shapes are shared with V2 and V4 (liquidityV2.ts, liquidityV4.ts), and the
+ * deposit math with V4.
  */
 export const V3_FEE_TIERS = [
   { fee: 100, tickSpacing: 1, label: "0.01%" },
@@ -50,11 +51,10 @@ export const POSITION_MANAGER_ABI = parseAbi([
   "function sweepToken(address token, uint256 amountMinimum, address recipient) payable",
 ]);
 
-export type PoolVersion = "v3" | "v4";
+export type PoolVersion = "v2" | "v3" | "v4";
 
-export type Pool = {
-  version: PoolVersion;
-  /** V3: the pool's contract address. V4: the 32-byte pool id, as one contract holds every pool. */
+type PoolState = {
+  /** V2 and V3: the pool's contract address. V4: the 32-byte pool id, as one contract holds every pool. */
   id: `0x${string}`;
   /** Sorted by address, as the pool has them. On V4 one of them can be native ETH. */
   token0: Token;
@@ -69,17 +69,22 @@ export type Pool = {
   balance0: bigint;
   balance1: bigint;
 };
+/** `supply` is how much of the pool's own token exists: a V2 position is a share of it. */
+export type V2Pool = PoolState & { version: "v2"; supply: bigint };
+export type Pool = V2Pool | (PoolState & { version: "v3" | "v4" });
 
 export type Position = {
+  /** The position's NFT; 0 on V2, which has none. */
   tokenId: bigint;
   pool: Pool;
   tickLower: number;
   tickUpper: number;
+  /** On V2, the wallet's balance of the pool's own token. */
   liquidity: bigint;
   /** What the liquidity is worth at the current price. */
   amount0: bigint;
   amount1: bigint;
-  /** Fees (and anything already withdrawn but not collected) waiting to be collected. */
+  /** Fees (and anything already withdrawn but not collected) waiting to be collected. None on V2: they are in the amounts above. */
   fees0: bigint;
   fees1: bigint;
   inRange: boolean;
@@ -124,7 +129,7 @@ async function readPoolState(addresses: `0x${string}`[], tokens: [Token, Token][
   });
 }
 
-const byAddress = (a: Token, b: Token): [Token, Token] =>
+export const byAddress = (a: Token, b: Token): [Token, Token] =>
   a.address.toLowerCase() < b.address.toLowerCase() ? [a, b] : [b, a];
 
 /** Every V3 pool that exists between the listed tokens, across the four fee tiers. */
@@ -168,8 +173,11 @@ export async function loadPool(address: `0x${string}`): Promise<Pool> {
       { address, abi: POOL_ABI, functionName: "token0" },
       { address, abi: POOL_ABI, functionName: "token1" },
       { address, abi: POOL_ABI, functionName: "fee" },
+      // The factory always answers: when it did not, the RPC failed and the address may well be a pool.
+      { address: POOL_FACTORY as `0x${string}`, abi: FACTORY_ABI, functionName: "getPool", args: [zeroAddress, zeroAddress, 0] },
     ] as const,
   });
+  if (shape[3].status === "failure") throw shape[3].error;
   const [token0, token1, fee] = shape.map((entry) => entry.result) as [`0x${string}` | undefined, `0x${string}` | undefined, number | undefined];
   if (!token0 || !token1 || fee === undefined) throw new Error("Not a Uniswap V3 pool");
   const official = await client.readContract({ address: POOL_FACTORY as `0x${string}`, abi: FACTORY_ABI, functionName: "getPool", args: [token0, token1, fee] });

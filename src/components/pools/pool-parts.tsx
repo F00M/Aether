@@ -4,7 +4,7 @@ import type { CSSProperties, ReactNode } from "react";
 import Link from "next/link";
 import { formatUnits } from "viem";
 
-import { currentPrice, feeLabel, formatPriceValue, formatTokenAmount, isFullRange, isListed, orientationOf, shownRange, versionLabel } from "@/components/pools/pool-format";
+import { currentPrice, feeLabel, formatPriceValue, formatTokenAmount, isFullRange, isListed, orientationOf, shareLabel, shownRange, versionLabel } from "@/components/pools/pool-format";
 import { RangeTrack } from "@/components/pools/range-track";
 import { TokenIcon } from "@/components/ui/token-icon";
 import { compact, shortenAddress } from "@/lib/format";
@@ -49,13 +49,15 @@ export function PairTitle({ pool }: { pool: Pool }) {
   );
 }
 
-/** Ids are counted per version, so only the two together name one position. */
-export const positionKey = (position: Position) => `${position.pool.version}-${position.tokenId}`;
+/** NFT ids are counted per version, so only the two together name one position. V2 has none: there it is one per pool. */
+export const positionKey = ({ pool, tokenId }: Position) => `${pool.version}-${pool.version === "v2" ? pool.id : tokenId}`;
 
 /** `linked` makes the pair a link to the pool's page — for everywhere but that page itself. */
 export function PositionCard({ position, linked = false, onRemove, onCollect }: { position: Position; linked?: boolean; onRemove: () => void; onCollect: () => void }) {
   const { pool } = position;
   const orientation = orientationOf(pool);
+  const price = currentPrice(pool, orientation);
+  const unit = `${orientation.quote.symbol} per ${orientation.base.symbol}`;
   const [low, high] = shownRange(pool, orientation, position.tickLower, position.tickUpper);
   const fullRange = isFullRange(pool, position.tickLower, position.tickUpper);
   const hasFees = position.fees0 > 0n || position.fees1 > 0n;
@@ -75,45 +77,63 @@ export function PositionCard({ position, linked = false, onRemove, onCollect }: 
             <PairTitle pool={pool} />
           </span>
         )}
-        <StatusChip position={position} />
+        {pool.version === "v2" ? null : <StatusChip position={position} />}
       </div>
 
-      <div className="mt-4 rounded-field bg-inset px-3.5 pb-1.5 pt-3">
-        <dl className="grid grid-cols-3 gap-2 text-[12px] text-ink-3">
-          <RangeFigure label="Min" value={fullRange ? "0" : formatPriceValue(low)} />
-          <RangeFigure label="Current" value={formatPriceValue(currentPrice(pool, orientation))} align="center" />
-          <RangeFigure label="Max" value={fullRange ? "∞" : formatPriceValue(high)} align="right" />
-        </dl>
-        <div className="mt-2">
-          <RangeTrack low={low} high={high} price={currentPrice(pool, orientation)} fullRange={fullRange} tone={closed ? "muted" : position.inRange ? "accent" : "warn"} />
-        </div>
-        <p className="text-center text-[12px] text-ink-3">
-          {orientation.quote.symbol} per {orientation.base.symbol}
-          {fullRange ? " · full range" : ""}
-        </p>
-      </div>
+      {/* V2 has no range, no NFT, and its fees stay in the liquidity. */}
+      {pool.version === "v2" ? (
+        <>
+          <dl className="mt-4 grid grid-cols-[auto_minmax(0,1fr)] gap-3 rounded-field bg-inset px-3.5 py-3 text-[12px] text-ink-3">
+            <CardFigure label="Pool share" value={shareLabel(position.liquidity, pool.supply)} />
+            <CardFigure label="Current price" value={`${formatPriceValue(price)} ${unit}`} align="right" />
+          </dl>
+          <div className="mt-3">
+            <Holdings label="Liquidity, fees included" pool={pool} amount0={position.amount0} amount1={position.amount1} />
+          </div>
+          <button type="button" onClick={onRemove} className={`mt-4 ${outlineButton}`}>
+            Remove
+          </button>
+        </>
+      ) : (
+        <>
+          <div className="mt-4 rounded-field bg-inset px-3.5 pb-1.5 pt-3">
+            <dl className="grid grid-cols-3 gap-2 text-[12px] text-ink-3">
+              <CardFigure label="Min" value={fullRange ? "0" : formatPriceValue(low)} />
+              <CardFigure label="Current" value={formatPriceValue(price)} align="center" />
+              <CardFigure label="Max" value={fullRange ? "∞" : formatPriceValue(high)} align="right" />
+            </dl>
+            <div className="mt-2">
+              <RangeTrack low={low} high={high} price={price} fullRange={fullRange} tone={closed ? "muted" : position.inRange ? "accent" : "warn"} />
+            </div>
+            <p className="text-center text-[12px] text-ink-3">
+              {unit}
+              {fullRange ? " · full range" : ""}
+            </p>
+          </div>
 
-      <div className="mt-3 grid grid-cols-2 gap-3">
-        <Holdings label="Liquidity" pool={pool} amount0={position.amount0} amount1={position.amount1} />
-        <Holdings label="Unclaimed fees" pool={pool} amount0={position.fees0} amount1={position.fees1} highlight={hasFees} />
-      </div>
+          <div className="mt-3 grid grid-cols-2 gap-3">
+            <Holdings label="Liquidity" pool={pool} amount0={position.amount0} amount1={position.amount1} />
+            <Holdings label="Unclaimed fees" pool={pool} amount0={position.fees0} amount1={position.fees1} highlight={hasFees} />
+          </div>
 
-      <div className="mt-4 flex flex-wrap items-center gap-2">
-        <button type="button" onClick={onCollect} disabled={!hasFees} className={hasFees ? accentButton : `${outlineButton} disabled:cursor-not-allowed disabled:text-ink-3 disabled:hover:bg-surface`}>
-          Collect fees
-        </button>
-        <button type="button" onClick={onRemove} className={outlineButton}>
-          Remove
-        </button>
-        <span className="nums ml-auto text-[12px] text-ink-3" title={`Uniswap ${versionLabel(pool)} position NFT`}>
-          #{position.tokenId.toString()}
-        </span>
-      </div>
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <button type="button" onClick={onCollect} disabled={!hasFees} className={hasFees ? accentButton : `${outlineButton} disabled:cursor-not-allowed disabled:text-ink-3 disabled:hover:bg-surface`}>
+              Collect fees
+            </button>
+            <button type="button" onClick={onRemove} className={outlineButton}>
+              Remove
+            </button>
+            <span className="nums ml-auto text-[12px] text-ink-3" title={`Uniswap ${versionLabel(pool)} position NFT`}>
+              #{position.tokenId.toString()}
+            </span>
+          </div>
+        </>
+      )}
     </>
   );
 }
 
-function RangeFigure({ label, value, align = "left" }: { label: string; value: string; align?: "left" | "center" | "right" }) {
+function CardFigure({ label, value, align = "left" }: { label: string; value: string; align?: "left" | "center" | "right" }) {
   return (
     <div className={`min-w-0 ${align === "center" ? "text-center" : align === "right" ? "text-right" : ""}`}>
       <dt>{label}</dt>

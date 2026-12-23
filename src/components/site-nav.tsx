@@ -136,11 +136,13 @@ function PageLinks({ layout, onNavigate }: { layout: "rail" | "drawer"; onNaviga
   // demand: the menu ships on every page and shouldn't carry the pool and history readers.
   const warm = (href: string) => {
     if (href === "/") return;
-    void import("@/lib/queries").then(({ lockTermsQuery, poolsQuery, positionsQuery, statsQuery, v4PoolsQuery, v4PositionsQuery }) => {
+    void import("@/lib/queries").then(({ lockTermsQuery, poolsQuery, positionsQuery, statsQuery, v2PoolsQuery, v2PositionsQuery, v4PoolsQuery, v4PositionsQuery }) => {
       if (href === "/pools") {
+        void queryClient.prefetchQuery(v2PoolsQuery());
         void queryClient.prefetchQuery(poolsQuery());
         void queryClient.prefetchQuery(v4PoolsQuery());
         if (address) {
+          void queryClient.prefetchQuery(v2PositionsQuery(address));
           void queryClient.prefetchQuery(positionsQuery(address));
           void queryClient.prefetchQuery(v4PositionsQuery(address));
         }

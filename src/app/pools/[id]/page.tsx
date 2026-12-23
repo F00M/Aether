@@ -11,7 +11,7 @@ export const metadata: Metadata = {
 
 export default async function PoolPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  // A V3 pool goes by its contract address, a V4 pool by its 32-byte id.
+  // A V2 or V3 pool goes by its contract address, a V4 pool by its 32-byte id.
   if (!/^0x([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(id)) notFound();
 
   return (

@@ -104,6 +104,14 @@ export function formatTokenAmount(amount: bigint, decimals: number): string {
 }
 
 export const feeLabel = (fee: number) => `${fee / 10_000}%`;
+
+/** How much of `whole` a part is, as a percentage. */
+export function shareLabel(part: bigint, whole: bigint): string {
+  if (part === 0n || whole === 0n) return "0%";
+  const percent = (Number(part) / Number(whole)) * 100;
+  return percent < 0.01 ? "<0.01%" : `${percent.toLocaleString("en-US", { maximumFractionDigits: 2 })}%`;
+}
+
 export const versionLabel = (pool: Pool) => pool.version.toUpperCase();
 /** Tokens outside the app's list are named by whoever deployed them; show which contract it is. */
 export const isListed = (token: Token) => (TOKENS as Token[]).some((entry) => sameAddress(entry, token.address));

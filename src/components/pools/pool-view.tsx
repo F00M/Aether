@@ -30,7 +30,8 @@ type Dialog = { kind: "remove" | "collect"; position: Position } | null;
 
 // The answers a retry would not change, in the words of the page.
 const REFUSALS: Record<string, string> = {
-  "Not a Uniswap V3 pool": "There is no Uniswap V3 pool at this address.",
+  // V2 is asked last, after V3 (see poolQuery).
+  "Not a Uniswap V2 pool": "There is no Uniswap V2 or V3 pool at this address.",
   "Not a Uniswap V4 pool": "There is no Uniswap V4 pool with this id.",
   "This pool uses a hook": "This Uniswap V4 pool runs a hook, its own code on every deposit and withdrawal. Only pools without one are supported here.",
 };
@@ -62,7 +63,7 @@ function LoadedPool({ pool }: { pool: Pool }) {
 
   const key = pool.id.toLowerCase();
   const history = useQuery({ queryKey: ["aether-pool-history", key], queryFn: () => loadPoolHistory(pool), refetchInterval: HISTORY_REFRESH_MS, staleTime: 60_000 });
-  const profile = useQuery({ queryKey: ["aether-pool-liquidity", key], queryFn: () => loadLiquidityProfile(pool), refetchInterval: PROFILE_REFRESH_MS });
+  const profile = useQuery({ queryKey: ["aether-pool-liquidity", key], queryFn: () => loadLiquidityProfile(pool), refetchInterval: PROFILE_REFRESH_MS, enabled: pool.version !== "v2" });
   const owned = usePositions(account);
   const mine = owned.positions.filter((position) => position.pool.id.toLowerCase() === key);
 
@@ -113,10 +114,12 @@ function LoadedPool({ pool }: { pool: Pool }) {
         <section className={`${card} min-w-0 p-4 sm:p-5 lg:col-start-2 lg:row-span-4 lg:row-start-1`}>
           <h2 className="mb-3.5 text-[15px] font-semibold tracking-tight">Add liquidity</h2>
           {hasPrice(pool, orientation) ? (
-            <AddLiquidityForm pool={pool} profile={profile.data} />
+            <AddLiquidityForm pool={pool} profile={profile.data} owned={mine.reduce((sum, position) => sum + position.liquidity, 0n)} />
           ) : (
             <p className="rounded-field border border-line bg-inset px-3.5 py-3 text-[13px] leading-relaxed text-ink-2">
-              The last trade emptied this pool and left it without a usable price. Anything deposited now would be sold at that price, so deposits are off.
+              {pool.version === "v2"
+                ? "This pool holds nothing, so it has no price to deposit at. Deposits are off."
+                : "The last trade emptied this pool and left it without a usable price. Anything deposited now would be sold at that price, so deposits are off."}
             </p>
           )}
         </section>
@@ -174,7 +177,7 @@ function LoadedPool({ pool }: { pool: Pool }) {
             </div>
           ) : mine.length ? (
             <section className="min-w-0 lg:col-start-1 lg:row-start-4">
-              <h2 className="mb-3 text-[15px] font-semibold tracking-tight">Your positions in this pool</h2>
+              <h2 className="mb-3 text-[15px] font-semibold tracking-tight">Your {mine.length === 1 ? "position" : "positions"} in this pool</h2>
               <ul className="grid gap-3 sm:gap-4">
                 {mine.map((position, index) => (
                   <li key={positionKey(position)} className={`${card} animate-rise min-w-0 p-4 sm:p-5`} style={stagger(index)}>

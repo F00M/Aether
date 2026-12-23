@@ -14,7 +14,7 @@ import { usePositions } from "@/components/pools/use-positions";
 import { Segmented } from "@/components/ui/segmented";
 import { TOKENS } from "@/config/tokens";
 import { compact, formatFigure, formatUsdc } from "@/lib/format";
-import { poolsDayQuery, poolsQuery, v4PoolsQuery } from "@/lib/queries";
+import { poolsDayQuery, poolsQuery, v2PoolsQuery, v4PoolsQuery } from "@/lib/queries";
 import { V3_FEE_TIERS, isWeth, type Pool, type PoolVersion, type Position } from "@/swap/liquidity";
 import type { PoolDay } from "@/swap/poolData";
 import { usdcPrices, type UsdcPrices } from "@/swap/poolPrices";
@@ -23,6 +23,7 @@ import type { Token } from "@/swap/types";
 const REFRESH_MS = 60_000;
 const DAY_REFRESH_MS = 5 * 60_000;
 const NO_PRICES: UsdcPrices = new Map();
+const NO_TRADES: PoolDay = { volume0: 0, volume1: 0, trades: 0 };
 
 type Tab = "pools" | "positions";
 type Dialog = { kind: "remove" | "collect"; position: Position } | null;
@@ -32,20 +33,32 @@ export function PoolsView() {
   const [tab, setTab] = useState<Tab>("pools");
   const [dialog, setDialog] = useState<Dialog>(null);
 
+  const v2 = useQuery({ ...v2PoolsQuery(), refetchInterval: REFRESH_MS });
   const v3 = useQuery({ ...poolsQuery(), refetchInterval: REFRESH_MS });
   const v4 = useQuery({ ...v4PoolsQuery(), refetchInterval: REFRESH_MS });
-  // Both, or nothing yet: the two are listed by pair, so the later one would land between the rows
-  // already on screen. A version that failed for good leaves the other's list up.
-  const loading = v3.isPending || v4.isPending;
+  const reads = [
+    { version: "V2", query: v2 },
+    { version: "V3", query: v3 },
+    { version: "V4", query: v4 },
+  ];
+  // All of them, or nothing yet: they are listed by pair, so a later one would land between the rows
+  // already on screen. A version that failed for good leaves the others' list up.
+  const loading = reads.some(({ query }) => query.isPending);
   const [pools, prices] = useMemo(() => {
-    if (loading || (!v3.data && !v4.data)) return [undefined, NO_PRICES];
-    const all = [...(v3.data ?? []), ...(v4.data ?? [])];
+    if (loading || (!v2.data && !v3.data && !v4.data)) return [undefined, NO_PRICES];
+    const all = [...(v2.data ?? []), ...(v3.data ?? []), ...(v4.data ?? [])];
     const worth = usdcPrices(all);
     return [byPair(all, worth), worth];
-  }, [loading, v3.data, v4.data]);
-  const day = useQuery({ ...poolsDayQuery(pools), enabled: Boolean(pools?.length), refetchInterval: DAY_REFRESH_MS, staleTime: 60_000 });
+  }, [loading, v2.data, v3.data, v4.data]);
+  const day = useQuery({
+    ...poolsDayQuery(pools),
+    enabled: Boolean(pools?.length),
+    // One that failed is not left for as long as one that is only getting old.
+    refetchInterval: ({ state }) => (state.status === "error" ? REFRESH_MS : DAY_REFRESH_MS),
+    staleTime: 60_000,
+  });
   const owned = usePositions(address);
-  const missing = [v3, v4].filter((query) => query.isError && !query.data);
+  const missing = reads.filter(({ query }) => query.isError && !query.data);
 
   return (
     <div className="space-y-5">
@@ -75,17 +88,18 @@ export function PoolsView() {
           <PoolBrowser
             pools={pools}
             prices={prices}
-            day={day.data?.byPool}
+            day={day.data}
             dayLoading={day.isPending && Boolean(pools?.length)}
             loading={loading}
-            missing={!pools || !missing.length ? null : v3.data ? "V4" : "V3"}
-            refreshing={(v3.isFetching || v4.isFetching) && !loading}
-            onRetry={() => missing.forEach((query) => void query.refetch())}
+            missing={pools ? missing.map(({ version }) => version) : []}
+            refreshing={reads.some(({ query }) => query.isFetching) && !loading}
+            onRetry={() => missing.forEach(({ query }) => void query.refetch())}
           />
         ) : (
           <Positions
             connected={Boolean(address)}
             loading={owned.loading}
+            failed={owned.failed}
             missing={owned.missing}
             positions={owned.positions}
             onRetry={owned.retry}
@@ -105,6 +119,7 @@ export function PoolsView() {
 
 const VERSION_OPTIONS = [
   { value: "all", label: "All" },
+  { value: "v2", label: "V2" },
   { value: "v3", label: "V3" },
   { value: "v4", label: "V4" },
 ] as const;
@@ -119,7 +134,7 @@ const WETH_RANK = (TOKENS as Token[]).filter((token) => token.address !== "ETH")
 const SHALLOW_SHARE = 0.01;
 
 /**
- * The pools of both versions in one list: pair by pair in the order of the token list (ETH and
+ * The pools of every version in one list: pair by pair in the order of the token list (ETH and
  * WETH count as one), the deepest pool of a pair first. Anyone can open a V4 pool at any fee, so a
  * pair like ETH / USDC has dozens with next to nothing in them; those go below every pair's real
  * pools, and the ones that cannot trade at all below those.
@@ -149,11 +164,12 @@ function PoolBrowser({
 }: {
   pools: Pool[] | undefined;
   prices: UsdcPrices;
+  /** The last day's trades by pool; none while they load, or when they could not be read. */
   day: Map<string, PoolDay> | undefined;
   dayLoading: boolean;
   loading: boolean;
-  /** The version whose pools could not be read, when the other's are shown. */
-  missing: string | null;
+  /** The versions whose pools could not be read, when the others' are shown. */
+  missing: string[];
   refreshing: boolean;
   onRetry: () => void;
 }) {
@@ -224,7 +240,7 @@ function PoolBrowser({
         </p>
       </div>
 
-      {missing ? <MissingNote what={`Uniswap ${missing} pools`} onRetry={onRetry} /> : null}
+      {missing.length ? <MissingNote what={`Uniswap ${missing.join(" and ")} pools`} onRetry={onRetry} /> : null}
 
       {shown.length ? (
         <>
@@ -240,7 +256,7 @@ function PoolBrowser({
             <ul>
               {shown.map((pool, index) => (
                 <li key={pool.id} className="animate-rise border-b border-line last:border-0" style={stagger(index)}>
-                  <PoolRow pool={pool} prices={prices} day={day?.get(pool.id.toLowerCase())} dayLoading={dayLoading} />
+                  <PoolRow pool={pool} prices={prices} day={day && (day.get(pool.id.toLowerCase()) ?? NO_TRADES)} dayLoading={dayLoading} />
                 </li>
               ))}
             </ul>
@@ -277,7 +293,7 @@ function PoolRow({ pool, prices, day, dayLoading }: { pool: Pool; prices: UsdcPr
   const unit = unitOf(pool, orientation, prices);
   const summary = unit ? summarizeDay(pool, orientation, unit, day) : null;
   const pending = <span className="skeleton inline-block h-3.5 w-12 rounded align-middle" aria-label="Loading" />;
-  const apr = !liquid || !summary || summary.apr === null ? "—" : `${summary.apr >= 1000 ? compact(summary.apr) : summary.apr.toFixed(2)}%`;
+  const apr = !day || !liquid || !summary || summary.apr === null ? "—" : `${summary.apr >= 1000 ? compact(summary.apr) : summary.apr.toFixed(2)}%`;
   const withUnit = (figure: string, symbol: string) => (
     <>
       {figure}
@@ -356,6 +372,7 @@ function PoolSkeletons() {
 function Positions({
   connected,
   loading,
+  failed,
   missing,
   positions,
   onRetry,
@@ -365,6 +382,8 @@ function Positions({
 }: {
   connected: boolean;
   loading: boolean;
+  /** True when no version's positions could be read. */
+  failed: boolean;
   /** The versions whose positions could not be read. */
   missing: string[];
   positions: Position[];
@@ -407,7 +426,7 @@ function Positions({
       </ul>
     );
   }
-  if (missing.length === 2) {
+  if (failed) {
     return (
       <Notice
         text="Your positions could not be loaded from the RPC."
@@ -419,13 +438,13 @@ function Positions({
       />
     );
   }
-  const note = missing.length ? <MissingNote what={`Your Uniswap ${missing[0]} positions`} onRetry={onRetry} /> : null;
+  const note = missing.length ? <MissingNote what={`Your Uniswap ${missing.join(" and ")} positions`} onRetry={onRetry} /> : null;
   if (!positions.length) {
     return (
       note ?? (
       <Notice
         icon={<LayersIcon />}
-        text="This wallet has no open positions. Pick a pool, choose a price range, and it will show up here."
+        text="This wallet has no open positions. Add liquidity to a pool, and it will show up here."
         action={
           <button type="button" onClick={onBrowse} className={solidButton}>
             Browse pools

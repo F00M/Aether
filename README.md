@@ -46,8 +46,8 @@ owner can replace.
 
 ## Liquidity
 
-Liquidity is provided to Uniswap V3 pools directly. The position belongs to the wallet that opened
-it and does not pass through Aether's contract.
+Liquidity is provided to Uniswap V2, V3 and V4 pools directly. A position belongs to the wallet that
+opened it and does not pass through Aether's contract.
 
 ## Statistics
 

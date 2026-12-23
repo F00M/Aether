@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
 import { erc20Abi, formatUnits, parseUnits } from "viem";
-import { useAccount, useBalance, usePublicClient, useReadContracts, useSendTransaction, useSignTypedData, useSwitchChain, useWriteContract } from "wagmi";
+import { useAccount, useBalance, usePublicClient, useReadContracts, useSendTransaction, useSignTypedData, useSwitchChain } from "wagmi";
 
 import { LiquidityRange } from "@/components/pools/liquidity-range";
 import {
@@ -14,17 +14,21 @@ import {
   formatTokenAmount,
   isFullRange,
   orientationOf,
+  shareLabel,
   shownPriceAtTick,
   shownRange,
   tickAtShownPrice,
 } from "@/components/pools/pool-format";
 import { TxNotice, describeError, type TxState } from "@/components/pools/tx-state";
+import { useApproval } from "@/components/pools/use-approval";
 import { Segmented } from "@/components/ui/segmented";
 import { notify } from "@/components/ui/toaster";
 import { TokenIcon } from "@/components/ui/token-icon";
 import { sanitizeAmount, trimDecimals } from "@/lib/amount-input";
+import { gasToSend } from "@/lib/gas";
 import { refreshAfterLiquidity } from "@/lib/queries";
 import { buildMintCall, deadlineIn, isNative, isWeth, planDeposit, wethPayableInEth, withHeadroom, withTolerance, type Pool } from "@/swap/liquidity";
+import { V2_SPENDER, buildV2AddCall, planV2Deposit } from "@/swap/liquidityV2";
 import { PERMIT2, buildV4MintCall, permitFor, permitTypedData } from "@/swap/liquidityV4";
 import { liquidityAt, type LiquidityProfile } from "@/swap/poolData";
 import { V3_POSITION_MANAGER, WETH } from "@/swap/quoteConfig";
@@ -32,8 +36,9 @@ import type { Token } from "@/swap/types";
 import { fullRangeTicks, nearestUsableTick, rangeSides, tickAtPrice } from "@/swap/v3Math";
 
 const SEPOLIA_ID = 11155111;
-// Who the tokens are approved to: V3's position manager takes them itself, V4's through Permit2.
-const SPENDER = { v3: V3_POSITION_MANAGER as `0x${string}`, v4: PERMIT2 };
+// Who the tokens are approved to: V2's router and V3's position manager take them themselves, V4's
+// position manager through Permit2.
+const SPENDER = { v2: V2_SPENDER, v3: V3_POSITION_MANAGER as `0x${string}`, v4: PERMIT2 };
 // How far the price may move between signing and landing before the deposit reverts instead.
 const TOLERANCE_BPS = 100n;
 const DEADLINE_SECONDS = 1200;
@@ -70,18 +75,29 @@ function curveLookup(profile: LiquidityProfile, pool: Pool) {
 }
 
 /**
- * Opens a Uniswap V3 or V4 position in `pool`: pick the range on the pool's liquidity curve, fix
- * the amount of one token, and the other follows.
+ * Adds liquidity to `pool`: fix the amount of one token, and the other follows. On V3 and V4 that
+ * opens a position in a range picked on the pool's liquidity curve; on V2 it is a share of the pool,
+ * spread over every price.
  */
-export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: LiquidityProfile | undefined }) {
+export function AddLiquidityForm({
+  pool,
+  profile,
+  owned,
+}: {
+  pool: Pool;
+  /** The pool's liquidity across prices, once it is read. V2 has none. */
+  profile: LiquidityProfile | undefined;
+  /** The liquidity the wallet already has in the pool. */
+  owned: bigint;
+}) {
   const { address, chain } = useAccount();
   const publicClient = usePublicClient();
   const queryClient = useQueryClient();
   const { openConnectModal } = useConnectModal();
   const { switchChainAsync } = useSwitchChain();
-  const { writeContractAsync } = useWriteContract();
   const { sendTransactionAsync } = useSendTransaction();
   const { signTypedDataAsync } = useSignTypedData();
+  const isV2 = pool.version === "v2";
   const isV4 = pool.version === "v4";
   const spender = SPENDER[pool.version];
 
@@ -96,6 +112,7 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
   const [fixed, setFixed] = useState<{ side: Side; text: string }>({ side: order[0], text: "" });
   const [payWithEth, setPayWithEth] = useState(true);
   const [tx, setTx] = useState<TxState>({ kind: "idle" });
+  const approve = useApproval(setTx);
 
   const usesEth = payWithEth && wethPayableInEth(pool);
   const paysEth = (side: Side) => isNative(tokens[side]) || (usesEth && isWeth(tokens[side]));
@@ -122,7 +139,7 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
   };
   const allowanceOf = (side: Side): bigint => (reads.data ? (reads.data[2 + side] as bigint) : 0n);
 
-  const { needs0, needs1 } = rangeSides(pool.tick, tickLower, tickUpper);
+  const { needs0, needs1 } = isV2 ? { needs0: true, needs1: true } : rangeSides(pool.tick, tickLower, tickUpper);
   const needs = [needs0, needs1] as const;
   let fixedAmount = 0n;
   try {
@@ -130,10 +147,13 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
   } catch {
     // More decimals than the token has: treated as no amount until it is corrected.
   }
-  const plan = planDeposit({ pool, tickLower, tickUpper, amount: fixedAmount, side: fixed.side });
+  const plan =
+    pool.version === "v2"
+      ? planV2Deposit({ pool, amount: fixedAmount, side: fixed.side })
+      : planDeposit({ pool, tickLower, tickUpper, amount: fixedAmount, side: fixed.side });
   const amounts: [bigint, bigint] = [plan.amount0, plan.amount1];
-  // V3 is told the amounts and takes no more than them. V4 is told the liquidity, and what that
-  // costs follows the price until the deposit lands, so it is allowed a little above them.
+  // V2 and V3 are told the amounts and take no more than them. V4 is told the liquidity, and what
+  // that costs follows the price until the deposit lands, so it is allowed a little above them.
   const mostTaken = (side: Side) => (isV4 ? withHeadroom(amounts[side], TOLERANCE_BPS) : amounts[side]);
   const shownAmount = (side: Side) =>
     fixed.side === side ? fixed.text : amounts[side] > 0n ? trimDecimals(formatUnits(amounts[side], tokens[side].decimals), 8) : "";
@@ -172,19 +192,20 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
   const needsApproval = (side: Side) => amounts[side] > 0n && !paysEth(side) && allowanceOf(side) < mostTaken(side);
   const busy = tx.kind === "working";
 
-  const v3Call = (recipient: `0x${string}`) =>
-    buildMintCall({
-      pool,
-      tickLower,
-      tickUpper,
-      amount0Desired: amounts[0],
-      amount1Desired: amounts[1],
-      amount0Min: withTolerance(amounts[0], TOLERANCE_BPS),
-      amount1Min: withTolerance(amounts[1], TOLERANCE_BPS),
+  /** V2 and V3 take the two amounts, or as much of them as fits the price when the deposit lands. */
+  const directCall = (recipient: `0x${string}`) => {
+    const [amount0, amount1] = amounts;
+    const terms = {
+      amount0Min: withTolerance(amount0, TOLERANCE_BPS),
+      amount1Min: withTolerance(amount1, TOLERANCE_BPS),
       recipient,
       deadline: deadlineIn(DEADLINE_SECONDS),
       payWithEth: usesEth,
-    });
+    };
+    return pool.version === "v2"
+      ? buildV2AddCall({ pool, amount0, amount1, ...terms })
+      : buildMintCall({ pool, tickLower, tickUpper, amount0Desired: amount0, amount1Desired: amount1, ...terms });
+  };
 
   /** Permit2 passes the tokens on only with a signed permission; the wallet is asked for it here. */
   const v4Call = async (recipient: `0x${string}`) => {
@@ -237,36 +258,30 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
       const granted = await Promise.all(
         spent.map((side) => publicClient.readContract({ address: tokens[side].address as `0x${string}`, abi: erc20Abi, functionName: "allowance", args: [address, spender] })),
       );
-      for (const side of spent.filter((entry, index) => granted[index] < mostTaken(entry))) {
-        const token = tokens[side];
-        setTx({ kind: "working", label: `Approve ${token.symbol} in your wallet…` });
-        // Only what this deposit can take: no standing allowance is left behind.
-        const hash = await writeContractAsync({ address: token.address as `0x${string}`, abi: erc20Abi, functionName: "approve", args: [spender, mostTaken(side)] });
-        setTx({ kind: "working", label: `Waiting for the ${token.symbol} approval to confirm…` });
-        notify({ id: hash, hash, status: "pending", title: "Approval submitted", detail: token.symbol });
-        const receipt = await publicClient.waitForTransactionReceipt({ hash });
-        notify({ id: hash, hash, status: receipt.status === "success" ? "success" : "error", title: receipt.status === "success" ? "Approval confirmed" : "Approval failed" });
-        if (receipt.status !== "success") throw new Error(`The ${token.symbol} approval reverted`);
+      const missing = spent.filter((side, index) => granted[index] < mostTaken(side));
+      for (const side of missing) {
+        await approve({ token: tokens[side].address as `0x${string}`, symbol: tokens[side].symbol, spender, amount: mostTaken(side) });
         void reads.refetch();
       }
 
       setTx({ kind: "working", label: "Checking the deposit…" });
-      const call = isV4 ? await v4Call(address) : v3Call(address);
+      const call = isV4 ? await v4Call(address) : directCall(address);
       setTx({ kind: "working", label: "Checking the deposit…" });
-      // A dry run from the wallet's own address: a deposit that would revert is caught here, not on-chain.
-      try {
-        await publicClient.call({ account: address, to: call.to, data: call.data, value: call.value });
-      } catch {
-        throw new Error("This deposit would fail right now — the pool price has just moved. Try again.");
-      }
+      // A deposit that would revert is caught here, not on-chain.
+      const gas = await gasToSend(
+        publicClient,
+        { account: address, ...call },
+        { afterApproval: missing.length > 0, refusal: "This deposit would fail right now — the pool price has just moved. Try again." },
+      );
 
       setTx({ kind: "working", label: "Confirm the deposit in your wallet…" });
-      const hash = await sendTransactionAsync({ to: call.to, data: call.data, value: call.value });
+      const hash = await sendTransactionAsync({ ...call, gas });
       setTx({ kind: "working", label: "Adding liquidity…" });
       const pair = `${orientation.base.symbol} / ${orientation.quote.symbol}`;
       notify({ id: hash, hash, status: "pending", title: "Deposit submitted", detail: pair });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
-      notify({ id: hash, hash, status: receipt.status === "success" ? "success" : "error", title: receipt.status === "success" ? "Position opened" : "Deposit failed" });
+      const added = isV2 ? "Liquidity added" : "Position opened";
+      notify({ id: hash, hash, status: receipt.status === "success" ? "success" : "error", title: receipt.status === "success" ? added : "Deposit failed" });
       if (receipt.status !== "success") throw new Error("The deposit reverted on-chain");
       setTx({ kind: "idle" });
       setFixed((current) => ({ ...current, text: "" }));
@@ -290,42 +305,54 @@ export function AddLiquidityForm({ pool, profile }: { pool: Pool; profile: Liqui
   return (
     <div className="space-y-5">
       <section>
-        <div className="flex items-center justify-between gap-3 rounded-field border border-line px-3.5 py-2.5 text-[13px]">
-          <span className="text-ink-2">Current price</span>
-          <span className="nums text-ink">
-            1 {orientation.base.symbol} = {formatPriceValue(price)} {orientation.quote.symbol}
-          </span>
-        </div>
+        <dl className="space-y-2 rounded-field border border-line px-3.5 py-2.5 text-[13px]">
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-ink-2">Current price</dt>
+            <dd className="nums text-ink">
+              1 {orientation.base.symbol} = {formatPriceValue(price)} {orientation.quote.symbol}
+            </dd>
+          </div>
+          {pool.version === "v2" ? (
+            <div className="flex items-center justify-between gap-3">
+              <dt className="text-ink-2">Your share of the pool</dt>
+              <dd className="nums text-ink">{shareLabel(owned + plan.liquidity, pool.supply + plan.liquidity)}</dd>
+            </div>
+          ) : null}
+        </dl>
 
-        <div className="mt-3">
-          <LiquidityRange
-            low={low}
-            high={high}
-            price={price}
-            fullRange={fullRange}
-            inRange={needs0 && needs1}
-            liquidityAtPrice={liquidityAtPrice}
-            onChange={(edge, value) => setEdge(edge, tickAtShownPrice(pool, orientation, value))}
-            onNudge={nudge}
-          />
-        </div>
+        {isV2 ? null : (
+          <>
+            <div className="mt-3">
+              <LiquidityRange
+                low={low}
+                high={high}
+                price={price}
+                fullRange={fullRange}
+                inRange={needs0 && needs1}
+                liquidityAtPrice={liquidityAtPrice}
+                onChange={(edge, value) => setEdge(edge, tickAtShownPrice(pool, orientation, value))}
+                onNudge={nudge}
+              />
+            </div>
 
-        <Segmented label="Range presets" size="sm" className="mt-3" value={preset} onChange={choosePreset} options={PRESETS.map((entry) => ({ value: entry.id, label: entry.label }))} />
+            <Segmented label="Range presets" size="sm" className="mt-3" value={preset} onChange={choosePreset} options={PRESETS.map((entry) => ({ value: entry.id, label: entry.label }))} />
 
-        <div className="mt-3 grid grid-cols-2 gap-3">
-          {(["low", "high"] as const).map((edge) => (
-            <PriceField
-              key={edge}
-              label={edge === "low" ? "Min price" : "Max price"}
-              unit={unit}
-              value={edge === "low" ? low : high}
-              current={price}
-              unbounded={fullRange}
-              onCommit={(value) => setEdge(edge, tickAtShownPrice(pool, orientation, value))}
-              onNudge={(direction) => nudge(edge, direction)}
-            />
-          ))}
-        </div>
+            <div className="mt-3 grid grid-cols-2 gap-3">
+              {(["low", "high"] as const).map((edge) => (
+                <PriceField
+                  key={edge}
+                  label={edge === "low" ? "Min price" : "Max price"}
+                  unit={unit}
+                  value={edge === "low" ? low : high}
+                  current={price}
+                  unbounded={fullRange}
+                  onCommit={(value) => setEdge(edge, tickAtShownPrice(pool, orientation, value))}
+                  onNudge={(direction) => nudge(edge, direction)}
+                />
+              ))}
+            </div>
+          </>
+        )}
 
         {needs0 && needs1 ? null : (
           <p className="mt-2.5 rounded-field border border-warn/25 bg-warn/8 px-3 py-2 text-[12px] leading-relaxed text-warn">

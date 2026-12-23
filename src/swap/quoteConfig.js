@@ -13,6 +13,9 @@ export const STATE_VIEW = '0xE1Dd9c3fA50EDB962E442f60DfBc432e24537E4C'
 export const V3_POSITION_MANAGER = '0x1238536071E1c677A632429e3655c799b22cDA52'
 export const POOL_MANAGER = '0xE03A1074c86CFeDd5C142C4F04F1a1536e203543'
 export const V2_FACTORY = '0xF62c03E08ada871A0bEb309762E260a7a6a880E6'
+// Uniswap V2's Router02 on Sepolia (its factory() is V2_FACTORY, its WETH() is WETH): deposits into
+// V2 pools and withdrawals from them go through it.
+export const V2_ROUTER = '0xeE567Fe1712Faf6149d80dA1E6934E354124CfE3'
 
 // The Aether diamond (EIP-2535, contracts/src/diamond), deployed 2026-09-22 — see
 // contracts/deployments/sepolia.json.
