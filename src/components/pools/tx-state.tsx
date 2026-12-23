@@ -7,18 +7,22 @@ export type TxState =
 
 const EXPLORER = "https://sepolia.etherscan.io";
 
-type MaybeRpcError = { name?: string; shortMessage?: string; message?: string };
+type MaybeRpcError = { name?: string; shortMessage?: string; details?: string; message?: string };
 
 export function isUserRejection(error: unknown): boolean {
   const e = error as MaybeRpcError;
   return e?.name === "UserRejectedRequestError" || /user rejected|user denied|rejected the request/i.test(`${e?.shortMessage ?? ""} ${e?.message ?? ""}`);
 }
 
+// What viem puts for an error it has no words for; what the wallet itself said is then in `details`.
+const WORDLESS = /^(an unknown rpc error|an internal error|missing or invalid parameters|transaction creation failed)/i;
+
 /** A wallet or RPC error as one sentence a person can act on. */
 export function describeError(error: unknown, fallback: string): string {
   if (isUserRejection(error)) return "Rejected in the wallet. Nothing was sent.";
   const e = error as MaybeRpcError;
-  return e?.shortMessage || e?.message?.split("\n")[0] || fallback;
+  const said = WORDLESS.test(e?.shortMessage ?? "") ? e.details : "";
+  return (said || e?.shortMessage || e?.message)?.split("\n")[0].slice(0, 200) || fallback;
 }
 
 export function TxNotice({ state }: { state: TxState }) {

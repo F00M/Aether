@@ -6,6 +6,7 @@ import { useAccount, usePublicClient, useSendTransaction, useSwitchChain, useWri
 import { describeError, type TxState } from "@/components/pools/tx-state";
 import { notify } from "@/components/ui/toaster";
 import { formatAmount } from "@/lib/format";
+import { gasToSend } from "@/lib/gas";
 import { refreshAfterLock } from "@/lib/queries";
 import { AETHER } from "@/swap/aetherLock";
 
@@ -48,6 +49,7 @@ export function useLockTransaction() {
         return false;
       }
       setTx({ kind: "working", label: "Checking…" });
+      let afterApproval = false;
       if (approve) {
         // Asked of the chain, not of the last read: an approval from an attempt that was then called
         // off still stands, and must not be paid for twice.
@@ -61,10 +63,13 @@ export function useLockTransaction() {
           const approved = receipt.status === "success";
           notify({ id: hash, hash, status: approved ? "success" : "error", title: approved ? "Approval confirmed" : "Approval failed" });
           if (!approved) throw new Error("The approval reverted on-chain");
+          afterApproval = true;
+          setTx({ kind: "working", label: "Checking…" });
         }
       }
+      const gas = await gasToSend(publicClient, { account: address, to, data }, { afterApproval, refusal: "This would fail right now. Try again in a few seconds." });
       setTx({ kind: "working", label: "Confirm in your wallet…" });
-      const hash = await sendTransactionAsync({ to, data });
+      const hash = await sendTransactionAsync({ to, data, gas });
       setTx({ kind: "working", label: "Waiting for confirmation…" });
       notify({ id: hash, hash, status: "pending", title: submitted, detail });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
