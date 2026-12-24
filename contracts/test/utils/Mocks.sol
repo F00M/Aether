@@ -48,6 +48,25 @@ contract MockToken {
     }
 }
 
+contract MockUsdc is MockToken {
+    uint8 public decimals;
+    mapping(address => uint256) public nonces;
+
+    constructor(uint256 taxBps_, uint8 decimals_) MockToken(taxBps_) {
+        decimals = decimals_;
+    }
+
+    function permit(address owner, address spender, uint256 value, uint256, uint8, bytes32 r, bytes32) external {
+        require(r == signatureOf(owner, spender, value), "signature");
+        nonces[owner]++;
+        allowances[owner][spender] = value;
+    }
+
+    function signatureOf(address owner, address spender, uint256 value) public view returns (bytes32) {
+        return keccak256(abi.encode(owner, spender, value, nonces[owner]));
+    }
+}
+
 contract ReentrantToken is MockToken(0) {
     address private target;
     bytes private payload;

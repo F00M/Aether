@@ -408,6 +408,7 @@ contract AetherSwapTest is SwapTest {
         require(uint8(AetherSwapFacet.LegType.V3_POOL) == 6, "v3");
         require(uint8(AetherSwapFacet.LegType.V2_PAIR) == 7, "v2");
         require(uint8(AetherSwapFacet.LegType.V4_POOL) == 8, "v4");
+        require(uint8(AetherSwapFacet.LegType.AETHER_USD) == 9, "aUSD");
     }
 
     function test_v2PairPaysItsFormula() public {

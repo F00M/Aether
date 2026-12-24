@@ -2,13 +2,14 @@ pragma solidity ^0.8.24;
 
 import { IERC20V2, IWETH9V2, SafeTransferV2 } from "../libraries/LibAsset.sol";
 import { LibAether } from "../libraries/LibAether.sol";
+import { LibAetherUsd } from "../libraries/LibAetherUsd.sol";
 import { LibFeeDiscount } from "../libraries/LibFeeDiscount.sol";
 import { LibPoolSwap } from "../libraries/LibPoolSwap.sol";
 
 contract AetherSwapFacet {
     using SafeTransferV2 for IERC20V2;
 
-    string public constant VERSION = "3.6.0";
+    string public constant VERSION = "3.7.0";
 
     enum LegType {
         RETIRED_0,
@@ -19,7 +20,8 @@ contract AetherSwapFacet {
         UNWRAP_WETH,
         V3_POOL,
         V2_PAIR,
-        V4_POOL
+        V4_POOL,
+        AETHER_USD
     }
 
     struct V3SingleParams {
@@ -294,6 +296,8 @@ contract AetherSwapFacet {
             LibPoolSwap.swapV2(tokenIn, tokenOut, amountIn, address(this));
         } else if (leg.legType == LegType.V4_POOL) {
             LibPoolSwap.swapV4(leg.tokenIn, leg.tokenOut, amountIn, leg.callData);
+        } else if (leg.legType == LegType.AETHER_USD) {
+            LibAetherUsd.convert(tokenIn, tokenOut, amountIn);
         } else {
             revert InvalidRoute();
         }

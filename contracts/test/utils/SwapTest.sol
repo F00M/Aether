@@ -4,8 +4,10 @@ import { AetherSwapFacet } from "../../src/diamond/facets/AetherSwapFacet.sol";
 import { DexManagerFacet } from "../../src/diamond/facets/DexManagerFacet.sol";
 import { FeeDiscountFacet } from "../../src/diamond/facets/FeeDiscountFacet.sol";
 import { PoolCallbackFacet } from "../../src/diamond/facets/PoolCallbackFacet.sol";
+import { LibAetherUsd } from "../../src/diamond/libraries/LibAetherUsd.sol";
 import { LibFeeDiscount } from "../../src/diamond/libraries/LibFeeDiscount.sol";
 import { LibPoolSwap } from "../../src/diamond/libraries/LibPoolSwap.sol";
+import { AetherUSD } from "../../src/usd/AetherUSD.sol";
 
 interface Vm {
     struct Log {
@@ -14,6 +16,8 @@ interface Vm {
         address emitter;
     }
 
+    function addr(uint256 privateKey) external pure returns (address);
+    function chainId(uint256 id) external;
     function createSelectFork(string calldata url, uint256 blockNumber) external returns (uint256);
     function deal(address account, uint256 amount) external;
     function envOr(string calldata name, string calldata fallback_) external view returns (string memory);
@@ -25,8 +29,10 @@ interface Vm {
     function recordLogs() external;
     function revertToState(uint256 id) external returns (bool);
     function rpc(string calldata url, string calldata method, string calldata params) external returns (bytes memory);
+    function sign(uint256 privateKey, bytes32 digest) external pure returns (uint8 v, bytes32 r, bytes32 s);
     function snapshotState() external returns (uint256);
     function startPrank(address sender) external;
+    function store(address target, bytes32 slot, bytes32 value) external;
     function stopPrank() external;
     function warp(uint256 timestamp) external;
 }
@@ -37,11 +43,33 @@ abstract contract SwapTest {
     bytes32 private constant SWAP_EXECUTED =
         keccak256("SwapExecuted(address,address,address,address,uint256,uint256,uint256)");
 
+    uint256 private constant BLOCKS_BEHIND = 10;
+
+    address private constant CREATE2_FACTORY = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
+    bytes private constant CREATE2_FACTORY_CODE =
+        hex"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3";
+
     address internal alice = address(0xA11CE);
     address internal mallory = address(0xBAD);
 
     function eq(uint256 actual, uint256 expected, string memory what) internal pure {
         require(actual == expected, what);
+    }
+
+    function forkSepolia() internal {
+        string memory url = vm.envOr("SEPOLIA_RPC_URL", string("https://ethereum-sepolia-rpc.publicnode.com"));
+        bytes memory answer = vm.rpc(url, "eth_blockNumber", "[]");
+        uint256 latest;
+        for (uint256 i; i < answer.length; i++) latest = latest << 8 | uint8(answer[i]);
+        vm.createSelectFork(url, latest - BLOCKS_BEHIND);
+    }
+
+    function deployAetherUsd() internal {
+        if (CREATE2_FACTORY.code.length == 0) vm.etch(CREATE2_FACTORY, CREATE2_FACTORY_CODE);
+        if (LibAetherUsd.AUSD.code.length > 0) return;
+        bytes memory code = abi.encodePacked(type(AetherUSD).creationCode, abi.encode(LibAetherUsd.USDC));
+        (bool ok, ) = CREATE2_FACTORY.call(abi.encodePacked(bytes32(0), code));
+        require(ok && LibAetherUsd.AUSD.code.length > 0, "aUSD is not at the address the swap facet uses");
     }
 
     function swapSelectors() internal pure returns (bytes4[] memory selectors) {
@@ -125,6 +153,12 @@ abstract contract SwapTest {
     function unwrapLeg(address weth) internal pure returns (AetherSwapFacet.Leg memory leg) {
         leg.legType = AetherSwapFacet.LegType.UNWRAP_WETH;
         leg.tokenIn = weth;
+    }
+
+    function ausdLeg(address tokenIn, address tokenOut) internal pure returns (AetherSwapFacet.Leg memory leg) {
+        leg.legType = AetherSwapFacet.LegType.AETHER_USD;
+        leg.tokenIn = tokenIn;
+        leg.tokenOut = tokenOut;
     }
 
     function poolLeg(address tokenIn, address tokenOut, uint256 amountIn)

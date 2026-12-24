@@ -34,21 +34,19 @@ contract SepoliaForkTest is SwapTest {
     IERC20V2 private constant AETHER = IERC20V2(0xF3B4326b6Ca2E50C5eE7c82F3aEA3A357aAe262A);
     address private constant AETHER_HOLDER = 0xC0ffe8d7A16051eEf120C0A0D610b66e51bedd48;
     uint256 private constant AMOUNT = 0.001 ether;
-    uint256 private constant BLOCKS_BEHIND = 10;
 
     AetherSwapFacet private constant aether = AetherSwapFacet(DIAMOND);
     DexManagerFacet private constant dex = DexManagerFacet(DIAMOND);
     AetherLock private vault;
 
     function setUp() public {
-        string memory url = vm.envOr("SEPOLIA_RPC_URL", string("https://ethereum-sepolia-rpc.publicnode.com"));
-        vm.createSelectFork(url, _latestBlock(url) - BLOCKS_BEHIND);
+        forkSepolia();
         IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](2);
         cut[0] = IDiamondCut.FacetCut(
             address(new AetherSwapFacet()), IDiamondCut.FacetCutAction.Replace, swapSelectors()
         );
         cut[1] = IDiamondCut.FacetCut(
-            address(new FeeDiscountFacet()), IDiamondCut.FacetCutAction.Add, discountSelectors()
+            address(new FeeDiscountFacet()), IDiamondCut.FacetCutAction.Replace, discountSelectors()
         );
         vault = new AetherLock(address(AETHER));
         vm.startPrank(IERC173(DIAMOND).owner());
@@ -64,7 +62,7 @@ contract SepoliaForkTest is SwapTest {
     }
 
     function test_upgradeKeepsConfiguration() public view {
-        require(keccak256(bytes(aether.VERSION())) == keccak256("3.6.0"), "version");
+        require(keccak256(bytes(aether.VERSION())) == keccak256("3.7.0"), "version");
         require(dex.weth() == address(WETH), "weth");
         require(dex.permit2() == PERMIT2, "permit2");
         require(dex.universalRouter() == UNIVERSAL_ROUTER, "router");
@@ -207,11 +205,6 @@ contract SepoliaForkTest is SwapTest {
             dex.setExternalTarget(refused[i], true);
         }
         vm.stopPrank();
-    }
-
-    function _latestBlock(string memory url) private returns (uint256 number) {
-        bytes memory answer = vm.rpc(url, "eth_blockNumber", "[]");
-        for (uint256 i; i < answer.length; i++) number = number << 8 | uint8(answer[i]);
     }
 
     function _entry(uint8 kind, uint8 reach, uint16 spacing, bytes32 id) private pure returns (bytes memory) {
