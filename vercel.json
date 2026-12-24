@@ -1,0 +1,15 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "schedules": {
+    "pay-dividends": {
+      "schedule": "0 * * * *",
+      "path": "/api/dividends/pay",
+      "requestMethod": "GET"
+    },
+    "sell-fees": {
+      "schedule": "30 */6 * * *",
+      "path": "/api/dividends/sell",
+      "requestMethod": "GET"
+    }
+  }
+}
