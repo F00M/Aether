@@ -26,6 +26,9 @@
 //                                                              AetherCirrus deployed, that includes
 //                                                              sending it the swap fee
 //   npm run deploy:aggregator -- --verify-etherscan            verify the recorded deployment on Etherscan
+//   npm run deploy:aggregator -- --verify-blockscout           the same on Blockscout
+//                                [--again]                     send the sources even if already verified,
+//                                                              which turns a partial match into an exact one
 //   ... --rpc <url> --no-verify --record <file>                e.g. against a local anvil fork, keeping
 //                                                              its addresses out of the real record
 //
@@ -56,14 +59,30 @@ import {
 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { sepolia } from 'viem/chains'
-import { stripSolidityComments } from './lib/strip-solidity-comments.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const DEPLOY_ENV = resolve(ROOT, '.env.deploy')
 const CONTRACTS_DIR = resolve(ROOT, 'contracts')
 const PUBLIC_RPC = 'https://ethereum-sepolia-rpc.publicnode.com'
-const BLOCKSCOUT = 'https://eth-sepolia.blockscout.com'
-const SOLC = 'v0.8.26+commit.8a97fa7a'
+
+// Where the sources are published. Both take the exact multi-file sources from forge, and both want
+// a free API key (environment or .env.deploy).
+const EXPLORERS = {
+  etherscan: {
+    label: 'Etherscan',
+    keyName: 'ETHERSCAN_API_KEY',
+    keyPage: 'etherscan.io/myapikey',
+    args: [],
+    contractPage: address => `https://sepolia.etherscan.io/verifyContract?a=${address}`,
+  },
+  blockscout: {
+    label: 'Blockscout',
+    keyName: 'BLOCKSCOUT_API_KEY',
+    keyPage: 'dev.blockscout.com',
+    args: ['--verifier', 'blockscout', '--verifier-url', `https://api.blockscout.com/v2/api?chain_id=${sepolia.id}`],
+    contractPage: address => `https://eth-sepolia.blockscout.com/address/${address}/contract-verification`,
+  },
+}
 
 // Facets cut into the diamond, in order. DiamondCutFacet goes in through the diamond's constructor.
 const FACETS = [
@@ -130,7 +149,7 @@ if (FORGE) {
 } else if (!existsSync(resolve(CONTRACTS_DIR, 'out/Aether.sol/Aether.json'))) {
   throw new Error('forge (Foundry) tidak ditemukan dan kontrak belum pernah di-compile. Install Foundry atau set FORGE_BIN.')
 } else {
-  console.log('  (forge tidak ditemukan — memakai hasil compile yang ada; verifikasi Blockscout dilewati.)')
+  console.log('  (forge tidak ditemukan — memakai hasil compile yang ada; verifikasi source dilewati.)')
 }
 
 const artifactOf = name => JSON.parse(readFileSync(resolve(CONTRACTS_DIR, `out/${name}.sol/${name}.json`), 'utf8'))
@@ -170,6 +189,7 @@ const CONFIG = {
   feeBps: 30,
   treasury: '0xC0ffe8d7A16051eEf120C0A0D610b66e51bedd48',
   dividendBps: 5_000,
+  feeShare: '0xFc7c9031b1a759E066959579d0e0bBaD2C9CD640',
   // The share of that fee waived for whoever sends the swap, by the AETHER they have locked. Set once
   // AetherLock is deployed; the contract caps a discount at 5000 (half the fee).
   aetherToken: '0xF3B4326b6Ca2E50C5eE7c82F3aEA3A357aAe262A',
@@ -178,6 +198,8 @@ const CONFIG = {
   // How long a staking budget lasts, and how often what is locked is counted for dividends, in seconds.
   stakingPeriod: 30 * 86_400,
   dividendPeriod: 3_600,
+  // Over how long fees that came in are paid out: long enough that locking for a moment earns next to nothing.
+  dividendSpread: 86_400,
   feeTiers: [
     { minLocked: parseEther('10000'), discountBps: 1000 },
     { minLocked: parseEther('100000'), discountBps: 3000 },
@@ -189,7 +211,7 @@ const CONFIG = {
 }
 
 // Contracts beside the diamond. Their addresses follow from their code and arguments (CREATE2), so the
-// app and the swap facet name them before they exist, and nothing in them can be changed afterwards. Only
+// app, the swap facet and CONFIG name them before they exist, and nothing in them can be changed afterwards. Only
 // AetherCirrus answers to anyone: the diamond's owner names the keeper that swaps the fees for it.
 const CREATE2_FACTORY = '0x4e59b44847b379578588920cA78FbF26c0B4956C'
 const NO_SALT = pad('0x00', { size: 32 })
@@ -201,7 +223,7 @@ const FIXED = {
   AetherUSD: { args: [CONFIG.usdc], named: AUSD },
   AetherCumulus: { args: [AUSD, CONFIG.aetherToken, CONFIG.stakingPeriod], named: namedIn('src/swap/aetherStaking.ts', /STAKING_ADDRESS = "(0x[0-9a-fA-F]{40})"/) },
   AetherNimbus: { args: [AUSD, CONFIG.aetherLock, CONFIG.dividendPeriod], named: DIVIDENDS },
-  AetherCirrus: { args: [DIAMOND, DIVIDENDS, CONFIG.weth, CONFIG.treasury, CONFIG.dividendBps], named: namedIn('src/swap/aetherDividends.ts', /FEE_SHARE_ADDRESS = "(0x[0-9a-fA-F]{40})"/) },
+  AetherCirrus: { args: [DIAMOND, DIVIDENDS, CONFIG.weth, CONFIG.treasury, CONFIG.dividendBps, CONFIG.dividendSpread], named: CONFIG.feeShare },
 }
 const constructorArgsOf = name => encodeAbiParameters(artifactOf(name).abi.find(item => item.type === 'constructor').inputs, FIXED[name].args)
 const creationCodeOf = name => concat([artifactOf(name).bytecode.object, constructorArgsOf(name)])
@@ -355,7 +377,6 @@ async function missingWrites(address) {
   const read = (functionName, args) => client.readContract({ address, abi: DIAMOND_ABI, functionName, args })
   const cirrus = FIXED.AetherCirrus.named
   const shares = address === DIAMOND && Boolean(await client.getCode({ address: cirrus }))
-  const recipient = shares ? cirrus : CONFIG.treasury
   const [targetsSet, tokensSet, strictTokenList, feeBps, feeRecipient, paused] = await Promise.all([
     Promise.all(CONFIG.externalTargets.map(target => read('allowedExternalTarget', [target]))),
     Promise.all(CONFIG.allowedTokens.map(token => read('allowedToken', [token]))),
@@ -364,6 +385,8 @@ async function missingWrites(address) {
     read('feeRecipient'),
     read('paused'),
   ])
+  // A new version of AetherCirrus that is not there yet leaves the fee with the one before it.
+  const recipient = shares ? cirrus : address === DIAMOND && feeRecipient !== zeroAddress ? feeRecipient : CONFIG.treasury
   const writes = []
   CONFIG.externalTargets.forEach((target, index) => {
     if (!targetsSet[index]) writes.push(['setExternalTarget', [target, true]])
@@ -397,52 +420,47 @@ async function applyWrites(wallet, address, writes) {
   console.log(`  Konfigurasi: ${left.length ? `MASIH KURANG ${left.length}` : 'lengkap ✓'}`)
 }
 
-async function verifyOnBlockscout(name, address) {
-  let source
-  try {
-    // forge flatten adds "// src/…" file markers; the published source stays comment-free like the repo's.
-    if (!FORGE) throw new Error('forge unavailable')
-    source = stripSolidityComments(execFileSync(FORGE, ['flatten', SOURCES[name]], { cwd: CONTRACTS_DIR, encoding: 'utf8' }))
-  } catch {
-    console.log(`  ${name}: forge flatten gagal — verifikasi manual.`)
-    return false
-  }
-  // Blockscout indexes a fresh contract a few seconds after its block and rate-limits bursts (429):
-  // retry the submission with backoff.
-  let response
-  for (let attempt = 0; attempt < 6; attempt++) {
-    await new Promise(done => setTimeout(done, 5_000 * (attempt + 1)))
-    response = await fetch(`${BLOCKSCOUT}/api/v2/smart-contracts/${address}/verification/via/flattened-code`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        compiler_version: SOLC,
-        source_code: source,
-        contract_name: name,
-        is_optimization_enabled: true,
-        optimization_runs: 200,
-        evm_version: 'default',
-        autodetect_constructor_args: true,
-        license_type: 'mit',
-      }),
-    }).catch(() => null)
-    if (response?.ok) break
-  }
-  if (!response?.ok) {
-    console.log(`  ${name}: Blockscout menolak (${response?.status ?? 'network error'}) — verifikasi manual.`)
-    return false
-  }
-  for (let attempt = 0; attempt < 20; attempt++) {
-    await new Promise(done => setTimeout(done, 6_000))
-    const info = await fetch(`${BLOCKSCOUT}/api/v2/smart-contracts/${address}`).then(r => r.json()).catch(() => null)
-    if (info?.is_verified) {
-      console.log(`  ${name}: terverifikasi ✓`)
-      return true
+// Publishes one contract's source on one explorer. An explorer needs a moment to index a fresh contract
+// and can keep a request queued for longer than forge waits, so those answers are asked about again.
+async function verifyOn(explorer, apiKey, name, address, constructorArgs) {
+  const args = ['verify-contract', address, `${SOURCES[name]}:${name}`, '--chain', 'sepolia', '--watch', ...explorer.args]
+  if (constructorArgs) args.push('--constructor-args', constructorArgs)
+  if (flag('--again')) args.push('--skip-is-verified-check')
+  let result
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise(done => setTimeout(done, 20_000))
+    let text
+    let ok = true
+    try {
+      // The key goes through the environment, so it never shows up in the process list.
+      const env = { ...process.env, ETHERSCAN_API_KEY: apiKey }
+      text = execFileSync(FORGE, args, { cwd: CONTRACTS_DIR, encoding: 'utf8', stdio: 'pipe', env })
+    } catch (error) {
+      text = `${error.stdout ?? ''}${error.stderr ?? ''}`
+      ok = false
     }
+    text = text.replaceAll(apiKey, '***')
+    if (/already verified/i.test(text)) result = 'already verified ✓'
+    else if (ok) result = 'verified ✓'
+    else result = `FAILED: ${text.split(LF).map(line => line.trim()).filter(Boolean).slice(-2).join(' ').slice(0, 160)}`
+    if (!result.startsWith('FAILED') || !/pending|queue|unable to locate|not found/i.test(text)) break
   }
-  console.log(`  ${name}: belum terverifikasi — cek manual di Blockscout.`)
-  return false
+  console.log(`  ${name.padEnd(20)} ${address} ${explorer.label}: ${result}`)
+  return !result.startsWith('FAILED')
 }
+
+// After a deployment: publish the new contract's source wherever there is a key for it.
+async function publishSource(name, address, constructorArgs) {
+  if (!FORGE) return
+  for (const explorer of Object.values(EXPLORERS)) {
+    const apiKey = deployEnv(explorer.keyName)
+    if (apiKey) await verifyOn(explorer, apiKey, name, address, constructorArgs)
+    else console.log(`  ${name}: no ${explorer.keyName}, so not verified on ${explorer.label}. By hand: ${explorer.contractPage(address)}`)
+  }
+}
+
+const aetherArgs = (owner, cutFacet) => encodeAbiParameters([{ type: 'address' }, { type: 'address' }], [owner, cutFacet])
+const lockArgs = () => encodeAbiParameters([{ type: 'address' }], [CONFIG.aetherToken])
 
 const readRecord = () => (existsSync(RECORD) ? JSON.parse(readFileSync(RECORD, 'utf8')) : null)
 function writeRecord(record) {
@@ -450,56 +468,32 @@ function writeRecord(record) {
   writeFileSync(RECORD, `${JSON.stringify(record, null, 2)}${LF}`)
 }
 
-// --verify-etherscan: verify every contract of the recorded deployment on Etherscan with forge, from
-// the exact multi-file sources (exact match). Needs ETHERSCAN_API_KEY (environment or .env.deploy).
-if (flag('--verify-etherscan')) {
+// --verify-etherscan / --verify-blockscout: verify every contract of the recorded deployment.
+const explorer = Object.entries(EXPLORERS).find(([name]) => flag(`--verify-${name}`))?.[1]
+if (explorer) {
   const record = readRecord()
-  if (!record?.diamond) throw new Error('contracts/deployments/sepolia.json tidak ada — deploy dulu.')
-  const apiKey = deployEnv('ETHERSCAN_API_KEY')
-  if (!apiKey) throw new Error('ETHERSCAN_API_KEY belum diisi di .env.deploy (buat gratis di etherscan.io/myapikey).')
-  if (!FORGE) throw new Error('forge (Foundry) tidak ditemukan.')
+  if (!record?.diamond) throw new Error('contracts/deployments/sepolia.json is missing: deploy the diamond first.')
+  const apiKey = deployEnv(explorer.keyName)
+  if (!apiKey) throw new Error(`${explorer.keyName} is not set in .env.deploy (free at ${explorer.keyPage}).`)
+  if (!FORGE) throw new Error('forge (Foundry) was not found.')
   const targets = [
-    ['Aether', record.diamond, encodeAbiParameters([{ type: 'address' }, { type: 'address' }], [record.owner, record.facets.DiamondCutFacet])],
-    ...Object.entries(record.facets).map(([name, address]) => [name, address, null]),
-    ['AetherInit', record.init, null],
-    ...(record.lock ? [['AetherLock', record.lock, encodeAbiParameters([{ type: 'address' }], [CONFIG.aetherToken])]] : []),
+    ['Aether', record.diamond, aetherArgs(record.owner, record.facets.DiamondCutFacet)],
+    ...Object.entries(record.facets).map(([name, address]) => [name, address]),
+    ['AetherInit', record.init],
+    ...(record.lock ? [['AetherLock', record.lock, lockArgs()]] : []),
     ...Object.entries(record.fixed ?? {}).map(([name, address]) => [name, address, constructorArgsOf(name)]),
   ]
   if (dryRun) {
     for (const [name, address] of targets) console.log(`  ${name.padEnd(20)} ${address}`)
-    console.log(`[dry-run] ${targets.length} contracts to verify, API key found. Nothing was sent.`)
+    console.log(`[dry-run] ${targets.length} contracts to verify on ${explorer.label}, API key found. Nothing was sent.`)
     await finish()
   }
-  console.log(`${LF}Verifikasi ${targets.length} kontrak di Etherscan (Sepolia)...`)
+  console.log(`${LF}Verifying ${targets.length} contracts on ${explorer.label} (Sepolia)...`)
   let verified = 0
-  for (const [name, address, constructorArgs] of targets) {
-    const args = ['verify-contract', address, `${SOURCES[name]}:${name}`, '--chain', 'sepolia', '--watch']
-    if (constructorArgs) args.push('--constructor-args', constructorArgs)
-    try {
-      const out = execFileSync(FORGE, args, {
-        cwd: CONTRACTS_DIR,
-        encoding: 'utf8',
-        stdio: 'pipe',
-        env: { ...process.env, ETHERSCAN_API_KEY: apiKey },
-      })
-      const already = /already verified/i.test(out)
-      verified++
-      console.log(`  ${name.padEnd(20)} ${address} ${already ? 'sudah terverifikasi ✓' : 'terverifikasi ✓'}`)
-    } catch (error) {
-      const text = `${error.stdout ?? ''}${error.stderr ?? ''}`
-      if (/already verified/i.test(text)) {
-        verified++
-        console.log(`  ${name.padEnd(20)} ${address} sudah terverifikasi ✓`)
-      } else {
-        const reason = text.split(LF).map(line => line.trim()).filter(Boolean).slice(-2).join(' ')
-        console.log(`  ${name.padEnd(20)} ${address} GAGAL — ${reason.slice(0, 160)}`)
-      }
-    }
-  }
-  console.log(`${LF}${verified}/${targets.length} kontrak terverifikasi di Etherscan.`)
+  for (const target of targets) if (await verifyOn(explorer, apiKey, ...target)) verified++
+  console.log(`${LF}${verified}/${targets.length} contracts verified on ${explorer.label}.`)
   await finish(verified === targets.length ? 0 : 1)
 }
-
 
 // --deploy-lock: the lock is recorded next to the diamond, and --configure then points the diamond at it.
 if (flag('--deploy-lock')) {
@@ -519,7 +513,7 @@ if (flag('--deploy-lock')) {
   }
   const { address } = await deployContract(wallet, 'AetherLock', [CONFIG.aetherToken])
   writeRecord({ ...record, lock: address })
-  if (verify) await verifyOnBlockscout('AetherLock', address)
+  if (verify) await publishSource('AetherLock', address, lockArgs())
   await finish()
 }
 
@@ -533,7 +527,7 @@ if (flag('--deploy')) {
   const address = getContractAddress({ opcode: 'CREATE2', from: CREATE2_FACTORY, salt: NO_SALT, bytecode: data })
   console.log(`${LF}${fixedName} at ${address}${rpcNote}`)
   console.log(`  arguments: ${fixed.args.join(', ')}`)
-  if (address !== fixed.named) throw new Error(`The app names ${fixed.named} for it. Its code, arguments or compiler changed: update the app first.`)
+  if (address !== fixed.named) throw new Error(`${fixed.named} is on file for it, but it now comes to ${address}. Its code, arguments or compiler changed: update that first (in the app, or feeShare in this script).`)
   const needed = [CREATE2_FACTORY, ...fixed.args.filter(arg => typeof arg === 'string' && arg !== CONFIG.treasury)]
   const [existing, ...codes] = await Promise.all([address, ...needed].map(target => client.getCode({ address: target })))
   const missing = needed.filter((_, index) => !codes[index])
@@ -563,7 +557,7 @@ if (flag('--deploy')) {
   if (!code) throw new Error(`Deploying ${fixedName} failed: ${hash}`)
   console.log(`  deployed ✓ (gas ${receipt.gasUsed}) ${hash}`)
   remember()
-  if (verify) await verifyOnBlockscout(fixedName, address)
+  if (verify) await publishSource(fixedName, address, constructorArgsOf(fixedName))
   await finish()
 }
 
@@ -597,7 +591,8 @@ if (flag('--fund-staking')) {
   await finish()
 }
 
-// --keeper <address>: who swaps the fees held for the dividends. It cannot send them anywhere else.
+// --keeper <address>: who swaps the fees held for the dividends. It cannot send them anywhere else, nor
+// sell for much less than the last sale brought.
 if (flag('--keeper')) {
   const cirrus = FIXED.AetherCirrus.named
   const keeper = getAddress(option('--keeper') ?? '')
@@ -737,7 +732,7 @@ if (upgradeFacet) {
     record.version = await read('VERSION').catch(() => record.version)
     writeRecord(record)
   }
-  if (verify) await verifyOnBlockscout(upgradeFacet, deployed.address)
+  if (verify) await publishSource(upgradeFacet, deployed.address)
   await finish()
 }
 
@@ -806,10 +801,8 @@ writeRecord({
 })
 
 if (verify) {
-  console.log('  Verifikasi source di Blockscout...')
-  for (const name of [...creations, 'Aether']) {
-    await verifyOnBlockscout(name, name === 'Aether' ? diamond : deployed[name].address)
-  }
+  for (const name of creations) await publishSource(name, deployed[name].address)
+  await publishSource('Aether', diamond, aetherArgs(account.address, deployed.DiamondCutFacet.address))
 }
 
 console.log(`${LF}Selesai. Alamat aggregator (diamond): ${diamond}`)
