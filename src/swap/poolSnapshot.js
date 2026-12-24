@@ -3,6 +3,7 @@
 // ~17k pools itself, which took 40s or more and often never finished. The states are optional: when
 // the server can't answer, the router reads the chain directly. The feed is not, on a first visit.
 import { seedStates } from './poolState'
+import { serverSource } from './serverSource'
 
 // ~750 KB compressed, over 4s on a slow line. No quote waits this long for it (see loadPoolFeed).
 const FEED_FETCH_TIMEOUT_MS = 45_000
@@ -18,8 +19,10 @@ const STATES_REFRESH_MS = 60_000
 // After a failed fetch, wait this long before asking again (reads go to the chain meanwhile).
 const STATES_RETRY_MS = 15_000
 
-// Same-origin paths; outside a browser (SSR, Node scripts) there is no origin and no snapshot.
+// Same-origin paths; outside a browser there is no origin, and no snapshot but the server's own.
 async function getJson(path, timeoutMs) {
+  const server = serverSource()
+  if (server) return server.snapshot(path).catch(() => null)
   const origin = globalThis.location?.origin
   if (typeof origin !== 'string') return null
   try {

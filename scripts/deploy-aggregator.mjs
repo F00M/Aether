@@ -12,9 +12,22 @@
 //   npm run deploy:aggregator -- --deploy-lock                 deploy AetherLock, which holds the AETHER
 //                                                              locked for a lower fee; it has no owner and
 //                                                              outlives the diamond, so once is enough
-//   npm run deploy:aggregator -- --configure <address>         apply any missing configuration
+//   npm run deploy:aggregator -- --deploy <Contract>           deploy AetherUSD, AetherCumulus (staking),
+//                                                              AetherNimbus (dividends) or AetherCirrus
+//                                                              (shares the swap fee with the dividends),
+//                                                              in that order, at the address the app
+//                                                              already names
+//   npm run deploy:aggregator -- --fund-staking <AETHER>       pay a reward budget into AetherCumulus, for
+//                                                              good: only stakers can take it out again
+//   npm run deploy:aggregator -- --keeper <address>            let this address swap the dividends' half of
+//                                                              the fees to aUSD (see lib/dividend-keeper.ts)
+//   npm run deploy:aggregator -- --fund-keeper <ETH>           send that address ETH for its gas
+//   npm run deploy:aggregator -- --configure <address>         apply any missing configuration; with
+//                                                              AetherCirrus deployed, that includes
+//                                                              sending it the swap fee
 //   npm run deploy:aggregator -- --verify-etherscan            verify the recorded deployment on Etherscan
-//   ... --rpc <url> --no-verify                                e.g. against a local anvil fork
+//   ... --rpc <url> --no-verify --record <file>                e.g. against a local anvil fork, keeping
+//                                                              its addresses out of the real record
 //
 // The owner key is read from DEPLOYER_PRIVATE_KEY — set in the environment or in .env.deploy (see
 // .env.deploy.example; Next.js never loads that file, so the key can't reach the app) — otherwise
@@ -26,6 +39,7 @@ import { dirname, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import {
+  concat,
   createPublicClient,
   createWalletClient,
   encodeAbiParameters,
@@ -33,7 +47,10 @@ import {
   encodeFunctionData,
   formatEther,
   getAddress,
+  getContractAddress,
   http,
+  pad,
+  parseAbi,
   parseEther,
   zeroAddress,
 } from 'viem'
@@ -44,7 +61,6 @@ import { stripSolidityComments } from './lib/strip-solidity-comments.mjs'
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const DEPLOY_ENV = resolve(ROOT, '.env.deploy')
 const CONTRACTS_DIR = resolve(ROOT, 'contracts')
-const RECORD = resolve(CONTRACTS_DIR, 'deployments/sepolia.json')
 const PUBLIC_RPC = 'https://ethereum-sepolia-rpc.publicnode.com'
 const BLOCKSCOUT = 'https://eth-sepolia.blockscout.com'
 const SOLC = 'v0.8.26+commit.8a97fa7a'
@@ -67,6 +83,10 @@ const SOURCES = {
   DiamondCutFacet: 'src/diamond/facets/DiamondCutFacet.sol',
   ...Object.fromEntries(FACETS.map(name => [name, `src/diamond/facets/${name}.sol`])),
   AetherLock: 'src/lock/AetherLock.sol',
+  AetherUSD: 'src/usd/AetherUSD.sol',
+  AetherCumulus: 'src/stake/AetherCumulus.sol',
+  AetherNimbus: 'src/dividends/AetherNimbus.sol',
+  AetherCirrus: 'src/fees/AetherCirrus.sol',
 }
 
 const argv = process.argv.slice(2)
@@ -75,6 +95,7 @@ const option = name => {
   const index = argv.indexOf(name)
   return index >= 0 ? argv[index + 1] : undefined
 }
+const RECORD = option('--record') ? resolve(option('--record')) : resolve(CONTRACTS_DIR, 'deployments/sepolia.json')
 const dryRun = flag('--dry-run')
 const verify = !flag('--no-verify')
 
@@ -144,11 +165,19 @@ const CONFIG = {
   ],
   // 0.30% of every swap's output, paid in the output token (WETH when the swap pays out ETH).
   // The contract caps this at 100 (1%).
+  // It goes to AetherCirrus once that is deployed, which pays `dividendBps` of it to those who lock
+  // AETHER and passes the rest on to `treasury`. Until then the treasury gets all of it.
   feeBps: 30,
-  feeRecipient: '0xC0ffe8d7A16051eEf120C0A0D610b66e51bedd48',
+  treasury: '0xC0ffe8d7A16051eEf120C0A0D610b66e51bedd48',
+  dividendBps: 5_000,
   // The share of that fee waived for whoever sends the swap, by the AETHER they have locked. Set once
   // AetherLock is deployed; the contract caps a discount at 5000 (half the fee).
   aetherToken: '0xF3B4326b6Ca2E50C5eE7c82F3aEA3A357aAe262A',
+  usdc: '0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238',
+  aetherLock: '0x35ca009e59C673bCfBD7F36d7Ae899e7D4d5FeD0',
+  // How long a staking budget lasts, and how often what is locked is counted for dividends, in seconds.
+  stakingPeriod: 30 * 86_400,
+  dividendPeriod: 3_600,
   feeTiers: [
     { minLocked: parseEther('10000'), discountBps: 1000 },
     { minLocked: parseEther('100000'), discountBps: 3000 },
@@ -159,12 +188,37 @@ const CONFIG = {
   paused: false,
 }
 
+// Contracts beside the diamond. Their addresses follow from their code and arguments (CREATE2), so the
+// app and the swap facet name them before they exist, and nothing in them can be changed afterwards. Only
+// AetherCirrus answers to anyone: the diamond's owner names the keeper that swaps the fees for it.
+const CREATE2_FACTORY = '0x4e59b44847b379578588920cA78FbF26c0B4956C'
+const NO_SALT = pad('0x00', { size: 32 })
+const namedIn = (file, pattern) => getAddress(pattern.exec(readFileSync(resolve(ROOT, file), 'utf8'))?.[1] ?? zeroAddress)
+const AUSD = namedIn('src/config/tokens.js', /AUSD = \{[^}]*address: '(0x[0-9a-fA-F]{40})'/)
+const DIVIDENDS = namedIn('src/swap/aetherDividends.ts', /DIVIDENDS_ADDRESS = "(0x[0-9a-fA-F]{40})"/)
+const DIAMOND = namedIn('src/swap/quoteConfig.js', /DEFAULT_AETHER_AGGREGATOR = '(0x[0-9a-fA-F]{40})'/)
+const FIXED = {
+  AetherUSD: { args: [CONFIG.usdc], named: AUSD },
+  AetherCumulus: { args: [AUSD, CONFIG.aetherToken, CONFIG.stakingPeriod], named: namedIn('src/swap/aetherStaking.ts', /STAKING_ADDRESS = "(0x[0-9a-fA-F]{40})"/) },
+  AetherNimbus: { args: [AUSD, CONFIG.aetherLock, CONFIG.dividendPeriod], named: DIVIDENDS },
+  AetherCirrus: { args: [DIAMOND, DIVIDENDS, CONFIG.weth, CONFIG.treasury, CONFIG.dividendBps], named: namedIn('src/swap/aetherDividends.ts', /FEE_SHARE_ADDRESS = "(0x[0-9a-fA-F]{40})"/) },
+}
+const constructorArgsOf = name => encodeAbiParameters(artifactOf(name).abi.find(item => item.type === 'constructor').inputs, FIXED[name].args)
+const creationCodeOf = name => concat([artifactOf(name).bytecode.object, constructorArgsOf(name)])
+const TOKEN_ABI = parseAbi(['function balanceOf(address) view returns (uint256)', 'function approve(address, uint256) returns (bool)'])
+
 // Control characters for the raw-mode prompt.
 const CTRL_C = String.fromCharCode(3)
 const BACKSPACE = String.fromCharCode(8)
 const DELETE = String.fromCharCode(127)
 const CR = String.fromCharCode(13)
 const LF = String.fromCharCode(10)
+
+// Node on Windows aborts when it is told to exit while a connection is still closing.
+async function finish(code = 0) {
+  await new Promise(done => setTimeout(done, 250))
+  process.exit(code)
+}
 
 async function readHidden(prompt) {
   if (!process.stdin.isTTY) throw new Error('Tidak ada terminal interaktif: set DEPLOYER_PRIVATE_KEY di environment.')
@@ -261,9 +315,9 @@ async function deployContract(wallet, name, args = []) {
   return { address: getAddress(receipt.contractAddress), hash, gasUsed: receipt.gasUsed }
 }
 
-async function sendWrite(wallet, address, functionName, args) {
+async function sendWrite(wallet, address, functionName, args, abi = DIAMOND_ABI) {
   const hash = await sendTracked(wallet.account, nonce =>
-    wallet.writeContract({ address, abi: DIAMOND_ABI, functionName, args, nonce }))
+    wallet.writeContract({ address, abi, functionName, args, nonce }))
   const receipt = await client.waitForTransactionReceipt({ hash })
   if (receipt.status !== 'success') throw new Error(`${functionName} gagal: ${hash}`)
   return receipt
@@ -299,6 +353,9 @@ function versionAtLeast(version, minimum) {
 // ones still missing, so a re-run (or a contract set up some other way) gets exactly the gap.
 async function missingWrites(address) {
   const read = (functionName, args) => client.readContract({ address, abi: DIAMOND_ABI, functionName, args })
+  const cirrus = FIXED.AetherCirrus.named
+  const shares = address === DIAMOND && Boolean(await client.getCode({ address: cirrus }))
+  const recipient = shares ? cirrus : CONFIG.treasury
   const [targetsSet, tokensSet, strictTokenList, feeBps, feeRecipient, paused] = await Promise.all([
     Promise.all(CONFIG.externalTargets.map(target => read('allowedExternalTarget', [target]))),
     Promise.all(CONFIG.allowedTokens.map(token => read('allowedToken', [token]))),
@@ -316,8 +373,8 @@ async function missingWrites(address) {
   })
   if (CONFIG.strictTokenList && !strictTokenList) writes.push(['setStrictTokenList', [true]])
   const feeDiffers = feeBps !== CONFIG.feeBps ||
-    (CONFIG.feeBps > 0 && feeRecipient.toLowerCase() !== CONFIG.feeRecipient.toLowerCase())
-  if (feeDiffers) writes.push(['setFee', [CONFIG.feeRecipient, CONFIG.feeBps]])
+    (CONFIG.feeBps > 0 && feeRecipient.toLowerCase() !== recipient.toLowerCase())
+  if (feeDiffers) writes.push(['setFee', [recipient, CONFIG.feeBps]])
   if (paused !== CONFIG.paused) writes.push(['setPaused', [CONFIG.paused]])
   const lock = readRecord()?.lock
   const discount = lock ? await read('feeDiscount').catch(() => null) : null
@@ -406,7 +463,13 @@ if (flag('--verify-etherscan')) {
     ...Object.entries(record.facets).map(([name, address]) => [name, address, null]),
     ['AetherInit', record.init, null],
     ...(record.lock ? [['AetherLock', record.lock, encodeAbiParameters([{ type: 'address' }], [CONFIG.aetherToken])]] : []),
+    ...Object.entries(record.fixed ?? {}).map(([name, address]) => [name, address, constructorArgsOf(name)]),
   ]
+  if (dryRun) {
+    for (const [name, address] of targets) console.log(`  ${name.padEnd(20)} ${address}`)
+    console.log(`[dry-run] ${targets.length} contracts to verify, API key found. Nothing was sent.`)
+    await finish()
+  }
   console.log(`${LF}Verifikasi ${targets.length} kontrak di Etherscan (Sepolia)...`)
   let verified = 0
   for (const [name, address, constructorArgs] of targets) {
@@ -434,7 +497,7 @@ if (flag('--verify-etherscan')) {
     }
   }
   console.log(`${LF}${verified}/${targets.length} kontrak terverifikasi di Etherscan.`)
-  process.exit(verified === targets.length ? 0 : 1)
+  await finish(verified === targets.length ? 0 : 1)
 }
 
 
@@ -447,17 +510,145 @@ if (flag('--deploy-lock')) {
   if (dryRun) {
     const data = encodeDeployData({ abi: artifactOf('AetherLock').abi, bytecode: artifactOf('AetherLock').bytecode.object, args: [CONFIG.aetherToken] })
     console.log(`[dry-run] ~${await client.estimateGas({ data })} gas. No transaction was sent.`)
-    process.exit(0)
+    await finish()
   }
   const { wallet } = await signer(`${LF}Deployer private key (hidden): `)
   if ((await confirm("  Type 'lock' to deploy: ")) !== 'lock') {
     console.log('Cancelled. No transaction was sent.')
-    process.exit(0)
+    await finish()
   }
   const { address } = await deployContract(wallet, 'AetherLock', [CONFIG.aetherToken])
   writeRecord({ ...record, lock: address })
   if (verify) await verifyOnBlockscout('AetherLock', address)
-  process.exit(0)
+  await finish()
+}
+
+// --deploy <Contract>: put one of the contracts with a fixed address on chain. Anyone can; what is
+// deployed is the same whoever sends it.
+const fixedName = option('--deploy')
+if (flag('--deploy')) {
+  const fixed = FIXED[fixedName]
+  if (!fixed) throw new Error(`Unknown contract: ${fixedName}. Choose from: ${Object.keys(FIXED).join(', ')}`)
+  const data = creationCodeOf(fixedName)
+  const address = getContractAddress({ opcode: 'CREATE2', from: CREATE2_FACTORY, salt: NO_SALT, bytecode: data })
+  console.log(`${LF}${fixedName} at ${address}${rpcNote}`)
+  console.log(`  arguments: ${fixed.args.join(', ')}`)
+  if (address !== fixed.named) throw new Error(`The app names ${fixed.named} for it. Its code, arguments or compiler changed: update the app first.`)
+  const needed = [CREATE2_FACTORY, ...fixed.args.filter(arg => typeof arg === 'string' && arg !== CONFIG.treasury)]
+  const [existing, ...codes] = await Promise.all([address, ...needed].map(target => client.getCode({ address: target })))
+  const missing = needed.filter((_, index) => !codes[index])
+  if (missing.length) throw new Error(`Nothing is deployed at ${missing.join(', ')} yet, which it needs.`)
+  const remember = () => {
+    const record = readRecord()
+    if (record) writeRecord({ ...record, fixed: { ...record.fixed, [fixedName]: address } })
+  }
+  if (existing) {
+    remember()
+    console.log('  Already deployed. Nothing to send.')
+    await finish()
+  }
+  const transaction = { to: CREATE2_FACTORY, data: concat([NO_SALT, data]) }
+  if (dryRun) {
+    console.log(`[dry-run] ~${await client.estimateGas(transaction)} gas. No transaction was sent.`)
+    await finish()
+  }
+  const { wallet } = await signer(`${LF}Deployer private key (hidden): `)
+  if ((await confirm("  Type 'deploy' to send it: ")) !== 'deploy') {
+    console.log('Cancelled. No transaction was sent.')
+    await finish()
+  }
+  const hash = await sendTracked(wallet.account, nonce => wallet.sendTransaction({ ...transaction, nonce }))
+  const receipt = await client.waitForTransactionReceipt({ hash })
+  const code = receipt.status === 'success' ? await client.getCode({ address, blockNumber: receipt.blockNumber }) : null
+  if (!code) throw new Error(`Deploying ${fixedName} failed: ${hash}`)
+  console.log(`  deployed ✓ (gas ${receipt.gasUsed}) ${hash}`)
+  remember()
+  if (verify) await verifyOnBlockscout(fixedName, address)
+  await finish()
+}
+
+// --fund-staking <AETHER>: the budget is shared over the staking period and cannot be taken back.
+if (flag('--fund-staking')) {
+  const staking = FIXED.AetherCumulus.named
+  const amount = parseEther(option('--fund-staking') ?? '0')
+  const abi = artifactOf('AetherCumulus').abi
+  if (amount <= 0n) throw new Error('Say how much AETHER to pay in: --fund-staking <AETHER>')
+  if (!(await client.getCode({ address: staking }))) throw new Error('AetherCumulus is not deployed yet: --deploy AetherCumulus')
+  const [, left] = await client.readContract({ address: staking, abi, functionName: 'program' })
+  const days = CONFIG.stakingPeriod / 86_400
+  console.log(`${LF}Staking rewards at ${staking}${rpcNote}`)
+  console.log(`  ${formatEther(amount)} AETHER on top of the ${formatEther(left)} left, over the next ${days} days`)
+  console.log('  It cannot be taken back: only stakers can claim it.')
+  if (dryRun) {
+    console.log('[dry-run] No transaction was sent.')
+    await finish()
+  }
+  const { account, wallet } = await signer(`${LF}Private key of the wallet that pays (hidden): `)
+  const balance = await client.readContract({ address: CONFIG.aetherToken, abi: TOKEN_ABI, functionName: 'balanceOf', args: [account.address] })
+  if (balance < amount) throw new Error(`${account.address} holds ${formatEther(balance)} AETHER, less than that.`)
+  if ((await confirm(`  Type 'fund' to pay it from ${account.address}: `)) !== 'fund') {
+    console.log('Cancelled. No transaction was sent.')
+    await finish()
+  }
+  await sendWrite(wallet, CONFIG.aetherToken, 'approve', [staking, amount], TOKEN_ABI)
+  const { gasUsed } = await sendWrite(wallet, staking, 'fund', [amount], abi)
+  const [perSecond] = await client.readContract({ address: staking, abi, functionName: 'program' })
+  console.log(`  paid in ✓ (gas ${gasUsed}) — ${formatEther(perSecond * 86_400n)} AETHER a day`)
+  await finish()
+}
+
+// --keeper <address>: who swaps the fees held for the dividends. It cannot send them anywhere else.
+if (flag('--keeper')) {
+  const cirrus = FIXED.AetherCirrus.named
+  const keeper = getAddress(option('--keeper') ?? '')
+  const abi = artifactOf('AetherCirrus').abi
+  if (!(await client.getCode({ address: cirrus }))) throw new Error('AetherCirrus is not deployed yet: --deploy AetherCirrus')
+  const current = await client.readContract({ address: cirrus, abi, functionName: 'operator' })
+  console.log(`${LF}Keeper of ${cirrus}${rpcNote}`)
+  console.log(`  ${current} -> ${keeper}`)
+  if (current === keeper) {
+    console.log('  Already set. Nothing to send.')
+    await finish()
+  }
+  if (dryRun) {
+    console.log('[dry-run] No transaction was sent.')
+    await finish()
+  }
+  const { wallet } = await signer(`${LF}Owner private key (hidden): `)
+  if ((await confirm("  Type 'keeper' to set it: ")) !== 'keeper') {
+    console.log('Cancelled. No transaction was sent.')
+    await finish()
+  }
+  const { gasUsed } = await sendWrite(wallet, cirrus, 'setOperator', [keeper], abi)
+  console.log(`  set ✓ (gas ${gasUsed})`)
+  await finish()
+}
+
+// --fund-keeper <ETH>: gas for the keeper. It goes to the address AetherCirrus names, never to a typed one.
+if (flag('--fund-keeper')) {
+  const cirrus = FIXED.AetherCirrus.named
+  const amount = parseEther(option('--fund-keeper') ?? '0')
+  if (amount <= 0n) throw new Error('Say how much ETH to send: --fund-keeper <ETH>')
+  if (!(await client.getCode({ address: cirrus }))) throw new Error('AetherCirrus is not deployed yet: --deploy AetherCirrus')
+  const keeper = await client.readContract({ address: cirrus, abi: artifactOf('AetherCirrus').abi, functionName: 'operator' })
+  if (keeper === zeroAddress) throw new Error('AetherCirrus has no keeper yet: --keeper <address>')
+  const held = await client.getBalance({ address: keeper })
+  console.log(`${LF}Gas for the keeper ${keeper}${rpcNote}`)
+  console.log(`  ${formatEther(amount)} ETH on top of the ${formatEther(held)} it holds`)
+  if (dryRun) {
+    console.log('[dry-run] No transaction was sent.')
+    await finish()
+  }
+  const { account, wallet } = await signer(`${LF}Private key of the wallet that pays (hidden): `)
+  if ((await confirm(`  Type 'gas' to send it from ${account.address}: `)) !== 'gas') {
+    console.log('Cancelled. No transaction was sent.')
+    await finish()
+  }
+  const hash = await sendTracked(account, nonce => wallet.sendTransaction({ to: keeper, value: amount, nonce }))
+  const receipt = await client.waitForTransactionReceipt({ hash })
+  if (receipt.status !== 'success') throw new Error(`Sending the ETH failed: ${hash}`)
+  console.log(`  sent ✓ ${hash}`)
+  await finish()
 }
 
 // --configure <address>: apply the configuration above to an existing deployment.
@@ -475,13 +666,13 @@ if (configureAddress) {
   }
   if (!writes.length) {
     console.log('  Konfigurasinya sudah lengkap. Tidak ada yang perlu dikirim.')
-    process.exit(0)
+    await finish()
   }
   console.log(`  Yang belum diatur:`)
   for (const write of writes) console.log(`    - ${describeWrite(write)}`)
   if (dryRun) {
     console.log('[dry-run] Tidak ada transaksi yang dikirim.')
-    process.exit(0)
+    await finish()
   }
   const { account, wallet } = await signer(`${LF}Private key owner ${owner} (tidak ditampilkan): `)
   if (account.address.toLowerCase() !== owner.toLowerCase()) {
@@ -489,10 +680,10 @@ if (configureAddress) {
   }
   if ((await confirm(`  Ketik 'configure' untuk mengirim ${writes.length} transaksi: `)) !== 'configure') {
     console.log('Dibatalkan. Tidak ada transaksi yang dikirim.')
-    process.exit(0)
+    await finish()
   }
   await applyWrites(wallet, address, writes)
-  process.exit(0)
+  await finish()
 }
 
 // --upgrade <Facet>: deploy a new version of one facet and cut it in. Selectors the new version
@@ -521,7 +712,7 @@ if (upgradeFacet) {
   if (dryRun) {
     const gas = await client.estimateGas({ account: owner, data: artifactOf(upgradeFacet).bytecode.object })
     console.log(`[dry-run] Deploy facet baru ~${gas} gas, lalu satu diamondCut. Tidak ada transaksi yang dikirim.`)
-    process.exit(0)
+    await finish()
   }
   const { account, wallet } = await signer(`${LF}Private key owner ${owner} (tidak ditampilkan): `)
   if (account.address.toLowerCase() !== owner.toLowerCase()) {
@@ -529,7 +720,7 @@ if (upgradeFacet) {
   }
   if ((await confirm("  Ketik 'upgrade' untuk lanjut: ")) !== 'upgrade') {
     console.log('Dibatalkan. Tidak ada transaksi yang dikirim.')
-    process.exit(0)
+    await finish()
   }
   const deployed = await facetForUpgrade(wallet, upgradeFacet)
   const cut = [
@@ -547,7 +738,7 @@ if (upgradeFacet) {
     writeRecord(record)
   }
   if (verify) await verifyOnBlockscout(upgradeFacet, deployed.address)
-  process.exit(0)
+  await finish()
 }
 
 // Default: deploy the whole diamond.
@@ -573,7 +764,7 @@ if (dryRun) {
   }
   console.log(`${LF}[dry-run] ${creations.length} kontrak ~${total} gas (~${formatEther(total * gasPrice)} ETH di gas price sekarang),`)
   console.log('[dry-run] ditambah kontrak Aether (diamond) + satu diamondCut. Tidak ada transaksi yang dikirim.')
-  process.exit(0)
+  await finish()
 }
 
 const { account, wallet } = await signer(`${LF}Private key deployer (tidak ditampilkan): `)
@@ -582,7 +773,7 @@ console.log(`${LF}  Deployer = owner diamond: ${account.address} (saldo ${format
 console.log(`  ${creations.length + 2} transaksi: ${creations.length} kontrak, Aether (diamond), lalu diamondCut + init.`)
 if ((await confirm("  Ketik 'deploy' untuk lanjut: ")) !== 'deploy') {
   console.log('Dibatalkan. Tidak ada transaksi yang dikirim.')
-  process.exit(0)
+  await finish()
 }
 
 const deployed = {}
@@ -623,4 +814,4 @@ if (verify) {
 
 console.log(`${LF}Selesai. Alamat aggregator (diamond): ${diamond}`)
 console.log(`Set di .env.local lalu restart dev server:${LF}  NEXT_PUBLIC_AETHER_AGGREGATOR_ADDRESS=${diamond}${LF}`)
-process.exit(0)
+await finish()

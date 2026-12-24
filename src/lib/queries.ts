@@ -2,7 +2,10 @@ import type { QueryClient } from "@tanstack/react-query";
 
 import { loadSwaps } from "@/swap/activity";
 import { forgetAetherFee } from "@/swap/aetherFee";
+import { loadDividends } from "@/swap/aetherDividends";
 import { loadLockPosition, loadLockTerms } from "@/swap/aetherLock";
+import { loadStaking } from "@/swap/aetherStaking";
+import { loadAusdHoldings, loadAusdReserve, loadAusdSwappable } from "@/swap/aetherUsd";
 import { loadPool, loadPools, loadPositions, type Pool } from "@/swap/liquidity";
 import { loadV2Pool, loadV2Pools, loadV2Positions } from "@/swap/liquidityV2";
 import { loadV4Pool, loadV4Pools, loadV4Positions } from "@/swap/liquidityV4";
@@ -61,6 +64,24 @@ export const lockPositionQuery = (lock: `0x${string}` | null | undefined, accoun
   queryFn: () => (lock && account ? loadLockPosition(lock, account) : Promise.resolve(null)),
 });
 
+export const dividendsQuery = (account: `0x${string}` | undefined) => ({
+  queryKey: ["aether-dividends", account?.toLowerCase() ?? null] as const,
+  queryFn: () => loadDividends(account),
+});
+
+export const ausdReserveQuery = () => ({ queryKey: ["aether-usd"] as const, queryFn: loadAusdReserve });
+/** Whether swaps can go through aUSD, which is listed as a token only then. */
+export const ausdSwappableQuery = () => ({ queryKey: ["aether-usd", "swappable"] as const, queryFn: loadAusdSwappable });
+export const ausdHoldingsQuery = (account: `0x${string}` | undefined) => ({
+  queryKey: ["aether-usd-holdings", account?.toLowerCase() ?? null] as const,
+  queryFn: () => (account ? loadAusdHoldings(account) : Promise.resolve(null)),
+});
+
+export const stakingQuery = (account: `0x${string}` | undefined) => ({
+  queryKey: ["aether-staking", account?.toLowerCase() ?? null] as const,
+  queryFn: () => loadStaking(account),
+});
+
 // The endpoints learn of a block up to a few seconds apart, and the one that served the receipt is
 // not always the one that is read next: what it answers can still be from before the transaction.
 const REREADS_MS = [1_200, 4_000, 10_000];
@@ -75,11 +96,32 @@ function readAgain(queryClient: QueryClient, changed: Set<string>, first?: () =>
   for (const wait of REREADS_MS) setTimeout(read, wait);
 }
 
-const CHANGED_BY_LOCK = new Set(["aether-lock-position", "balance", "readContract", "readContracts"]);
+const CHANGED_BY_LOCK = new Set(["aether-lock-position", "aether-dividends", "balance", "readContract", "readContracts"]);
 
 /** After a lock, an unlock or a withdrawal: the position, the wallet's balances, and the fee its next swap pays. */
 export function refreshAfterLock(queryClient: QueryClient) {
   readAgain(queryClient, CHANGED_BY_LOCK, forgetAetherFee);
+}
+
+const CHANGED_BY_AUSD = new Set(["aether-usd", "aether-usd-holdings", "aether-staking", "balance", "readContract", "readContracts"]);
+
+/** After aUSD is minted or redeemed: what is in circulation, and the wallet's balances. */
+export function refreshAfterAusd(queryClient: QueryClient) {
+  readAgain(queryClient, CHANGED_BY_AUSD);
+}
+
+const CHANGED_BY_STAKING = new Set(["aether-staking", "aether-usd-holdings", "balance", "readContract", "readContracts"]);
+
+/** After aUSD is staked or taken out, or rewards are claimed. */
+export function refreshAfterStaking(queryClient: QueryClient) {
+  readAgain(queryClient, CHANGED_BY_STAKING);
+}
+
+const CHANGED_BY_DIVIDENDS = new Set(["aether-dividends", "aether-staking", "aether-usd-holdings", "balance", "readContract", "readContracts"]);
+
+/** After dividends are claimed: what is left to claim, and the aUSD in the wallet. */
+export function refreshAfterDividends(queryClient: QueryClient) {
+  readAgain(queryClient, CHANGED_BY_DIVIDENDS);
 }
 
 // What a deposit or a withdrawal changes: the pool, the positions, and the wallet's balances and

@@ -83,6 +83,7 @@ export function formatUsdc(value: number): string {
 
 export function formatPercent(value: number, digits = 2): string {
   if (!Number.isFinite(value)) return "—";
+  if (Math.abs(value) >= 1000) return `${value.toLocaleString("en-US", { maximumFractionDigits: 0 })}%`;
   return `${value.toFixed(digits)}%`;
 }
 
@@ -96,6 +97,9 @@ export function formatSignedPercent(value: number, digits = 2): string {
   const sign = value > 0 ? "+" : "";
   return `${sign}${value.toFixed(digits)}%`;
 }
+
+/** A day and an hour, in the reader's own time zone: "Dec 30, 04:14". */
+export const formatWhen = (ms: number) => new Date(ms).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
 export function shortenAddress(address: string, chars = 4): string {
   if (address.length <= chars * 2 + 2) return address;

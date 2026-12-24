@@ -39,7 +39,7 @@ function flowColor(color: string): string {
 
 type Hop = { node: string; protocol: Protocol; fee: number };
 
-const protocolOf = (value?: string): Protocol => (value === "v2" || value === "v4" ? value : "v3");
+const protocolOf = (value?: string): Protocol => (value === "v2" || value === "v4" || value === "ausd" ? value : "v3");
 
 /** A route's hops in order. The older engine's route shapes carry at most two. */
 function hopsOf(route: Route): Hop[] {
@@ -112,8 +112,10 @@ export function pathRows(routes: Route[]): PathRow[] {
 const percentLabel = (value: number) =>
   value >= 99.95 ? "100%" : value < 0.1 ? "<0.1%" : value < 10 ? `${value.toFixed(1)}%` : `${Math.round(value)}%`;
 
-const poolLabel = (pool: { protocol: Protocol; fee: number }) =>
-  pool.protocol === "v2" ? "Uniswap V2 · 0.3%" : `Uniswap ${pool.protocol.toUpperCase()} · ${pool.fee / 10000}%`;
+function poolLabel({ protocol, fee }: { protocol: Protocol; fee: number }) {
+  if (protocol === "ausd") return "aUSD contract · 1:1";
+  return protocol === "v2" ? "Uniswap V2 · 0.3%" : `Uniswap ${protocol.toUpperCase()} · ${fee / 10000}%`;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Flow diagram, after the Uniswap app's route view: a bar per token, a band per pool whose

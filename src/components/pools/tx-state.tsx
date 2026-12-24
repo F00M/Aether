@@ -14,8 +14,8 @@ export function isUserRejection(error: unknown): boolean {
   return e?.name === "UserRejectedRequestError" || /user rejected|user denied|rejected the request/i.test(`${e?.shortMessage ?? ""} ${e?.message ?? ""}`);
 }
 
-// What viem puts for an error it has no words for; what the wallet itself said is then in `details`.
-const WORDLESS = /^(an unknown rpc error|an internal error|missing or invalid parameters|transaction creation failed)/i;
+// What viem puts before the reason, or in place of one; what the wallet itself said is in `details`.
+const WORDLESS = /^(an unknown rpc error|an internal error|missing or invalid parameters|transaction creation failed|execution reverted|the contract function)/i;
 
 /** A wallet or RPC error as one sentence a person can act on. */
 export function describeError(error: unknown, fallback: string): string {

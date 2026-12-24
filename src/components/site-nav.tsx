@@ -14,6 +14,8 @@ const PAGES: { label: string; href: string; icon: ReactNode }[] = [
   { label: "Swap", href: "/", icon: <path d="M4 7.5h11.5M12.5 4l3.5 3.5L12.5 11M16 12.5H4.5M7.5 9 4 12.5 7.5 16" /> },
   { label: "Pools", href: "/pools", icon: <path d="M10 2.8c2.7 3 4.9 5.6 4.9 8.6a4.9 4.9 0 0 1-9.8 0c0-3 2.2-5.6 4.9-8.6ZM10 13.8a2.4 2.4 0 0 0 2.4-2.4" /> },
   { label: "Lock", href: "/lock", icon: <path d="M6.6 8.8V6.4a3.4 3.4 0 0 1 6.8 0v2.4M5.6 8.8h8.8a1.4 1.4 0 0 1 1.4 1.4v5a1.4 1.4 0 0 1-1.4 1.4H5.6a1.4 1.4 0 0 1-1.4-1.4v-5a1.4 1.4 0 0 1 1.4-1.4ZM10 11.8v1.8" /> },
+  { label: "aUSD", href: "/ausd", icon: <path d="M10 3.3a6.7 6.7 0 1 1 0 13.4 6.7 6.7 0 0 1 0-13.4ZM12.1 8.1c-.4-.7-1.2-1.1-2.1-1.1-1.2 0-2.1.6-2.1 1.5 0 2.1 4.3 1 4.3 3.1 0 .9-1 1.5-2.2 1.5-1 0-1.8-.4-2.2-1.1M10 5.9V7M10 13.1v1.1" /> },
+  { label: "Stake", href: "/stake", icon: <path d="M10 3.4 16.4 6.7 10 10 3.6 6.7ZM3.6 10 10 13.3 16.4 10M3.6 13.3 10 16.6 16.4 13.3" /> },
   { label: "Stats", href: "/stats", icon: <path d="M4 16.2v-5M10 16.2V3.8M16 16.2V8" /> },
 ];
 
@@ -136,7 +138,7 @@ function PageLinks({ layout, onNavigate }: { layout: "rail" | "drawer"; onNaviga
   // demand: the menu ships on every page and shouldn't carry the pool and history readers.
   const warm = (href: string) => {
     if (href === "/") return;
-    void import("@/lib/queries").then(({ lockTermsQuery, poolsQuery, positionsQuery, statsQuery, v2PoolsQuery, v2PositionsQuery, v4PoolsQuery, v4PositionsQuery }) => {
+    void import("@/lib/queries").then(({ ausdReserveQuery, dividendsQuery, stakingQuery, lockTermsQuery, poolsQuery, positionsQuery, statsQuery, v2PoolsQuery, v2PositionsQuery, v4PoolsQuery, v4PositionsQuery }) => {
       if (href === "/pools") {
         void queryClient.prefetchQuery(v2PoolsQuery());
         void queryClient.prefetchQuery(poolsQuery());
@@ -147,7 +149,12 @@ function PageLinks({ layout, onNavigate }: { layout: "rail" | "drawer"; onNaviga
           void queryClient.prefetchQuery(v4PositionsQuery(address));
         }
       }
-      if (href === "/lock") void queryClient.prefetchQuery(lockTermsQuery());
+      if (href === "/lock") {
+        void queryClient.prefetchQuery(lockTermsQuery());
+        void queryClient.prefetchQuery(dividendsQuery(address));
+      }
+      if (href === "/ausd") void queryClient.prefetchQuery(ausdReserveQuery());
+      if (href === "/stake") void queryClient.prefetchQuery(stakingQuery(address));
       if (href === "/stats") void queryClient.prefetchQuery(statsQuery());
     });
   };

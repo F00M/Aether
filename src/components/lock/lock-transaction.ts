@@ -12,8 +12,6 @@ import { AETHER } from "@/swap/aetherLock";
 
 const SEPOLIA_ID = 11155111;
 
-export const formatWhen = (ms: number) => new Date(ms).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
-
 type LockStep = {
   to: `0x${string}`;
   data: `0x${string}`;

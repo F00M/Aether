@@ -6,6 +6,17 @@
 // Order matters: SwapCard seeds TOKENS[0] -> TOKENS[1] as the default pair, and the picker
 // lists tokens in this order. Aether's own token sits right after the native coin, as other
 // DEXs place theirs (ETH -> AERO on Aerodrome, BNB -> CAKE on PancakeSwap).
+// Aether's dollar, minted one for one with USDC. The address follows from the contract's own code: it
+// is deployed through the CREATE2 factory.
+export const AUSD = {
+  symbol: 'aUSD',
+  name: 'Aether USD',
+  address: '0x32b7C60Bf4E933eAbb8A92DE745cfE02b98E3d5F',
+  decimals: 6,
+  chainId: 11155111,
+  color: '#14805E',
+}
+
 export const TOKENS = [
   {
     symbol: 'ETH',
@@ -31,6 +42,7 @@ export const TOKENS = [
     chainId: 11155111,
     color: '#3E73C4',
   },
+  AUSD,
   {
     symbol: 'WETH',
     name: 'Wrapped Ether',

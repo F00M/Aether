@@ -1,13 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { formatUnits } from "viem";
+import { useQuery } from "@tanstack/react-query";
 import { useAccount, usePublicClient } from "wagmi";
 
 import { Modal } from "@/components/ui/modal";
 import { TokenIcon } from "@/components/ui/token-icon";
 import { TOKENS } from "@/config/tokens";
 import { formatAmount, shortenAddress } from "@/lib/format";
+import { ausdSwappableQuery } from "@/lib/queries";
+import { isAusd } from "@/swap/aetherUsd";
 import type { Token } from "@/swap/types";
 
 const ERC20_ABI = [
@@ -23,7 +26,7 @@ const ERC20_ABI = [
   },
 ] as const;
 
-const CORE_TOKENS = new Set(["ETH", "AETHER", "WETH", "USDC", "UNI", "LINK", "Sepolia", "IDRX", "ZRO", "PEPE"]);
+const CORE_TOKENS = new Set(["ETH", "AETHER", "WETH", "USDC", "aUSD", "UNI", "LINK", "Sepolia", "IDRX", "ZRO", "PEPE"]);
 
 function tokenCategory(token: Token) {
   return CORE_TOKENS.has(token.symbol) ? "Core" : "Test tokens";
@@ -51,6 +54,8 @@ export function TokenSelector({
   const [balances, setBalances] = useState<Record<string, string>>({});
   // A token found by address waits here for an explicit "Import" before it is used.
   const [importing, setImporting] = useState<Token | null>(null);
+  const { data: ausdSwappable = false } = useQuery(ausdSwappableQuery());
+  const listed = useMemo(() => (TOKENS as Token[]).filter((token) => ausdSwappable || !isAusd(token)), [ausdSwappable]);
 
   // Balances for every listed token, in parallel.
   useEffect(() => {
@@ -60,7 +65,7 @@ export function TokenSelector({
     const fetchAll = async () => {
       const results: Record<string, string> = {};
       await Promise.allSettled(
-        (TOKENS as Token[]).map(async (t) => {
+        listed.map(async (t) => {
           try {
             if (t.address === "ETH") {
               const native = await client.getBalance({ address });
@@ -86,7 +91,7 @@ export function TokenSelector({
     return () => {
       cancelled = true;
     };
-  }, [address, client]);
+  }, [address, client, listed]);
 
   // Paste any ERC-20 address to add it ad hoc.
   useEffect(() => {
@@ -96,7 +101,7 @@ export function TokenSelector({
       setFetchError(null);
       return;
     }
-    const known = (TOKENS as Token[]).find(
+    const known = listed.find(
       (t) => t.address.toLowerCase() === search.toLowerCase(),
     );
     if (known) return;
@@ -122,10 +127,10 @@ export function TokenSelector({
       })
       .catch(() => setFetchError("Contract not found or not an ERC20"))
       .finally(() => setFetchingToken(false));
-  }, [search, client]);
+  }, [search, client, listed]);
 
   const term = search.trim().toLowerCase();
-  const filtered = (TOKENS as Token[]).filter(
+  const filtered = listed.filter(
     (t) => t.symbol.toLowerCase().includes(term) || t.name.toLowerCase().includes(term) || t.address.toLowerCase() === term,
   );
 

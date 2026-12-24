@@ -1,8 +1,9 @@
-import { encodeAbiParameters, encodeFunctionData, parseAbi, parseAbiParameters, parseSignature, zeroAddress } from "viem";
+import { encodeAbiParameters, encodeFunctionData, parseAbi, parseAbiParameters, zeroAddress } from "viem";
 
 import { TOKENS } from "../config/tokens";
 import { loadToken } from "./activity";
 import { byAddress, isNative, isWeth, poolHasWeth, type Call, type Position, type V2Pool } from "./liquidity";
+import { permitFor, permitTypedData, type Permit, type SignedPermit } from "./permit";
 import { V2_FACTORY, V2_ROUTER } from "./quoteConfig";
 import { client } from "./quoteProviders";
 import type { Token } from "./types";
@@ -18,7 +19,6 @@ const FACTORY = V2_FACTORY as `0x${string}`;
 export const V2_SPENDER = V2_ROUTER as `0x${string}`;
 /** Every V2 pool takes the same 0.3%. */
 const V2_FEE = 3000;
-const SEPOLIA_ID = 11155111;
 
 const FACTORY_ABI = parseAbi(["function getPair(address, address) view returns (address)", "function allPairsLength() view returns (uint256)"]);
 const PAIR_ABI = parseAbi([
@@ -27,9 +27,6 @@ const PAIR_ABI = parseAbi([
   "function getReserves() view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast)",
   "function totalSupply() view returns (uint256)",
   "function balanceOf(address) view returns (uint256)",
-  "function allowance(address owner, address spender) view returns (uint256)",
-  "function nonces(address) view returns (uint256)",
-  "function permit(address owner, address spender, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s)",
 ]);
 const ROUTER_ABI = parseAbi([
   "function addLiquidity(address tokenA, address tokenB, uint256 amountADesired, uint256 amountBDesired, uint256 amountAMin, uint256 amountBMin, address to, uint256 deadline) returns (uint256 amountA, uint256 amountB, uint256 liquidity)",
@@ -225,48 +222,10 @@ export function buildV2AddCall({
   return { to: V2_SPENDER, data: encode("addLiquidityETH", [token.address, amount, least, leastEth, recipient, deadline]), value };
 }
 
-export type PairPermit = { owner: `0x${string}`; spender: `0x${string}`; value: bigint; nonce: bigint; deadline: bigint };
-export type SignedPairPermit = { v: number; r: `0x${string}`; s: `0x${string}` };
-
 /** What the wallet has to sign so that the router can take `liquidity` of the pool's token, or null when it may already. */
-export async function pairPermitFor(owner: `0x${string}`, pool: V2Pool, liquidity: bigint, deadline: bigint): Promise<PairPermit | null> {
-  const [allowed, nonce] = await client.multicall({
-    allowFailure: false,
-    contracts: [
-      { address: pool.id, abi: PAIR_ABI, functionName: "allowance", args: [owner, V2_SPENDER] },
-      { address: pool.id, abi: PAIR_ABI, functionName: "nonces", args: [owner] },
-    ],
-  });
-  return allowed >= liquidity ? null : { owner, spender: V2_SPENDER, value: liquidity, nonce, deadline };
-}
-
-export const pairPermitTypedData = (pool: V2Pool, permit: PairPermit) =>
-  ({
-    domain: { name: "Uniswap V2", version: "1", chainId: SEPOLIA_ID, verifyingContract: pool.id },
-    types: {
-      Permit: [
-        { name: "owner", type: "address" },
-        { name: "spender", type: "address" },
-        { name: "value", type: "uint256" },
-        { name: "nonce", type: "uint256" },
-        { name: "deadline", type: "uint256" },
-      ],
-    },
-    primaryType: "Permit",
-    message: permit,
-  }) as const;
-
-/** The signature in the parts the pool takes, or null when the pool refuses it: it cannot check one from a contract wallet. */
-export async function checkPairPermit(pool: V2Pool, { owner, spender, value, deadline }: PairPermit, signature: `0x${string}`): Promise<SignedPairPermit | null> {
-  try {
-    const { r, s, yParity } = parseSignature(signature);
-    const v = 27 + yParity;
-    await client.simulateContract({ address: pool.id, abi: PAIR_ABI, functionName: "permit", args: [owner, spender, value, deadline, v, r, s] });
-    return { v, r, s };
-  } catch {
-    return null;
-  }
-}
+export const pairPermitFor = (owner: `0x${string}`, pool: V2Pool, liquidity: bigint, deadline: bigint) =>
+  permitFor({ token: pool.id, owner, spender: V2_SPENDER, value: liquidity, deadline });
+export const pairPermitTypedData = (permit: Permit) => permitTypedData({ name: "Uniswap V2", version: "1" }, permit);
 
 /** Withdraws `liquidity` and the fees it has earned. With `receiveEth`, the WETH side arrives as ETH. */
 export function buildV2RemoveCall({
@@ -287,7 +246,7 @@ export function buildV2RemoveCall({
   deadline: bigint;
   receiveEth: boolean;
   /** The signed permission for exactly `liquidity`, when one was needed. */
-  permit: SignedPairPermit | null;
+  permit: SignedPermit | null;
 }): Call {
   const signed = permit ? [false, permit.v, permit.r, permit.s] : [];
   if (!receiveEth || !poolHasWeth(pool)) {

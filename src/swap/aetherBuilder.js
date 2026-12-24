@@ -208,7 +208,7 @@ function tokenForRouteAddress(address, fallbackSymbol = 'TOKEN') {
   }
 }
 
-// The hops of a path as the aggregator's own pool legs. Consecutive V4 pools share one V4_POOL leg
+// The hops of a path as the aggregator's own legs. Consecutive V4 pools share one V4_POOL leg
 // (legType 8), so the tokens between them never leave the PoolManager. A V4 pool holds either native
 // ETH or WETH, so a wrap or unwrap leg goes in where the next pool needs the other one. Every leg
 // spends all there is (amountIn 0): the first what arrived of the route's input, each later one what
@@ -255,7 +255,9 @@ function buildPoolLegs({ hops, tokenIn, outputAddress, amountOutMin }) {
       i = end
       continue
     }
-    if (hop.protocol === 'v3') {
+    if (hop.protocol === 'ausd') {
+      push(9, hop.currencyOut)
+    } else if (hop.protocol === 'v3') {
       push(6, hop.currencyOut, { v3Single: { tokenIn: hop.currencyIn, tokenOut: hop.currencyOut, fee: hop.fee, sqrtPriceLimitX96: 0n } })
     } else {
       push(7, hop.currencyOut)

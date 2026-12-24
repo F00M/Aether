@@ -296,7 +296,8 @@ export function AddLiquidityForm({
     if (!address) return "Connect wallet";
     if (wrongNetwork) return "Switch to Sepolia";
     if (plan.liquidity === 0n) return needs[fixed.side] ? "Enter an amount" : `Enter a ${tokens[fixed.side === 0 ? 1 : 0].symbol} amount`;
-    if (short !== undefined) return `Insufficient ${paysEth(short) ? "ETH" : tokens[short].symbol}`;
+    // Not while a deposit is on its way: the balances can already be without what it took.
+    if (short !== undefined && !busy) return `Insufficient ${paysEth(short) ? "ETH" : tokens[short].symbol}`;
     const approvals = ([0, 1] as const).filter(needsApproval);
     return approvals.length ? `Approve ${approvals.map((side) => tokens[side].symbol).join(" + ")} & add liquidity` : "Add liquidity";
   };

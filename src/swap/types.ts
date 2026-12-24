@@ -115,8 +115,8 @@ export type Quote = {
   slippageUsed: string;
   isSplit: boolean;
   hasV4: boolean;
-  isWrap?: boolean;
-  wrapAction?: "wrap" | "unwrap";
+  /** One for one, with no route: ETH and WETH, or USDC and aUSD. */
+  isConversion?: boolean;
   splitMode?: string;
   isBalanced?: boolean;
   balancedRejected?: boolean;
@@ -145,4 +145,5 @@ export type Quote = {
   approx?: boolean;
 };
 
-export type Protocol = "v2" | "v3" | "v4";
+/** What a hop goes through: a Uniswap pool, or the mint and redemption of aUSD. */
+export type Protocol = "v2" | "v3" | "v4" | "ausd";

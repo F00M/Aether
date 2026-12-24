@@ -1,16 +1,19 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
+import { useQuery } from "@tanstack/react-query";
 import { formatUnits, parseUnits } from "viem";
 import { useAccount } from "wagmi";
 
-import { formatWhen, useLockTransaction } from "@/components/lock/lock-transaction";
+import { shareText } from "@/components/lock/dividends-section";
+import { useLockTransaction } from "@/components/lock/lock-transaction";
 import { TxNotice } from "@/components/pools/tx-state";
+import { AmountField } from "@/components/ui/amount-field";
+import { DetailRow } from "@/components/ui/detail-row";
 import { Segmented } from "@/components/ui/segmented";
-import { TokenIcon } from "@/components/ui/token-icon";
-import { sanitizeAmount } from "@/lib/amount-input";
-import { formatAmount, formatFee } from "@/lib/format";
+import { formatAmount, formatFee, formatWhen } from "@/lib/format";
+import { dividendsQuery } from "@/lib/queries";
 import { AETHER, discountFor, feeAfter, lockCall, requestUnlockCall, type LockPosition, type LockTerms } from "@/swap/aetherLock";
 
 type Mode = "lock" | "unlock";
@@ -20,12 +23,16 @@ const MODES = [
 ] as const;
 
 /** Locks AETHER, or asks for some of it back: the same amount field, and what it does to the swap fee. */
-export function LockForm({ terms, lock, position, now }: { terms: LockTerms; lock: `0x${string}`; position: LockPosition | null; now: number }) {
+export function LockForm({ terms, lock, position: latest, now }: { terms: LockTerms; lock: `0x${string}`; position: LockPosition | null; now: number }) {
   const { address } = useAccount();
   const { openConnectModal } = useConnectModal();
   const { tx, busy, wrongNetwork, send, reset } = useLockTransaction();
   const [mode, setMode] = useState<Mode>("lock");
   const [text, setText] = useState("");
+  // What the form went by when it was sent: once it is mined, the latest already has the amount in it.
+  const [sent, setSent] = useState<LockPosition | null>(null);
+  const dividends = useQuery(dividendsQuery(address)).data;
+  const position = sent ?? latest;
 
   const locking = mode === "lock";
   let amount = 0n;
@@ -40,6 +47,10 @@ export function LockForm({ terms, lock, position, now }: { terms: LockTerms; loc
   const after = short ? locked : locking ? locked + amount : locked - amount;
   const feeNow = feeAfter(terms.feeBps, discountFor(terms.tiers, locked));
   const feeThen = feeAfter(terms.feeBps, discountFor(terms.tiers, after));
+  // What everyone else has locked stays as it is.
+  const others = dividends?.position ? dividends.totalLocked - dividends.position.locked : null;
+  const shareNow = others === null ? null : shareText(locked, others + locked);
+  const shareThen = others === null ? null : shareText(after, others + after);
   const days = Math.round(terms.unlockSeconds / 86_400);
   const ready = position ? position.unlocking > 0n && now >= position.availableAt * 1000 : false;
 
@@ -49,12 +60,14 @@ export function LockForm({ terms, lock, position, now }: { terms: LockTerms; loc
   };
   const submit = async () => {
     if (!address) return openConnectModal?.();
+    setSent(latest);
     const landed = await send(
       locking
         ? { to: lock, data: lockCall(amount), amount, approve: true, submitted: "Lock submitted", confirmed: "Locked", failed: "Lock failed" }
         : { to: lock, data: requestUnlockCall(amount), amount, submitted: "Unlock submitted", confirmed: "Unlock started", failed: "Unlock failed" },
     );
     if (landed) setText("");
+    setSent(null);
   };
 
   const label = () => {
@@ -81,44 +94,17 @@ export function LockForm({ terms, lock, position, now }: { terms: LockTerms; loc
         options={MODES.map((option) => ({ ...option, disabled: busy }))}
       />
 
-      <div className="rounded-field border border-line bg-inset px-3.5 py-2.5 focus-within:border-accent/60">
-        <div className="flex items-center justify-between gap-2 text-[13px] text-ink-2">
-          <span>Amount</span>
-          {available !== null ? (
-            <button
-              type="button"
-              disabled={busy || available === 0n}
-              onClick={() => type(formatUnits(available, AETHER.decimals))}
-              // The padding is tap area only; the negative margin keeps the row's height.
-              className="nums -my-2.5 min-w-0 truncate py-2.5 pl-3 transition-colors hover:text-accent disabled:hover:text-ink-2"
-            >
-              {locking ? "Balance" : "Locked"}: {count(available)}
-            </button>
-          ) : null}
-        </div>
-        <div className="mt-1 flex items-center gap-3">
-          <input
-            aria-label={`${AETHER.symbol} amount`}
-            value={text}
-            onChange={(event) => {
-              const next = sanitizeAmount(event.target.value);
-              if (next !== null) type(next);
-            }}
-            disabled={busy}
-            placeholder="0.0"
-            inputMode="decimal"
-            autoComplete="off"
-            className="amount-input min-w-0 flex-1 bg-transparent text-[22px] outline-none placeholder:text-ink-3 disabled:cursor-not-allowed"
-          />
-          <span className="flex shrink-0 items-center gap-1.5 text-[14px] font-medium">
-            <TokenIcon token={AETHER} size="sm" />
-            {AETHER.symbol}
-          </span>
-        </div>
-      </div>
+      <AmountField
+        label="Amount"
+        token={AETHER}
+        value={text}
+        onChange={type}
+        available={available === null ? null : { label: locking ? "Balance" : "Locked", amount: available }}
+        disabled={busy}
+      />
 
       <dl className="space-y-2 text-[13px]">
-        <Row label="Swap fee">
+        <DetailRow label="Swap fee">
           {amount > 0n && feeThen !== feeNow ? (
             <>
               <span className="text-ink-2">{formatFee(feeNow)} →</span> {formatFee(feeThen)}
@@ -126,11 +112,22 @@ export function LockForm({ terms, lock, position, now }: { terms: LockTerms; loc
           ) : (
             formatFee(feeNow)
           )}
-        </Row>
+        </DetailRow>
+        {shareNow !== null ? (
+          <DetailRow label="Dividend share">
+            {amount > 0n && shareThen !== shareNow ? (
+              <>
+                <span className="text-ink-2">{shareNow} →</span> {shareThen}
+              </>
+            ) : (
+              shareNow
+            )}
+          </DetailRow>
+        ) : null}
         {locking ? (
-          <Row label="Time to unlock">{days} days</Row>
+          <DetailRow label="Time to unlock">{days} days</DetailRow>
         ) : (
-          <Row label="Available">{amount > 0n && !short ? formatWhen(now + terms.unlockSeconds * 1000) : `${days} days after you unlock`}</Row>
+          <DetailRow label="Available">{amount > 0n && !short ? formatWhen(now + terms.unlockSeconds * 1000) : `${days} days after you unlock`}</DetailRow>
         )}
       </dl>
 
@@ -153,15 +150,6 @@ export function LockForm({ terms, lock, position, now }: { terms: LockTerms; loc
           {label()}
         </button>
       </div>
-    </div>
-  );
-}
-
-function Row({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="flex items-center justify-between gap-3">
-      <dt className="shrink-0 text-ink-2">{label}</dt>
-      <dd className="nums min-w-0 text-right text-ink">{children}</dd>
     </div>
   );
 }

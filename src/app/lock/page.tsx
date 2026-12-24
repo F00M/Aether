@@ -5,7 +5,7 @@ import { Page, PageTitle } from "@/components/page";
 
 export const metadata: Metadata = {
   title: "Lock",
-  description: "Lock AETHER for a lower swap fee.",
+  description: "Lock AETHER for a lower swap fee and aUSD dividends.",
 };
 
 export default function LockPage() {

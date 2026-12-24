@@ -12,6 +12,7 @@ import {
   quoteCanUseAether,
 } from '../swap/aetherBuilder'
 import { aetherFeeBps, aetherFeeDiscountBps, loadAetherFee, netOfAetherFee } from '../swap/aetherFee'
+import { isAusdStep, loadAusdSwappable, recheckAusdSwappable } from '../swap/aetherUsd'
 import { calibrateLocal, invalidateLocalState, localEstimate } from '../swap/localQuote'
 import { fetchLifiQuote } from '../swap/lifi'
 import { findLocalRoutes, taxedTradeError, tradesTaxedToken } from '../swap/pathRouter'
@@ -51,7 +52,7 @@ function compareLifi(lifiQuote, totalAmountOut, tokenOut) {
 }
 
 function attachLifiQuote(current, lifiQuote, tokenOut) {
-  if (!current || current.isWrap) return current
+  if (!current || current.isConversion) return current
   return { ...current, lifiQuote: compareLifi(lifiQuote, current.totalAmountOut, tokenOut) }
 }
 
@@ -99,14 +100,14 @@ function buildLocalQuote({ local, tokenIn, tokenOut, amountIn, slippage }) {
   }
 }
 
-function buildWrapQuote({ tokenIn, tokenOut, amountRaw, amountIn }) {
-  const amountOutNum = Number(amountRaw) / 10 ** tokenOut.decimals
+function buildConversionQuote({ tokenOut, amountRaw, amountIn }) {
+  const amountOut = formatUnits(BigInt(amountRaw), tokenOut.decimals)
 
   return {
     routes: [],
     totalAmountOut: amountRaw,
-    amountOutFormatted: amountOutNum.toFixed(6),
-    minOutFormatted: formatUnits(BigInt(amountRaw), tokenOut.decimals),
+    amountOutFormatted: amountOut,
+    minOutFormatted: amountOut,
     rate: '1.000000',
     amountIn,
     fee: 0,
@@ -115,8 +116,7 @@ function buildWrapQuote({ tokenIn, tokenOut, amountRaw, amountIn }) {
     slippageUsed: '0.00',
     isSplit: false,
     hasV4: false,
-    isWrap: true,
-    wrapAction: tokenIn.address === 'ETH' ? 'wrap' : 'unwrap',
+    isConversion: true,
     apiQuote: null,
   }
 }
@@ -401,8 +401,10 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
       try {
         const amountRaw = parseUnits(amountIn, tokenIn.decimals).toString()
 
-        if (isEthWethPair(tokenIn, tokenOut)) {
-          if (!cancelRef.current) setQuote(buildWrapQuote({ tokenIn, tokenOut, amountRaw, amountIn }))
+        const isAusdPair = isAusdStep(tokenIn.address, tokenOut.address)
+        if (isAusdPair && !(await loadAusdSwappable())) throw new Error('aUSD cannot be minted or redeemed right now')
+        if (isAusdPair || isEthWethPair(tokenIn, tokenOut)) {
+          if (isCurrentRun()) setQuote(buildConversionQuote({ tokenOut, amountRaw, amountIn }))
           return
         }
 
@@ -677,7 +679,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
     // keepCache: the caller just ran a fresh scan itself (cache is warm and current, quotes
     // expire via TTL anyway) and only needs the displayed quote re-synced — invalidating here
     // would re-fire the whole RPC burst for nothing.
-    if (options.keepCache !== true) { invalidateQuoteCache(); invalidateLocalState(); invalidatePoolStates() }
+    if (options.keepCache !== true) { invalidateQuoteCache(); invalidateLocalState(); invalidatePoolStates(); recheckAusdSwappable() }
     // After the caches: a swap empties the form, and the next amount typed must not be priced on
     // the pools as they were before it.
     if (!runRef.current) return

@@ -1,6 +1,6 @@
 import { formatUnits } from "viem";
 
-import { TOKENS } from "../config/tokens";
+import { AUSD, TOKENS } from "../config/tokens";
 import { isNative, type Pool } from "./liquidity";
 import { WETH } from "./quoteConfig";
 import type { Token } from "./types";
@@ -44,7 +44,8 @@ export function usdcPrices(pools: Pool[]): UsdcPrices {
       };
     });
 
-  const prices: UsdcPrices = new Map([[keyOf(USDC), 1]]);
+  // aUSD is minted and redeemed one for one with USDC, whatever a pool of it says.
+  const prices: UsdcPrices = new Map([USDC, AUSD].map((token) => [keyOf(token), 1]));
   for (;;) {
     let next: { key: string; price: number; depth: number } | null = null;
     for (const { key0, key1, held0, held1, price } of edges) {

@@ -2,7 +2,8 @@
 // from pool state read in bulk (poolState.js + swapMath.js) instead of one quoter call per guess.
 //
 // Every pool the pool feed knows (plus older V2/V3 pools between well-known tokens) is an edge
-// between two tokens; native ETH and WETH are one node, converted for free on the way. Paths are
+// between two tokens; native ETH and WETH are one node, converted for free on the way, and so are
+// aUSD and USDC where the diamond can mint and redeem aUSD. Paths are
 // grown from the input token one hop at a time, keeping only the best few ways to reach each
 // token, so even ETH's thousands of pools cost a few thousand local swaps. The best paths then
 // get fresh state and their ticks read, so every number that reaches the screen is exact. Finally
@@ -10,6 +11,7 @@
 // each chunk is applied to the pools it crosses — two paths through one pool see each other.
 //
 // The execute() simulation in useQuote still measures what the contract pays for the chosen set.
+import { AUSD, USDC, isAusd, isAusdInDoubt, isAusdStep, isAusdSwappable, loadAusdSwappable } from './aetherUsd'
 import { bridgeTokens } from './autoHubs'
 import { coreTokens, lookupPairs, pairKey, pairsAmong } from './corePairs'
 import { readCalls } from './multicall3'
@@ -25,8 +27,11 @@ import { MAX_SQRT_RATIO, MIN_SQRT_RATIO, directionFee, spotRate, swapPool } from
 
 const NATIVE = ETH_ADDRESS
 const WETH_KEY = WETH.toLowerCase()
-const nodeOf = currency => (currency === NATIVE ? WETH_KEY : currency)
-const tokenNode = token => (token.address === 'ETH' ? WETH_KEY : token.address.toLowerCase())
+const AUSD_KEY = AUSD.address.toLowerCase()
+const USDC_KEY = USDC.address.toLowerCase()
+const currencyOf = token => (token.address === 'ETH' ? NATIVE : token.address.toLowerCase())
+const nodeOf = currency => (currency === NATIVE ? WETH_KEY : currency === AUSD_KEY && isAusdSwappable() ? USDC_KEY : currency)
+const tokenNode = token => nodeOf(currencyOf(token))
 
 // Search width. A path is at most four pools; each intermediate token keeps its best few ways in.
 const BEAM_PER_TOKEN = 4
@@ -49,6 +54,10 @@ const MARGIN_ROUNDS = 3
 const DEEP_POOLS_PER_PAIR = 6
 // A pool a trade walks far into gets its tick words widened up to this many times the usual.
 const MAX_TICK_SPAN = 16
+// The rounds end with pools still cut off at the last tick word read, and those can't fill an exact
+// amount: 0.05 ETH → USDC left out one that made the split 2.2% better, 0.02 WETH → AETHER 4.5%.
+// They are read further in one more trip, unless trips are taking longer than this.
+const WIDEN_TRIP_MS = 1_000
 // Pauses before pools whose read failed are read again. One call carries the state of every V4 pool
 // a round prices, so a single failed one used to empty the whole search: the quoter engine answered
 // instead, with 0.00014 UNI for 100 USDC where the router finds 0.0048. Pools that still don't answer
@@ -64,8 +73,9 @@ const GAS_BUDGET = 9_000_000
 const OPENING_BPS = [0n, 5n, 15n, 40n, 100n, 250n]
 // After a split, paths are searched again on the pools as the split leaves them: what is best for
 // the next slice is often a pool the first search ranked low. Up to this many passes, while they
-// still gain and the quote hasn't taken too long.
-const MARGIN_PASSES = 3
+// still gain and the quote hasn't taken too long: 50 USDC → LINK went 0.50, 1.00, 1.09, 2.51 and
+// was cut off there, 4% short of the 2.62 one more pass finds.
+const MARGIN_PASSES = 8
 const MARGIN_BUDGET_MS = 2_500
 const MARGIN_MIN_GAIN_BPS = 5n
 // A route that fails in execute() order hands its share on up to this many times; past that the
@@ -96,6 +106,9 @@ const RESALE_CHECK_MS = 5_000
 // For how many pairs the last split is remembered (see lastSplits).
 const REMEMBERED_PAIRS = 30
 
+// How long a trade of other tokens waits to learn whether aUSD still converts 1:1.
+const AUSD_RECHECK_MS = 1_500
+
 const V3_SPACING = { 100: 1, 500: 10, 3000: 60, 10000: 200 }
 
 const debug = (...args) => { if (globalThis.__AETHER_DEBUG) console.log('[router]', ...args) }
@@ -115,12 +128,14 @@ function describe(kind, fields) {
   return { ...fields, kind, token0, token1, node0: nodeOf(token0), node1: nodeOf(token1) }
 }
 
-// Every pool in one feed snapshot, worked out once per snapshot (it is replaced when pools are added).
+// Every pool in one feed snapshot, worked out once per snapshot (it is replaced when pools are added)
+// and again when aUSD starts or stops being the same node as USDC.
 const feedUniverses = new WeakMap()
 function feedUniverse(feed) {
-  let pools = feedUniverses.get(feed)
-  if (pools) return pools
-  pools = new Map()
+  const swappable = isAusdSwappable()
+  const known = feedUniverses.get(feed)
+  if (known?.swappable === swappable) return known.pools
+  const pools = new Map()
   const seen = new Set()
   for (const list of feed.v4ByCurrency.values()) {
     for (const pool of list) {
@@ -148,7 +163,7 @@ function feedUniverse(feed) {
     const key = `v2:${row.pair.toLowerCase()}`
     pools.set(key, describe('v2', { key, address: row.pair, token0, token1, fee: 3000 }))
   }
-  feedUniverses.set(feed, pools)
+  feedUniverses.set(feed, { swappable, pools })
   return pools
 }
 
@@ -180,6 +195,7 @@ if (typeof window !== 'undefined') {
   const warm = () => {
     primeScreenStates()
     if (!Object.keys(loadCoreStore()).length) serverCorePairs()
+    loadAusdSwappable().catch(() => {})
     try { loadPoolFeed({ timeoutMs: 0 }).catch(() => {}) } catch { /* storage unavailable — the first quote retries */ }
   }
   if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(warm, { timeout: 2_000 })
@@ -442,11 +458,12 @@ function simulatePath(path, amountIn, stateOf) {
 // Rough gas of one route as the contract runs it (measured on seven full swaps of 3 to 20 routes):
 // pool swaps grow with the tick ranges they walk, and each run of V4 pools is one PoolManager call.
 const POOL_GAS = { v2: 85_000, v3: 95_000, v4: 70_000 }
+const AUSD_STEP_GAS = 45_000
 function routeGas(path, steps) {
   const kinds = path.hops.map(hop => hop.edge.desc.kind)
   const pools = kinds.reduce((sum, kind) => sum + POOL_GAS[kind], 0)
   const v4Runs = kinds.filter((kind, i) => kind === 'v4' && kinds[i - 1] !== 'v4').length
-  return 30_000 + pools + v4Runs * 50_000 + Math.max(0, steps - path.hops.length) * 20_000
+  return 30_000 + pools + v4Runs * 50_000 + Math.max(0, steps - path.hops.length) * 20_000 + (path.ausdSteps ?? 0) * AUSD_STEP_GAS
 }
 
 // Two searches of one pair don't end alike: which pools come up depends on what was read before, and
@@ -479,7 +496,10 @@ function recallSplit(graph, pair, amountIn) {
     left -= amount
     return { path: { nodes, hops: hops.map(({ key, zeroForOne }) => ({ edge: graph.edges.get(key), zeroForOne })) }, amountIn: amount }
   })
-  if (!entries.every(entry => entry.amountIn > 0n && entry.path.hops.every(hop => hop.edge))) return []
+  // Its pools have to be here and still join up: a path across aUSD breaks once that no longer converts.
+  const joins = ({ nodes, hops }) => hops.every(({ edge, zeroForOne }, i) =>
+    edge && (zeroForOne ? edge.desc.node0 : edge.desc.node1) === nodes[i] && otherNode(edge.desc, nodes[i]) === nodes[i + 1])
+  if (!entries.every(entry => entry.amountIn > 0n && joins(entry.path))) return []
   for (const { hops } of last.routes) {
     for (const { key, span } of hops) {
       const edge = graph.edges.get(key)
@@ -663,32 +683,53 @@ function bestSplit(paths, amountIn) {
 
 const PROTOCOL_LABEL = { v2: 'V2', v3: 'V3', v4: 'V4' }
 
-function hopLabel(desc) {
-  return desc.kind === 'v2' ? 'V2 0.3%' : `${PROTOCOL_LABEL[desc.kind]} ${desc.fee / 10000}%`
+function legLabel({ protocol, fee }) {
+  if (protocol === 'ausd') return 'aUSD 1:1'
+  return protocol === 'v2' ? 'V2 0.3%' : `${PROTOCOL_LABEL[protocol]} ${fee / 10000}%`
 }
 
-function toRoute({ path, amountIn, amountOut }, totalIn, tokenOut) {
-  const legs = path.hops.map((hop, i) => {
-    const { desc } = hop.edge
-    const [currencyIn, currencyOut] = hop.zeroForOne ? [desc.token0, desc.token1] : [desc.token1, desc.token0]
-    return {
-      type: 'hop',
-      protocol: desc.kind,
-      poolId: desc.id ?? desc.address.toLowerCase(),
-      address: desc.address,
-      fee: desc.fee,
-      tickSpacing: desc.tickSpacing,
-      hooks: desc.hooks,
-      currency0: desc.token0,
-      currency1: desc.token1,
-      currencyIn,
-      currencyOut,
-      tokenIn: currencyIn,
-      tokenOut: currencyOut,
-      zeroForOne: hop.zeroForOne,
-      node: path.nodes[i + 1],
-    }
-  })
+const AUSD_STEP = { kind: 'ausd', address: AUSD_KEY, token0: AUSD_KEY, token1: USDC_KEY, fee: 0 }
+
+/**
+ * The pools of a path in order, each with the currency it takes and the one it pays, and a mint or a
+ * redemption of aUSD wherever one side holds aUSD and the other USDC. ETH and WETH need no step here:
+ * the builder changes them.
+ */
+function stepsOf(path, tokenIn, tokenOut) {
+  const steps = []
+  let held = currencyOf(tokenIn)
+  const hold = currency => {
+    if (isAusdStep(held, currency)) steps.push({ desc: AUSD_STEP, zeroForOne: held === AUSD_KEY, currencyIn: held, currencyOut: currency })
+    held = currency
+  }
+  for (const { edge: { desc }, zeroForOne } of path.hops) {
+    const [currencyIn, currencyOut] = zeroForOne ? [desc.token0, desc.token1] : [desc.token1, desc.token0]
+    hold(currencyIn)
+    steps.push({ desc, zeroForOne, currencyIn, currencyOut })
+    held = currencyOut
+  }
+  hold(currencyOf(tokenOut))
+  return steps
+}
+
+function toRoute({ path, amountIn, amountOut }, totalIn, tokenIn, tokenOut) {
+  const legs = stepsOf(path, tokenIn, tokenOut).map(({ desc, zeroForOne, currencyIn, currencyOut }) => ({
+    type: 'hop',
+    protocol: desc.kind,
+    poolId: desc.id ?? desc.address.toLowerCase(),
+    address: desc.address,
+    fee: desc.fee,
+    tickSpacing: desc.tickSpacing,
+    hooks: desc.hooks,
+    currency0: desc.token0,
+    currency1: desc.token1,
+    currencyIn,
+    currencyOut,
+    tokenIn: currencyIn,
+    tokenOut: currencyOut,
+    zeroForOne,
+    node: currencyOut === NATIVE ? WETH_KEY : currencyOut,
+  }))
   // Price impact against the route's own pools as they stand, fees left out.
   let spot = Number(amountIn)
   path.hops.forEach(hop => {
@@ -702,7 +743,7 @@ function toRoute({ path, amountIn, amountOut }, totalIn, tokenOut) {
     via: legs.length > 1 ? legs[0].node : undefined,
     fee: legs[0].fee,
     fee2: legs[1]?.fee,
-    label: path.hops.map(hop => hopLabel(hop.edge.desc)).join(' → '),
+    label: legs.map(legLabel).join(' → '),
     amountIn: amountIn.toString(),
     amountOut,
     amountOutNum: Number(amountOut) / 10 ** tokenOut.decimals,
@@ -832,6 +873,15 @@ export function taxedTradeError(tokenIn, tokenOut) {
  */
 export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRouteKeys = [], blockedPools = [], resaleCheck = true, quick = false, enough = null, valueOnly = false, wanted = () => true } = {}) {
   const startedAt = Date.now()
+  const incomplete = what => {
+    debug(`incomplete: ${what}`)
+    return { routes: [], totalAmountOut: 0n, incomplete: true }
+  }
+  // Only a trade of aUSD waits for this; any other takes the last answer, unless that is in doubt.
+  const doubted = isAusdInDoubt()
+  const swappable = loadAusdSwappable().then(() => true, () => false)
+  if ((isAusd(tokenIn) || isAusd(tokenOut)) && !(await swappable) && !valueOnly) return incomplete('aUSD not read')
+  if (doubted) await withDeadline(swappable, AUSD_RECHECK_MS, false)
   const paidIn = BigInt(amountRaw)
   const inNode = tokenNode(tokenIn)
   const outNode = tokenNode(tokenOut)
@@ -843,10 +893,6 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   const core = corePools([inNode, outNode], missed)
   core.catch(() => {})
   const feed = await loadPoolFeed({ timeoutMs: FEED_TIMEOUT_MS, maxAgeMs: FEED_MAX_AGE_MS, staleWaitMs: FEED_STALE_WAIT_MS })
-  const incomplete = what => {
-    debug(`incomplete: ${what}`)
-    return { routes: [], totalAmountOut: 0n, incomplete: true }
-  }
   if (!feed) return incomplete('no pool list')
   const feedAt = Date.now()
   const universe = feedUniverse(feed)
@@ -929,11 +975,15 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   const usable = path => path.hops.every(hop => hop.edge.priced && !hop.edge.dead &&
       !blockedPoolIds.has(String(hop.edge.desc.id ?? hop.edge.desc.address).toLowerCase())) &&
     !path.nodes.slice(1, -1).some(isTaxed) &&
-    !blocked.has(routeExecutionKey(toRoute({ path, amountIn, amountOut: 1n }, amountIn, tokenOut)))
+    !blocked.has(routeExecutionKey(toRoute({ path, amountIn, amountOut: 1n }, amountIn, tokenIn, tokenOut)))
   const screenTransit = (paths, timeoutMs) => probeTransferTax(paths.flatMap(path =>
     path.nodes.slice(1, -1).flatMap((node, i) => (appTokens.has(node) ? [] : [heldBy(node, path.hops[i].edge)]))), timeoutMs)
 
   const exact = new Map()
+  const keep = path => {
+    path.ausdSteps = stepsOf(path, tokenIn, tokenOut).length - path.hops.length
+    exact.set(pathKey(path), path)
+  }
   const pair = `${inNode}>${outNode}`
   const earlier = recallSplit(graph, pair, amountIn)
   const firstFound = await search([amountIn, amountIn / 8n].filter(amount => amount > 0n), 'first', REFINE_ROUNDS,
@@ -941,6 +991,13 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   if (!wanted()) return null
   if (unread && !valueOnly) return incomplete(`${unread} pools without an answer`)
   firstFound.push(...earlier.map(({ path }) => path))
+  if (!quick && tripMs < WIDEN_TRIP_MS) {
+    const short = [...graph.edges.values()].filter(edge => edge.short && edge.priced && !edge.dead && (edge.span ?? 1) < MAX_TICK_SPAN)
+    const t0 = Date.now()
+    if (short.length) await pricePaths([{ hops: short.map(edge => ({ edge })) }])
+    debug(`${short.length} pools read further (${Date.now() - t0}ms)`)
+    if (!wanted()) return null
+  }
   // The last round may still have turned up pools nobody had read: ranked by their price alone, a
   // nearly empty one looks best until it is read, and on testnet each round can find more of them.
   // USDC → LINK ended with 95 paths that could not fill, the good ones of earlier rounds pushed
@@ -959,7 +1016,7 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
     await screenTransit(firstFound.filter(usable), TAX_PROBE_TIMEOUT_MS)
   }
   for (const path of firstFound) {
-    if (usable(path)) exact.set(pathKey(path), path)
+    if (usable(path)) keep(path)
   }
   if (!exact.size) {
     debug('no exactly priced path')
@@ -998,7 +1055,7 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
     await screenTransit(unseen, Math.max(0, marginEnd - Date.now()))
     const fresh = unseen.filter(usable)
     if (!fresh.length) break
-    for (const path of fresh) exact.set(pathKey(path), path)
+    for (const path of fresh) keep(path)
     const t0 = Date.now()
     const next = bestSplit([...exact.values()], amountIn)
     debug(`margin ${pass}: +${fresh.length} paths, out ${split.out} -> ${next?.out ?? 'none'} (split ${Date.now() - t0}ms)`)
@@ -1020,7 +1077,7 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   if (!chosen?.length) return null
   rememberSplit(pair, amountIn, chosen)
 
-  const routes = chosen.map(entry => toRoute(entry, amountIn, tokenOut))
+  const routes = chosen.map(entry => toRoute(entry, amountIn, tokenIn, tokenOut))
   const sumPercent = routes.reduce((sum, route) => sum + route.percent, 0)
   if (sumPercent !== 100) routes[0].percent += 100 - sumPercent
   if (amountIn !== paidIn) {

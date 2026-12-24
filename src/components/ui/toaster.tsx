@@ -44,7 +44,7 @@ export function notify(toast: Toast) {
   if (closed.has(toast.id)) return;
   const current = toasts.find((entry) => entry.id === toast.id);
   if (current?.status === toast.status && current.title === toast.title) return;
-  const merged = { ...toast, detail: current?.detail ?? toast.detail };
+  const merged = { ...toast, detail: toast.detail ?? current?.detail };
   publish(current ? toasts.map((entry) => (entry.id === toast.id ? merged : entry)) : [...toasts, merged]);
   if (toast.status !== "pending") {
     clearTimeout(timers.get(toast.id));

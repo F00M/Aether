@@ -222,6 +222,19 @@ export function AetherGlyph({ size }: GlyphProps) {
   );
 }
 
+/** The A of AETHER on the green of the app. */
+export function AusdGlyph({ size }: GlyphProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
+      <circle cx="16" cy="16" r="16" fill="#14805e" />
+      <g transform="translate(8.24 6.05) scale(0.6987)" fill="none">
+        <path d={AETHER_MARK.stroke} stroke="#fff" strokeWidth={AETHER_MARK.strokeWidth} strokeLinejoin="round" />
+        <path d={AETHER_MARK.foot} fill="#fff" />
+      </g>
+    </svg>
+  );
+}
+
 export const GLYPHS: Record<string, (props: GlyphProps) => React.ReactElement> = {
   ETH: EthGlyph,
   WETH: WethGlyph,
@@ -233,4 +246,5 @@ export const GLYPHS: Record<string, (props: GlyphProps) => React.ReactElement> =
   ZRO: ZroGlyph,
   PEPE: PepeGlyph,
   AETHER: AetherGlyph,
+  aUSD: AusdGlyph,
 };

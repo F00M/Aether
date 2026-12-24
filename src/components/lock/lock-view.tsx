@@ -4,11 +4,13 @@ import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useAccount } from "wagmi";
 
+import { DividendsSection } from "@/components/lock/dividends-section";
 import { LockForm } from "@/components/lock/lock-form";
-import { formatWhen, useLockTransaction } from "@/components/lock/lock-transaction";
+import { useLockTransaction } from "@/components/lock/lock-transaction";
 import { card, outlineButton } from "@/components/pools/pool-parts";
 import { TxNotice } from "@/components/pools/tx-state";
-import { formatAmount, formatFee } from "@/lib/format";
+import { Figure } from "@/components/ui/detail-row";
+import { formatAmount, formatFee, formatWhen } from "@/lib/format";
 import { lockPositionQuery, lockTermsQuery } from "@/lib/queries";
 import { AETHER, cancelUnlockCall, discountFor, feeAfter, withdrawCall, type LockPosition, type LockTerms } from "@/swap/aetherLock";
 import { formatUnits } from "viem";
@@ -56,11 +58,12 @@ export function LockView() {
 
   const held = position.data ?? null;
   return (
-    <div className="animate-rise grid grid-cols-1 items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,440px)] lg:grid-rows-[auto_1fr]">
-      <section className={`${card} min-w-0 p-4 sm:p-5 lg:col-start-2 lg:row-span-2 lg:row-start-1`}>
+    <div className="animate-rise grid grid-cols-1 items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,440px)] lg:grid-rows-[auto_auto_1fr]">
+      <section className={`${card} min-w-0 p-4 sm:p-5 lg:col-start-2 lg:row-span-3 lg:row-start-1`}>
         <LockForm key={address ?? "none"} terms={terms.data} lock={lock} position={held} now={now} />
       </section>
       <PositionSection terms={terms.data} lock={lock} position={held} failed={position.isError && !held} onRetry={() => position.refetch()} now={now} />
+      <DividendsSection key={`dividends-${address ?? "none"}`} />
       <TiersSection terms={terms.data} position={held} />
     </div>
   );
@@ -100,19 +103,12 @@ function PositionSection({
         </div>
       ) : (
         <dl className="mt-3 grid grid-cols-2 gap-4">
-          <div className="min-w-0">
-            <dt className="text-[13px] text-ink-2">Locked</dt>
-            <dd className="mt-0.5 truncate text-[22px] font-semibold tracking-[-0.02em] text-ink sm:text-[26px]">
-              {loading ? pulse : position ? formatLocked(position.locked) : "—"}
-            </dd>
-          </div>
-          <div className="min-w-0">
-            <dt className="text-[13px] text-ink-2">Swap fee</dt>
-            <dd className="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-[22px] font-semibold tracking-[-0.02em] text-ink sm:text-[26px]">
-              {loading ? pulse : formatFee(feeAfter(terms.feeBps, discount))}
-              {discount ? <span className="text-[13px] font-medium tracking-normal text-accent">{discount / 100}% off</span> : null}
-            </dd>
-          </div>
+          <Figure label="Locked">{loading ? pulse : position ? formatLocked(position.locked) : "—"}</Figure>
+          <Figure label="Swap fee">
+            {loading ? pulse : formatFee(feeAfter(terms.feeBps, discount))}
+            {discount ? " " : null}
+            {discount ? <span className="ml-1 text-[13px] font-medium tracking-normal text-accent">{discount / 100}% off</span> : null}
+          </Figure>
         </dl>
       )}
 
@@ -161,7 +157,7 @@ function TiersSection({ terms, position }: { terms: LockTerms; position: LockPos
   const rows = [{ minLocked: 0n, discountBps: 0 }, ...terms.tiers];
   const current = position ? discountFor(terms.tiers, position.locked) : null;
   return (
-    <section className={`${card} min-w-0 px-4 pb-3 pt-3.5 sm:px-5 lg:col-start-1 lg:row-start-2`}>
+    <section className={`${card} min-w-0 px-4 pb-3 pt-3.5 sm:px-5 lg:col-start-1 lg:row-start-3`}>
       <h2 className="text-[15px] font-semibold tracking-tight">Swap fee by amount locked</h2>
       <table className="mt-3 w-full text-[13px]">
         <thead className="text-left text-[12px] font-medium text-ink-2">

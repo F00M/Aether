@@ -4,6 +4,7 @@ import { erc20Abi, factoryAbi, poolAbi, quoterAbi, v2FactoryAbi, v2PairAbi, v4Qu
 import { ETH_ADDRESS, POOL_FACTORY, POOL_MANAGER, QUOTER_V2, V2_FACTORY, V4_QUOTER } from './quoteConfig'
 import { firstAnswer } from './firstAnswer'
 import { PUBLIC_FALLBACKS } from './rpcEndpoints'
+import { serverSource } from './serverSource'
 
 // Next.js inlines NEXT_PUBLIC_* at build time, so these must be written literally
 // (no dynamic property access) to be statically replaced.
@@ -19,7 +20,7 @@ const absoluteEndpoint = url => {
   const origin = globalThis.location?.origin
   return typeof origin === 'string' ? `${origin}${url}` : null
 }
-const configured = [
+const configured = serverSource()?.rpcUrls ?? [
   ...(envMany ? envMany.split(',').map(s => s.trim()).filter(Boolean) : []),
   ...(envOne ? [envOne] : []),
 ].map(absoluteEndpoint).filter(Boolean)
@@ -65,6 +66,11 @@ const BENCH_DEAD_MS = 30 * 60_000       // auth / capacity / inactive — won't 
 const DEAD_RE = /capacity|inactive|authenticated|whitelist|forbidden|suspended|disabled|unauthorized|api key/i
 const benchedUntil = new Map()          // url -> timestamp
 const strikes = new Map()               // url -> consecutive failures
+const struckAt = new Map()              // url -> when it was last struck
+// A path of this app: failing to reach it at all says the visitor is offline, not that the endpoint
+// behind it is down. Eight seconds without a connection had benched all of them, for up to half
+// an hour, and the Stats page then missed the one that serves its history.
+const isOwnPath = url => Boolean(globalThis.location?.origin) && url.startsWith(`${globalThis.location.origin}/`)
 
 // ── Endpoint latency ────────────────────────────────────────────────────────────────────────────
 // A heavy scan's waves wait for their SLOWEST shard, and endpoints can differ by 50x: measured in
@@ -203,7 +209,11 @@ function benchUrl(url, ms) {
   if ((benchedUntil.get(url) ?? 0) < until) benchedUntil.set(url, until)
   if (ms >= PERSIST_BENCH_MIN_MS) persistRpcHealth()
 }
-function strikeUrl(url, { dead = false } = {}) {
+// `sentAt` is when the failed request left. Requests side by side fail for one reason, so those that
+// were already out at the last strike don't add another.
+function strikeUrl(url, { dead = false, sentAt = Infinity } = {}) {
+  if (!dead && sentAt <= (struckAt.get(url) ?? 0)) return
+  struckAt.set(url, Date.now())
   const count = (strikes.get(url) ?? 0) + 1
   strikes.set(url, count)
   benchUrl(url, dead ? BENCH_DEAD_MS : Math.min(BENCH_RATE_MS * 2 ** (count - 1), BENCH_DEAD_MS))
@@ -283,7 +293,7 @@ function shardedTransport() {
       res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body, signal: ctrl.signal })
     } catch (error) {
       // Network / CORS failure / our own timeout — no answer at all from this endpoint.
-      strikeUrl(url)
+      if (ctrl.signal.aborted || !isOwnPath(url)) strikeUrl(url, { sentAt: startedAt })
       clearTimeout(to)
       recordRpcTraffic(url, batch)
       throw error
@@ -298,7 +308,7 @@ function shardedTransport() {
         // The app's own proxy counts every shard against one budget: the next shard would refuse too,
         // and asking all of them turned one refusal into dozens of requests. Nor is the endpoint at fault.
         if (res.status === 429 && text.includes('"rate_limited"')) throw Object.assign(new Error('HTTP 429'), { final: true })
-        if (res.status !== 400) strikeUrl(url, { dead: res.status === 401 || res.status === 403 || DEAD_RE.test(text) })
+        if (res.status !== 400) strikeUrl(url, { dead: res.status === 401 || res.status === 403 || DEAD_RE.test(text), sentAt: startedAt })
         throw new Error(`HTTP ${res.status}`)
       }
       const json = await res.json()
@@ -366,7 +376,7 @@ function shardedTransport() {
       // Treat a provider that 200s with mostly rate-limit errors as a failed shard → fail over.
       const limited = responses.filter(r => r?.error && RATE_RE.test(`${r.error.message ?? ''} ${r.error.code ?? ''}`)).length
       if (limited > batch.length / 2) {
-        strikeUrl(url)
+        strikeUrl(url, { sentAt: startedAt })
         throw new Error('shard rate-limited (200-with-errors)')
       }
       if (globalThis.__AETHER_DEBUG && (Date.now() - startedAt > 2000 || !primary)) {

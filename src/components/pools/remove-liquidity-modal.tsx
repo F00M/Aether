@@ -14,7 +14,8 @@ import { TokenIcon } from "@/components/ui/token-icon";
 import { gasToSend } from "@/lib/gas";
 import { refreshAfterLiquidity } from "@/lib/queries";
 import { buildCollectCall, buildRemoveCall, deadlineIn, isWeth, poolHasWeth, withTolerance, type Call, type Position } from "@/swap/liquidity";
-import { V2_SPENDER, buildV2RemoveCall, checkPairPermit, pairAmounts, pairPermitFor, pairPermitTypedData } from "@/swap/liquidityV2";
+import { V2_SPENDER, buildV2RemoveCall, pairAmounts, pairPermitFor, pairPermitTypedData } from "@/swap/liquidityV2";
+import { checkPermit } from "@/swap/permit";
 import { buildV4CollectCall, buildV4RemoveCall } from "@/swap/liquidityV4";
 import type { Token } from "@/swap/types";
 import { amountsForLiquidity, sqrtRatioAtTick } from "@/swap/v3Math";
@@ -73,11 +74,11 @@ export function RemoveLiquidityModal({ position, feesOnly = false, onClose }: { 
     const asked = await pairPermitFor(recipient, pool, liquidity, deadline);
     if (!asked) return { call: buildV2RemoveCall({ ...terms, pool, permit: null }), afterApproval: false };
     setTx({ kind: "working", label: "Sign the withdrawal permission in your wallet…" });
-    const signature = await signTypedDataAsync(pairPermitTypedData(pool, asked)).catch((error) => {
+    const signature = await signTypedDataAsync(pairPermitTypedData(asked)).catch((error) => {
       if (isUserRejection(error)) throw error;
       return null;
     });
-    const permit = signature ? await checkPairPermit(pool, asked, signature) : null;
+    const permit = signature ? await checkPermit(asked, signature) : null;
     if (!permit) await approve({ token: pool.id, symbol: "UNI-V2", spender: V2_SPENDER, amount: liquidity });
     return { call: buildV2RemoveCall({ ...terms, pool, permit }), afterApproval: !permit };
   };

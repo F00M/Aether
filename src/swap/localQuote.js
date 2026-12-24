@@ -18,6 +18,7 @@
 //           not fetch, so those results are flagged `approx` instead of hidden.
 
 
+import { USDC, isAusd, isAusdSwappable } from './aetherUsd'
 import { v4PoolId } from './poolReads'
 import { feedV4PoolsBetween, poolFeedSnapshot } from './poolFeed'
 import { client } from './quoteProviders'
@@ -128,7 +129,8 @@ export function v4PoolIdOf(pool) {
   return id
 }
 
-const asErc20 = token => (token.address === 'ETH' ? WETH : token.address)
+// aUSD is priced as the USDC it is minted from and redeemed for.
+const asErc20 = token => (token.address === 'ETH' ? WETH : isAusd(token) && isAusdSwappable() ? USDC.address : token.address)
 
 /**
  * Direct V2/V3 pools for a pair. One Multicall3 round trip for the factory
@@ -248,8 +250,8 @@ async function fetchStates(pools) {
  */
 function collectV4Pools(tokenIn, tokenOut) {
   const currencies = token => {
-    const address = token.address === 'ETH' ? ETH_ADDRESS : token.address.toLowerCase()
-    return address === ETH_ADDRESS || address === WETH.toLowerCase() ? [ETH_ADDRESS, WETH] : [address]
+    const address = asErc20(token).toLowerCase()
+    return address === WETH.toLowerCase() ? [ETH_ADDRESS, WETH] : [address]
   }
   const feed = poolFeedSnapshot()
   const listed = currencies(tokenIn).flatMap(a => currencies(tokenOut).flatMap(b => feedV4PoolsBetween(feed, a, b)))
