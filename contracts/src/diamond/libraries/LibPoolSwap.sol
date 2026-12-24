@@ -1,5 +1,6 @@
 pragma solidity ^0.8.24;
 
+import { LibAether } from "./LibAether.sol";
 import { IERC20V2, SafeTransferV2 } from "./LibAsset.sol";
 
 interface IUniswapV3PoolSwap {
@@ -72,6 +73,7 @@ library LibPoolSwap {
     error PoolDoesNotExist();
     error InsufficientLiquidity();
     error InvalidRoute();
+    error TokenNotAllowed(address token);
 
     function poolV3(address tokenA, address tokenB, uint24 fee) internal pure returns (address pool) {
         (address token0, address token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
@@ -161,6 +163,7 @@ library LibPoolSwap {
         if (amountIn > _loadUint(MAX_PAY_SLOT)) revert PoolSwapOverpay();
         V4Hop[] memory hops = abi.decode(path, (V4Hop[]));
         if (hops.length == 0 || hops[hops.length - 1].currencyOut != currencyOut) revert InvalidRoute();
+        _checkHopsAllowed(hops);
 
         address held = currencyIn;
         uint256 amount = _settleV4(currencyIn, amountIn);
@@ -175,6 +178,15 @@ library LibPoolSwap {
             amount = received;
         }
         IPoolManagerV4(POOL_MANAGER).take(held, address(this), amount);
+    }
+
+    function _checkHopsAllowed(V4Hop[] memory hops) private view {
+        LibAether.Storage storage s = LibAether.store();
+        if (!s.strictTokenList) return;
+        for (uint256 i = 0; i < hops.length; i++) {
+            address token = hops[i].currencyOut == address(0) ? s.weth : hops[i].currencyOut;
+            if (!s.allowedToken[token]) revert TokenNotAllowed(token);
+        }
     }
 
     function _settleV4(address currency, uint256 amount) private returns (uint256 paid) {

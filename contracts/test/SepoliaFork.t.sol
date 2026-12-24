@@ -1,8 +1,10 @@
 pragma solidity ^0.8.24;
 
 import { AetherSwapFacet } from "../src/diamond/facets/AetherSwapFacet.sol";
+import { ConfigFacet } from "../src/diamond/facets/ConfigFacet.sol";
 import { DexManagerFacet } from "../src/diamond/facets/DexManagerFacet.sol";
 import { FeeDiscountFacet } from "../src/diamond/facets/FeeDiscountFacet.sol";
+import { PoolCallbackFacet } from "../src/diamond/facets/PoolCallbackFacet.sol";
 import { IDiamondCut, IERC173 } from "../src/diamond/interfaces/IDiamond.sol";
 import { IERC20V2, IWETH9V2 } from "../src/diamond/libraries/LibAsset.sol";
 import { LibPoolSwap } from "../src/diamond/libraries/LibPoolSwap.sol";
@@ -41,12 +43,15 @@ contract SepoliaForkTest is SwapTest {
 
     function setUp() public {
         forkSepolia();
-        IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](2);
+        IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](3);
         cut[0] = IDiamondCut.FacetCut(
             address(new AetherSwapFacet()), IDiamondCut.FacetCutAction.Replace, swapSelectors()
         );
         cut[1] = IDiamondCut.FacetCut(
             address(new FeeDiscountFacet()), IDiamondCut.FacetCutAction.Replace, discountSelectors()
+        );
+        cut[2] = IDiamondCut.FacetCut(
+            address(new PoolCallbackFacet()), IDiamondCut.FacetCutAction.Replace, callbackSelectors()
         );
         vault = new AetherLock(address(AETHER));
         vm.startPrank(IERC173(DIAMOND).owner());
@@ -123,6 +128,29 @@ contract SepoliaForkTest is SwapTest {
         hops[1] = v4Hop(address(0), 100, 1);
         hops[2] = v4Hop(address(USDC), 100, 1);
         _swapAndCheck(legs(v4Leg(address(WETH), hops)), USDC, dust(address(LINK)));
+    }
+
+    function test_strictListCoversEveryV4Pool() public {
+        ConfigFacet config = ConfigFacet(DIAMOND);
+        address owner = IERC173(DIAMOND).owner();
+        vm.startPrank(owner);
+        config.setAllowedToken(address(WETH), true);
+        config.setAllowedToken(address(USDC), true);
+        config.setStrictTokenList(true);
+        vm.stopPrank();
+        LibPoolSwap.V4Hop[] memory hops = new LibPoolSwap.V4Hop[](3);
+        hops[0] = v4Hop(address(LINK), 3000, 60);
+        hops[1] = v4Hop(address(0), 100, 1);
+        hops[2] = v4Hop(address(USDC), 100, 1);
+        AetherSwapFacet.Leg[] memory route = legs(v4Leg(address(WETH), hops));
+
+        vm.expectRevert(abi.encodeWithSelector(AetherSwapFacet.TokenNotAllowed.selector, address(LINK)));
+        vm.prank(alice);
+        aether.execute(swap(address(WETH), address(USDC), AMOUNT, route, dust(), alice));
+
+        vm.prank(owner);
+        config.setAllowedToken(address(LINK), true);
+        _swapAndCheck(route, USDC, dust(address(LINK)));
     }
 
     function test_v2PoolBeforeV4Pools() public {

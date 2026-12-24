@@ -797,6 +797,43 @@ contract AetherSwapTest is SwapTest {
         );
     }
 
+    function test_strictListCoversEveryV4Pool() public {
+        bytes4[] memory selectors = new bytes4[](2);
+        selectors[0] = ConfigFacet.setStrictTokenList.selector;
+        selectors[1] = ConfigFacet.setAllowedToken.selector;
+        IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](1);
+        cut[0] = _add(address(new ConfigFacet()), selectors);
+        IDiamondCut(diamond).diamondCut(cut, address(0), "");
+        ConfigFacet config = ConfigFacet(diamond);
+        config.setAllowedToken(address(weth), true);
+        config.setAllowedToken(address(usd), true);
+
+        AetherSwapFacet.Leg memory leg = v4Leg(address(weth), _hop(address(mid)), _hop(address(usd)));
+        AetherSwapFacet.SwapParams memory throughMid = _swap(address(weth), address(usd), ONE, legs(leg), dust());
+        leg = v4Leg(address(usd), _hop(address(0)), _hop(address(mid)));
+        AetherSwapFacet.SwapParams memory throughEther = _swap(address(usd), address(mid), ONE, legs(leg), dust());
+        vm.prank(alice);
+        eq(_execute(throughMid), _net(ONE), "the list is off");
+
+        config.setStrictTokenList(true);
+        bytes memory refused = abi.encodeWithSelector(AetherSwapFacet.TokenNotAllowed.selector, address(mid));
+        vm.expectRevert(refused);
+        vm.prank(alice);
+        _execute(throughMid);
+
+        config.setAllowedToken(address(mid), true);
+        vm.prank(alice);
+        eq(_execute(throughMid), _net(ONE), "every token is on the list");
+        vm.prank(alice);
+        eq(_execute(throughEther), _net(ONE), "Ether counts as WETH");
+
+        config.setAllowedToken(address(weth), false);
+        vm.expectRevert(abi.encodeWithSelector(AetherSwapFacet.TokenNotAllowed.selector, address(weth)));
+        vm.prank(alice);
+        _execute(throughEther);
+        _assertEmpty();
+    }
+
     function test_v4MinimumIsChecked() public {
         AetherSwapFacet.Leg memory leg = v4Leg(address(weth), _hop(address(usd)));
         leg.minAmountOut = ONE + 1;
