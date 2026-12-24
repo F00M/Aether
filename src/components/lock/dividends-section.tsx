@@ -38,7 +38,7 @@ export function DividendsSection() {
   const { tx, busy, wrongNetwork, send } = useTransaction(refreshAfterDividends);
   const frame = `${card} min-w-0 px-4 pb-3 pt-3.5 sm:px-5 lg:col-start-1 lg:row-start-2`;
 
-  if (isPending) return <div className={`${card} skeleton h-[256px] lg:col-start-1 lg:row-start-2`} aria-label="Loading" />;
+  if (isPending) return <div className={`${card} skeleton h-[311px] lg:col-start-1 lg:row-start-2`} aria-label="Loading" />;
   if (data === null) return null;
   if (!data) {
     return (
@@ -103,7 +103,7 @@ export function DividendsSection() {
         </FactRow>
       </dl>
       <p className="border-t border-line pb-1 pt-2.5 text-[13px] leading-relaxed text-ink-2">
-        Half of every swap fee, paid in {AUSD.symbol} and shared by what was locked when the {PERIODS[period] ?? "period"} began.
+        Half of every swap fee, paid over a day in {AUSD.symbol} and shared by what is locked each {PERIODS[period] ?? "period"}.
       </p>
     </section>
   );

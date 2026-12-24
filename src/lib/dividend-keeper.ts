@@ -1,24 +1,27 @@
 /**
  * Pays the dividends' half of the swap fees to those who lock AETHER. Fees arrive in whatever token a
  * swap paid out, and the contract that holds them (contracts/src/fees/AetherCirrus.sol) pays in aUSD:
- * USDC and aUSD go straight in, the rest is swapped first, on the route the app itself would quote.
+ * USDC and aUSD need no swap, the rest is swapped first, on the route the app itself would quote. What
+ * comes in is paid out evenly over a day, a little with every payment.
  *
- * The key used here pays for gas and picks the route. The contract lets it do nothing else: what is
- * swapped can only come back as aUSD and go to the dividends.
+ * The key used here pays for gas and picks the route. What is swapped can only come back as aUSD, go to
+ * the dividends, and not for much less than the last sale brought.
  *
  * Server-only.
  */
 import "./server-engine";
 
-import { BaseError, ContractFunctionRevertedError, encodeFunctionData, keccak256, parseAbi, type Abi, type Hex } from "viem";
+import { BaseError, ContractFunctionRevertedError, encodeFunctionData, formatUnits, keccak256, parseAbi, type Abi, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 
 import { AUSD, TOKENS } from "../config/tokens";
 import { AETHER_AGGREGATOR_ABI, TX_GAS_CAP, buildAetherParams, quoteCanUseAether } from "../swap/aetherBuilder";
-import { FEE_SHARE_ADDRESS } from "../swap/aetherDividends";
+import { loadFeeShare } from "../swap/aetherDividends";
+import { loadPools } from "../swap/liquidity";
 import { notDeployed } from "../swap/notDeployed";
 import { findRoutes } from "../swap/pathRouter";
+import { usdcPriceOf, usdcPrices, type UsdcPrices } from "../swap/poolPrices";
 import { USDC_ADDRESS } from "../swap/quoteConfig";
 import { client } from "../swap/quoteProviders";
 import type { Token } from "../swap/types";
@@ -28,19 +31,20 @@ const FEES_ABI = [
   ...parseAbi([
     "function operator() view returns (address)",
     "function waiting(address token) view returns (uint256 forDividends, uint256 forTreasury)",
+    "function payments() view returns (uint256 due, uint256 left, uint256 endsAt)",
     "function pay() returns (uint256)",
     "error InvalidSwap()",
     "error NotOperator()",
     "error NothingToPay()",
     "error NothingLocked()",
+    "error PriceTooLow()",
   ]),
   // A sale is described the way a swap is.
   ...AETHER_AGGREGATOR_ABI.flatMap((entry) => (entry.type === "function" && entry.name === "execute" ? [{ ...entry, name: "convert", stateMutability: "nonpayable" }] : [])),
   ...AETHER_AGGREGATOR_ABI.filter((entry) => entry.type === "error"),
 ] as Abi;
-const fees = { address: FEE_SHARE_ADDRESS, abi: FEES_ABI } as const;
 
-// Every payment is one more for a claim to go through, so less than this waits for the next fees.
+// Every payment is one more for a claim to go through, so less than this waits for the next one.
 const LEAST_AUSD = 1_000_000n;
 // A sale that would move the price more than this is tried again with a part of the amount. The rest
 // goes with the next fees in that token.
@@ -52,6 +56,7 @@ const LEAST_BPS = 9_850n;
 const DEADLINE_S = 600n;
 // A run has to end inside the route's maxDuration: no new sale after this, then a wait for receipts.
 const SELL_UNTIL_MS = 30_000;
+const ROUTE_RETRY_MS = 1_000;
 const RECEIPTS_UNTIL_MS = 52_000;
 const RECEIPT_POLL_MS = 2_000;
 
@@ -62,7 +67,10 @@ type Fees = { token: Token; forDividends: bigint; isNew: boolean };
 type Keeper = {
   run: KeeperRun;
   account: Hex;
+  fees: { address: Hex; abi: Abi };
   waiting: Fees[];
+  /** What the contract is paying out over the day: ready to be paid now, and after that. */
+  payments: { due: bigint; left: bigint };
   /** Whether there is time for another sale. */
   hasTime: () => boolean;
   /** Sends a call that has just been simulated. False when no more can be sent after it. */
@@ -86,14 +94,21 @@ async function asKeeper(key: Hex, tokens: Token[], work: (keeper: Keeper) => Pro
   const signer = privateKeyToAccount(key);
   const run: KeeperRun = { status: "done", sent: [], skipped: {} };
 
-  const [named, ...answers] = await client.multicall({
-    contracts: [{ ...fees, functionName: "operator", args: [] as string[] }, ...tokens.map((token) => ({ ...fees, functionName: "waiting", args: [token.address] }))],
+  const fees = { address: await loadFeeShare(), abi: FEES_ABI };
+  const [named, paying, ...answers] = await client.multicall({
+    contracts: [
+      { ...fees, functionName: "operator", args: [] as string[] },
+      { ...fees, functionName: "payments", args: [] },
+      ...tokens.map((token) => ({ ...fees, functionName: "waiting", args: [token.address] })),
+    ],
   });
   if (named.status !== "success") {
     if (notDeployed(named.error)) return { ...run, status: "not deployed" };
     throw named.error;
   }
   const operator = named.result as string;
+  // The first version of the contract pays all it has at once.
+  const [due, left] = paying.status === "success" ? (paying.result as [bigint, bigint]) : [0n, 0n];
   const waiting = answers.flatMap((answer, index): Fees[] => {
     if (answer.status !== "success") return [];
     const [forDividends, forTreasury] = answer.result as [bigint, bigint];
@@ -144,15 +159,16 @@ async function asKeeper(key: Hex, tokens: Token[], work: (keeper: Keeper) => Pro
     }
   }
 
-  await work({ run, account: signer.address, waiting, send, landed, hasTime: () => Date.now() - startedAt < SELL_UNTIL_MS });
+  await work({ run, account: signer.address, fees, waiting, payments: { due, left }, send, landed, hasTime: () => Date.now() - startedAt < SELL_UNTIL_MS });
   await landed();
   return run;
 }
 
-/** Pays in the fees that came in USDC and aUSD. */
+/** Pays in what is due by now, and has the fees that came in USDC and aUSD join what is paid after it. */
 export const payDividends = (key: Hex): Promise<KeeperRun> =>
-  asKeeper(key, (TOKENS as Token[]).filter(isDollar), async ({ run, account, waiting, send }) => {
-    if (waiting.reduce((sum, { forDividends }) => sum + forDividends, 0n) < LEAST_AUSD) return;
+  asKeeper(key, (TOKENS as Token[]).filter(isDollar), async ({ run, account, fees, waiting, payments: { due, left }, send }) => {
+    const fresh = waiting.reduce((sum, { forDividends }) => sum + forDividends, 0n) - due - left;
+    if (due < LEAST_AUSD && fresh < LEAST_AUSD) return;
     try {
       await client.simulateContract({ ...fees, account, functionName: "pay" });
       await send("USDC and aUSD", "pay", []);
@@ -166,14 +182,27 @@ export const payDividends = (key: Hex): Promise<KeeperRun> =>
  * every pool: some 7 seconds of CPU for the first and one to four for each after it.
  */
 export const sellFees = (key: Hex): Promise<KeeperRun> =>
-  asKeeper(key, (TOKENS as Token[]).filter((token) => token.address !== "ETH" && !isDollar(token)), async ({ run, account, waiting, hasTime, send, landed }) => {
+  asKeeper(key, (TOKENS as Token[]).filter((token) => token.address !== "ETH" && !isDollar(token)), async ({ run, account, fees, waiting, hasTime, send, landed }) => {
+    /**
+     * The app's own quote. It is null while the pools are not all read, which a run that starts cold can
+     * take longer over than the quote waits: asked again then, for as long as a sale may start.
+     */
+    async function routesFor(token: Token, amount: bigint) {
+      for (;;) {
+        const quote = await findRoutes(token, AUSD, amount.toString());
+        if (quote || !hasTime()) return quote;
+        await new Promise((resolve) => setTimeout(resolve, ROUTE_RETRY_MS));
+      }
+    }
+
     /** One sale of a token, as much of it at once as the price allows. */
     async function sell(token: Token, available: bigint): Promise<boolean> {
       for (const part of PARTS) {
         const amount = available / part;
-        const quote = amount > 0n ? await findRoutes(token, AUSD, amount.toString()) : null;
+        if (amount === 0n) break;
+        const quote = await routesFor(token, amount);
         if (!quote || !quoteCanUseAether(quote)) {
-          run.skipped[token.symbol] = "no route";
+          run.skipped[token.symbol] = quote ? "no route" : "pools not read in time";
           return true;
         }
         if (quote.totalAmountOut < LEAST_AUSD) {
@@ -198,12 +227,25 @@ export const sellFees = (key: Hex): Promise<KeeperRun> =>
     }
 
     // Without new fees there is nothing in a token but what an earlier sale left for the price's sake.
-    const toSell = waiting.filter(({ forDividends, isNew }) => isNew && forDividends > 0n);
-    // A run has time for a few sales. Starting anywhere in the list, none is always the one left out.
-    const first = Math.floor(Math.random() * toSell.length);
+    const fresh = waiting.filter(({ forDividends, isNew }) => isNew && forDividends > 0n);
+    if (!fresh.length) return;
+    // A run has time for one or two sales, so the most valuable go first. What is left out is worth the
+    // least, and moves up as more comes in. Without prices they go in the order of the list.
+    const prices = await loadPools().then(usdcPrices, (): UsdcPrices => new Map());
+    const toSell = fresh
+      .map(({ token, forDividends }) => {
+        const price = usdcPriceOf(prices, token);
+        return { token, forDividends, worth: price === undefined ? null : Number(formatUnits(forDividends, token.decimals)) * price };
+      })
+      .sort((a, b) => (b.worth ?? 0) - (a.worth ?? 0));
     let going = true;
-    for (const { token, forDividends } of [...toSell.slice(first), ...toSell.slice(0, first)]) {
+    for (const { token, forDividends, worth } of toSell) {
       if (!going) break;
+      // Working out a route only to learn this takes the time of a sale.
+      if (worth !== null && worth < Number(formatUnits(LEAST_AUSD, AUSD.decimals))) {
+        run.skipped[token.symbol] = "too little yet";
+        continue;
+      }
       if (!hasTime()) {
         run.skipped[token.symbol] = "no time left";
         continue;

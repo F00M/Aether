@@ -178,17 +178,17 @@ contract AetherNimbusTest is SwapTest {
         vm.stopPrank();
     }
 
-    function test_fiveHundredRoundsFitInOneClaim() public {
+    function test_nineHundredRoundsFitInOneClaim() public {
         uint256 time = START;
-        for (uint256 i; i < 500; i++) {
+        for (uint256 i; i < 900; i++) {
             _lock(alice, 1 ether);
             time += PERIOD;
             vm.warp(time);
             _fund(ONE);
         }
         uint256 gas = gasleft();
-        eq(_claim(alice), 500 * ONE, "all of them");
-        require(gas - gasleft() < 12_000_000, "too much for one transaction");
+        eq(_claim(alice), 900 * ONE, "all of them");
+        require((gas - gasleft()) * 5 / 4 + 300_000 < 16_777_216, "too much for one transaction");
     }
 
     function test_nobodyLocked() public {

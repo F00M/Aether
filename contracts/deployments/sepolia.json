@@ -14,7 +14,7 @@
     "ConfigFacet": "0x34D7b8770D045FE902cAF3512956b19cd890c4e0",
     "WithdrawFacet": "0xcBC64357F5A210A7be1b743BB568D64D191b2Ea8",
     "AetherSwapFacet": "0x375282fC5873e5715BE51BCB5312fe7acD504AAd",
-    "PoolCallbackFacet": "0x79BcD56c4c2bEFa3b517C0440DA6D9FFF7Bd9f7a",
+    "PoolCallbackFacet": "0x381022846bf10B36534c696033aE3b69c4B8a3EB",
     "FeeDiscountFacet": "0x0da03bCDd70605aEffC189FE3f39C592199Fb484"
   },
   "init": "0xA7aDDe747153876B35FdfB8E195ea37805E5D1c2",
@@ -124,6 +124,14 @@
       ],
       "to": "0x375282fC5873e5715BE51BCB5312fe7acD504AAd",
       "at": "2026-12-24T02:00:51.314Z"
+    },
+    {
+      "facet": "PoolCallbackFacet",
+      "from": [
+        "0x79BcD56c4c2bEFa3b517C0440DA6D9FFF7Bd9f7a"
+      ],
+      "to": "0x381022846bf10B36534c696033aE3b69c4B8a3EB",
+      "at": "2026-12-24T09:12:15.243Z"
     }
   ],
   "lock": "0x35ca009e59C673bCfBD7F36d7Ae899e7D4d5FeD0",
@@ -131,6 +139,6 @@
     "AetherUSD": "0x32b7C60Bf4E933eAbb8A92DE745cfE02b98E3d5F",
     "AetherCumulus": "0xf5e585aE12c658E5DdbE5eB796Ad0A19799be009",
     "AetherNimbus": "0xB6ED97fdd003E02D0Fc4Ef581bbdF21C3cF69804",
-    "AetherCirrus": "0xEA11A370FCFBb30ddf93641f25077d58E55D7FBA"
+    "AetherCirrus": "0xFc7c9031b1a759E066959579d0e0bBaD2C9CD640"
   }
 }

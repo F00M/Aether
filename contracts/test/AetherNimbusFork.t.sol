@@ -9,6 +9,12 @@ import { AetherLock } from "../src/lock/AetherLock.sol";
 import { AetherUSD } from "../src/usd/AetherUSD.sol";
 import { SwapTest } from "./utils/SwapTest.sol";
 
+interface ICircle {
+    function masterMinter() external view returns (address);
+    function configureMinter(address minter, uint256 allowance) external returns (bool);
+    function mint(address to, uint256 amount) external returns (bool);
+}
+
 contract AetherNimbusForkTest is SwapTest {
     address private constant DIAMOND = 0xD21D6bCF47e8b7a0611C0d1d2f718c94B0aC3334;
     AetherSwapFacet private constant DEX = AetherSwapFacet(DIAMOND);
@@ -81,6 +87,9 @@ contract AetherNimbusForkTest is SwapTest {
     }
 
     function _fundFromUsdc(uint256 amount) private returns (uint256) {
+        vm.prank(ICircle(address(USDC)).masterMinter());
+        ICircle(address(USDC)).configureMinter(address(this), amount);
+        ICircle(address(USDC)).mint(TREASURY, amount);
         vm.startPrank(TREASURY);
         USDC.approve(address(AUSD), amount);
         AUSD.mint(TREASURY, amount);

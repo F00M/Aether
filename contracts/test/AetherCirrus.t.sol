@@ -52,10 +52,35 @@ contract RefusingToken is MockToken(0) {
     }
 }
 
+interface IPoolCaller {
+    function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata data) external;
+}
+
+contract PricedPool {
+    MockToken private tokenIn;
+    MockToken private tokenOut;
+    uint256 private bps;
+
+    function setUp(address tokenIn_, address tokenOut_, uint256 bps_) external {
+        (tokenIn, tokenOut, bps) = (MockToken(tokenIn_), MockToken(tokenOut_), bps_);
+    }
+
+    function swap(address to, bool zeroForOne, int256 amount, uint160, bytes calldata data)
+        external
+        returns (int256 amount0, int256 amount1)
+    {
+        int256 out = amount * int256(bps) / 10_000;
+        tokenOut.transfer(to, uint256(out));
+        (amount0, amount1) = zeroForOne ? (amount, -out) : (-out, amount);
+        IPoolCaller(msg.sender).uniswapV3SwapCallback(amount0, amount1, data);
+    }
+}
+
 contract AetherCirrusTest is SwapTest {
     uint256 private constant ONE = 1e6;
     uint256 private constant FEE_BPS = 30;
     uint256 private constant PERIOD = 1 hours;
+    uint256 private constant SPREAD = 1 days;
     uint256 private constant ALL = type(uint256).max;
     MockUsdc private constant USDC = MockUsdc(LibAetherUsd.USDC);
     AetherUSD private constant AUSD = AetherUSD(LibAetherUsd.AUSD);
@@ -103,7 +128,7 @@ contract AetherCirrusTest is SwapTest {
 
         lock = new AetherLock(address(aether));
         dividends = new AetherNimbus(address(AUSD), address(lock), PERIOD);
-        cirrus = new AetherCirrus(diamond, address(dividends), address(weth), treasury, 5_000);
+        cirrus = new AetherCirrus(diamond, address(dividends), address(weth), treasury, 5_000, SPREAD);
         cirrus.setOperator(keeper);
         ConfigFacet(diamond).setFee(address(cirrus), uint16(FEE_BPS));
 
@@ -122,31 +147,162 @@ contract AetherCirrusTest is SwapTest {
         vm.warp(block.timestamp + PERIOD);
     }
 
-    function test_usdcAndAusdGoStraightIn() public {
+    function test_usdcAndAusdNeedNoSwap() public {
         USDC.transfer(address(cirrus), 100 * ONE);
         AUSD.transfer(address(cirrus), 40 * ONE);
         uint256 supply = AUSD.totalSupply();
 
         vm.prank(mallory);
-        eq(cirrus.pay(), 70 * ONE, "half of both");
-
+        eq(cirrus.pay(), 0, "nothing on arrival");
         eq(USDC.balanceOf(treasury), 50 * ONE, "treasury's USDC");
         eq(AUSD.balanceOf(treasury), 20 * ONE, "treasury's aUSD");
-        eq(AUSD.balanceOf(address(dividends)), 70 * ONE, "dividends");
         eq(AUSD.totalSupply(), supply + 50 * ONE, "minted from the USDC");
         eq(USDC.balanceOf(address(AUSD)), AUSD.totalSupply(), "backed");
-        eq(USDC.balanceOf(mallory) + AUSD.balanceOf(mallory), 0, "nothing for the caller");
         _empty(address(USDC));
+        _waits(address(AUSD), 70 * ONE, 0);
+        eq(dividends.roundCount(), 0, "no payment yet");
+
+        vm.prank(mallory);
+        eq(_rest(), 70 * ONE, "half of both, a day later");
+        eq(AUSD.balanceOf(address(dividends)), 70 * ONE, "dividends");
+        eq(USDC.balanceOf(mallory) + AUSD.balanceOf(mallory), 0, "nothing for the caller");
         _empty(address(AUSD));
         eq(dividends.claimable(alice, ALL), 70 * ONE, "claimable at once");
         vm.expectRevert(AetherCirrus.NothingToPay.selector);
         cirrus.pay();
     }
 
+    function test_paidEvenlyOverTheDay() public {
+        weth.mint(address(cirrus), 480 * ONE);
+        _convert(address(weth), 240 * ONE);
+        _streams(0, 240 * ONE, SPREAD);
+        vm.expectRevert(AetherCirrus.NothingToPay.selector);
+        cirrus.pay();
+        for (uint256 i = 1; i <= 24; i++) {
+            vm.warp(block.timestamp + 1 hours);
+            _streams(10 * ONE, (240 - 10 * i) * ONE, SPREAD - i * 1 hours);
+            eq(cirrus.pay(), 10 * ONE, "an hour's part");
+            _waits(address(AUSD), (240 - 10 * i) * ONE, 0);
+        }
+        eq(dividends.roundCount(), 24, "one payment an hour");
+        _empty(address(AUSD));
+        vm.warp(block.timestamp + 1 hours);
+        vm.expectRevert(AetherCirrus.NothingToPay.selector);
+        cirrus.pay();
+    }
+
+    function test_newFeesJoinWhatIsLeft() public {
+        weth.mint(address(cirrus), 1_000 * ONE);
+        _convert(address(weth), 240 * ONE);
+        vm.warp(block.timestamp + 12 hours);
+        _convert(address(weth), 120 * ONE);
+        _streams(120 * ONE, 240 * ONE, 18 hours);
+        AUSD.transfer(address(cirrus), 2);
+        eq(cirrus.pay(), 120 * ONE, "what the first half day released");
+        _streams(0, 240 * ONE + 1, 18 hours);
+        vm.warp(block.timestamp + 9 hours);
+        eq(cirrus.pay(), 120 * ONE, "half of the rest in half of the time");
+        vm.warp(block.timestamp + 10 days);
+        _streams(120 * ONE + 1, 0, 0);
+        eq(cirrus.pay(), 120 * ONE + 1, "all of it in the end");
+
+        _convert(address(weth), 24 * ONE);
+        _streams(0, 24 * ONE, SPREAD);
+        vm.warp(block.timestamp + 2 hours);
+        eq(cirrus.pay(), 2 * ONE, "the time without fees does not count");
+    }
+
+    function test_lockedForOneSecond() public {
+        aether.mint(mallory, 100 ether);
+        vm.warp(block.timestamp - block.timestamp % PERIOD + PERIOD - 1);
+        weth.mint(address(cirrus), 480 * ONE);
+        _convert(address(weth), 240 * ONE);
+        vm.startPrank(mallory);
+        aether.approve(address(lock), ALL);
+        lock.lock(100 ether);
+        vm.warp(block.timestamp + 1);
+        lock.requestUnlock(100 ether);
+        vm.stopPrank();
+        for (uint256 i; i < 25; i++) {
+            vm.warp(block.timestamp + 59 minutes);
+            cirrus.pay();
+            vm.warp(block.timestamp + 1 minutes);
+        }
+        uint256 his = dividends.claimable(mallory, ALL);
+        require(his > 0 && his <= 5 * ONE, "half of one hour at most");
+        eq(dividends.claimable(alice, ALL) + his, 240 * ONE - 1, "the rest for who stayed");
+    }
+
+    function test_priceMayOnlyFallWithTime() public {
+        weth.mint(address(cirrus), 200_000 * ONE);
+        eq(cirrus.leastFor(address(weth), 100 * ONE), 0, "nothing sold yet");
+        eq(cirrus.leastFor(address(weth), 0), 0, "nothing asked");
+        _priced(address(weth), 10_000 * ONE, 10_000);
+        eq(cirrus.leastFor(address(weth), 100 * ONE), 89_910_089, "a tenth below, and this sale counts too");
+        _refusedAt(8_991, address(weth));
+        _priced(address(weth), 8_992);
+        _refusedAt(8_981, address(weth));
+
+        vm.warp(block.timestamp + 12 hours);
+        _refusedAt(7_450, address(weth));
+        _priced(address(weth), 7_500);
+        eq(cirrus.leastFor(address(aether), 100 * ONE), 0, "each token has its own");
+
+        vm.warp(block.timestamp + 36 hours);
+        _refusedAt(4_400, address(weth));
+        _priced(address(weth), 4_500);
+
+        vm.warp(block.timestamp + 3 days - 1 minutes);
+        require(cirrus.leastFor(address(weth), 1_000 * ONE) > 0, "until the last minute");
+        vm.warp(block.timestamp + 1 minutes);
+        eq(cirrus.leastFor(address(weth), 1_000 * ONE), 0, "forgotten");
+        _priced(address(weth), 100);
+        _refusedAt(80, address(weth));
+    }
+
+    function test_aSmallSaleSaysLittleAboutALargeOne() public {
+        weth.mint(address(cirrus), 100_000 * ONE);
+        _priced(address(weth), ONE / 10, 100_000);
+        eq(cirrus.leastFor(address(weth), ONE / 10), 818_181, "as much again is held to it");
+        _priced(address(weth), 1_000 * ONE, 10_000);
+        _priced(address(weth), ONE / 10, 100_000);
+        _refusedFor(1_000 * ONE, 8_100, address(weth));
+        _priced(address(weth), 1_000 * ONE, 8_300);
+        _refusedFor(100 * ONE, 8_000, address(weth));
+    }
+
+    function test_sellingLowerAgainAndAgain() public {
+        weth.mint(address(cirrus), 100_000 * ONE);
+        _priced(address(weth), 1_000 * ONE, 10_000);
+        uint256 brought;
+        for (uint256 i; i < 10; i++) {
+            uint256 bps = cirrus.leastFor(address(weth), 100 * ONE) * 10_000 / (100 * ONE) + 1;
+            brought += _priced(address(weth), 100 * ONE, bps);
+        }
+        require(brought > 850 * ONE, "as much as was sold before, for a seventh less at worst");
+    }
+
+    function test_aRefusedPriceLeavesEverythingAsItWas() public {
+        weth.mint(address(cirrus), 200 * ONE);
+        _priced(address(weth), 10_000);
+        (uint256 due, uint256 left, uint256 endsAt) = cirrus.payments();
+        uint256 owned = weth.balanceOf(address(cirrus));
+        uint256 paid = weth.balanceOf(treasury);
+        weth.mint(address(cirrus), 300 * ONE);
+        _refusedAt(5_000, address(weth));
+        eq(weth.balanceOf(address(cirrus)), owned + 300 * ONE, "the fees");
+        eq(weth.balanceOf(treasury), paid, "the treasury");
+        eq(weth.allowance(address(cirrus), diamond), 0, "the approval");
+        (uint256 due2, uint256 left2, uint256 endsAt2) = cirrus.payments();
+        require(due == due2 && left == left2 && endsAt == endsAt2, "the payments");
+    }
+
     function test_anotherTokenIsSwapped() public {
         weth.mint(address(cirrus), 200 * ONE);
         eq(_convert(address(weth), 100 * ONE), 100 * ONE, "the swap fee comes back to it");
         eq(weth.balanceOf(treasury), 100 * ONE, "treasury's half, as it came");
+        _waits(address(AUSD), 100 * ONE, 0);
+        eq(_rest(), 100 * ONE, "paid");
         eq(AUSD.balanceOf(address(dividends)), 100 * ONE, "dividends");
         eq(weth.allowance(address(cirrus), diamond), 0, "approval");
         _empty(address(weth));
@@ -158,8 +314,11 @@ contract AetherCirrusTest is SwapTest {
         weth.mint(address(cirrus), 200 * ONE);
         AUSD.transfer(address(cirrus), 40 * ONE);
         eq(_convert(address(weth), 100 * ONE), 100 * ONE, "only what the swap brought");
-        _waits(address(AUSD), 20 * ONE, 20 * ONE);
-        eq(cirrus.pay(), 20 * ONE, "shared like any fee");
+        _waits(address(AUSD), 120 * ONE, 20 * ONE);
+        _streams(0, 100 * ONE, SPREAD);
+        eq(cirrus.pay(), 0, "shared like any fee");
+        eq(AUSD.balanceOf(treasury), 20 * ONE, "treasury");
+        eq(_rest(), 120 * ONE, "both");
         eq(AUSD.balanceOf(address(dividends)), 120 * ONE, "dividends");
     }
 
@@ -173,6 +332,7 @@ contract AetherCirrusTest is SwapTest {
         _waits(address(weth), 75 * ONE, 5 * ONE);
         _convert(address(weth), 75 * ONE);
         eq(weth.balanceOf(treasury), 105 * ONE, "only half of what is new");
+        _rest();
         eq(AUSD.balanceOf(address(dividends)), 105 * ONE, "the other half of all of it");
         _empty(address(weth));
     }
@@ -190,7 +350,12 @@ contract AetherCirrusTest is SwapTest {
         cirrus.share(address(USDC));
         AUSD.transfer(address(cirrus), 10 * ONE);
         cirrus.share(address(AUSD));
-        eq(cirrus.pay(), 10 * ONE, "what was set aside");
+        cirrus.share(address(AUSD));
+        _streams(0, 5 * ONE, SPREAD);
+        eq(cirrus.pay(), 0, "what was set aside");
+        _streams(0, 10 * ONE, SPREAD);
+        eq(_rest(), 10 * ONE, "all of it");
+        eq(AUSD.balanceOf(treasury), 5 * ONE, "treasury's aUSD");
         eq(USDC.balanceOf(treasury), 5 * ONE, "treasury");
         _empty(address(USDC));
         _empty(address(AUSD));
@@ -199,7 +364,8 @@ contract AetherCirrusTest is SwapTest {
         AUSD.transfer(address(cirrus), 10 * ONE);
         _waits(address(USDC), 5 * ONE, 5 * ONE);
         _waits(address(AUSD), 5 * ONE, 5 * ONE);
-        eq(cirrus.pay(), 10 * ONE, "the next fees by halves again");
+        cirrus.pay();
+        eq(_rest(), 10 * ONE, "the next fees by halves again");
         cirrus.share(address(aether));
         _waits(address(aether), 0, 0);
     }
@@ -221,6 +387,7 @@ contract AetherCirrusTest is SwapTest {
 
         cirrus.pay();
         _convert(address(weth), 3 * ONE);
+        eq(_rest(), 45 * ONE / 10, "all of it a day later");
         eq(address(cirrus).balance, 0, "Ether wrapped");
         eq(weth.balanceOf(treasury), 3 * ONE, "treasury's WETH");
         eq(AUSD.balanceOf(treasury), 15 * ONE / 10, "treasury's aUSD");
@@ -308,12 +475,16 @@ contract AetherCirrusTest is SwapTest {
         AetherLock emptyLock = new AetherLock(address(aether));
         AetherNimbus emptyDividends = new AetherNimbus(address(AUSD), address(emptyLock), PERIOD);
         AetherCirrus waitingCirrus =
-            new AetherCirrus(diamond, address(emptyDividends), address(weth), treasury, 5_000);
+            new AetherCirrus(diamond, address(emptyDividends), address(weth), treasury, 5_000, SPREAD);
         USDC.transfer(address(waitingCirrus), 100 * ONE);
+        eq(waitingCirrus.pay(), 0, "set aside");
+        vm.warp(block.timestamp + SPREAD);
+        USDC.transfer(address(waitingCirrus), 10 * ONE);
         vm.expectRevert(AetherNimbus.NothingLocked.selector);
         waitingCirrus.pay();
-        eq(USDC.balanceOf(address(waitingCirrus)), 100 * ONE, "all still there");
-        eq(USDC.balanceOf(treasury), 0, "nothing shared");
+        eq(AUSD.balanceOf(address(waitingCirrus)), 50 * ONE, "all still there");
+        eq(USDC.balanceOf(address(waitingCirrus)), 10 * ONE, "the new fees too");
+        eq(USDC.balanceOf(treasury), 50 * ONE, "nothing more shared");
     }
 
     function test_noWayBackIn() public {
@@ -333,7 +504,8 @@ contract AetherCirrusTest is SwapTest {
             require(bytes4(token.answer()) == AetherCirrus.Reentered.selector, "other reason");
             eq(token.balanceOf(treasury), 50 * ONE, "shared once");
         }
-        eq(cirrus.pay(), 50 * ONE, "open again");
+        cirrus.pay();
+        eq(_rest(), 50 * ONE, "open again");
     }
 
     function test_tokensThatAreDifferent() public {
@@ -347,6 +519,7 @@ contract AetherCirrusTest is SwapTest {
         cirrus.convert(params);
         eq(stubborn.allowance(address(cirrus), diamond), 0, "approval");
         _convert(address(stubborn), 60 * ONE);
+        _rest();
         eq(AUSD.balanceOf(address(dividends)), 100 * ONE, "both");
 
         stubborn.mint(address(cirrus), 100 * ONE);
@@ -371,19 +544,26 @@ contract AetherCirrusTest is SwapTest {
     function test_whatItIsBuiltWith() public {
         address nimbus = address(dividends);
         address w = address(weth);
-        _notBuilt(alice, nimbus, w, treasury, 5_000, AetherCirrus.InvalidAddress.selector);
-        _notBuilt(diamond, alice, w, treasury, 5_000, AetherCirrus.InvalidAddress.selector);
-        _notBuilt(diamond, nimbus, alice, treasury, 5_000, AetherCirrus.InvalidAddress.selector);
-        _notBuilt(diamond, nimbus, w, address(0), 5_000, AetherCirrus.InvalidAddress.selector);
-        _notBuilt(diamond, nimbus, w, treasury, 0, AetherCirrus.InvalidShare.selector);
-        _notBuilt(diamond, nimbus, w, treasury, 10_001, AetherCirrus.InvalidShare.selector);
+        _notBuilt(alice, nimbus, w, treasury, 5_000, SPREAD, AetherCirrus.InvalidAddress.selector);
+        _notBuilt(diamond, alice, w, treasury, 5_000, SPREAD, AetherCirrus.InvalidAddress.selector);
+        _notBuilt(diamond, nimbus, alice, treasury, 5_000, SPREAD, AetherCirrus.InvalidAddress.selector);
+        _notBuilt(diamond, nimbus, w, address(0), 5_000, SPREAD, AetherCirrus.InvalidAddress.selector);
+        _notBuilt(diamond, nimbus, w, treasury, 0, SPREAD, AetherCirrus.InvalidShare.selector);
+        _notBuilt(diamond, nimbus, w, treasury, 10_001, SPREAD, AetherCirrus.InvalidShare.selector);
+        _notBuilt(diamond, nimbus, w, treasury, 5_000, 0, AetherCirrus.InvalidSpread.selector);
+        _notBuilt(diamond, nimbus, w, treasury, 5_000, 365 days + 1, AetherCirrus.InvalidSpread.selector);
         require(cirrus.aether() == diamond && address(cirrus.dividends()) == nimbus, "contracts");
         require(address(cirrus.ausd()) == address(AUSD) && address(cirrus.usdc()) == address(USDC), "tokens");
         require(address(cirrus.weth()) == w && cirrus.treasury() == treasury, "weth and treasury");
         eq(cirrus.dividendBps(), 5_000, "half");
+        eq(cirrus.spread(), SPREAD, "over a day");
+        eq(cirrus.PRICE_MEMORY(), 3 days, "memory");
+        eq(cirrus.MAX_DROP_BPS(), 1_000, "drop");
 
-        AetherCirrus all = new AetherCirrus(diamond, nimbus, w, treasury, 10_000);
+        AetherCirrus all = new AetherCirrus(diamond, nimbus, w, treasury, 10_000, 365 days);
         USDC.transfer(address(all), 10 * ONE);
+        all.pay();
+        vm.warp(block.timestamp + 365 days);
         eq(all.pay(), 10 * ONE, "all of it");
         eq(USDC.balanceOf(treasury), 0, "none for the treasury");
     }
@@ -399,7 +579,11 @@ contract AetherCirrusTest is SwapTest {
         eq(seen.toTreasury, 100 * ONE, "Shared: treasury");
         eq(seen.amountIn, 80 * ONE, "Converted: in");
         eq(seen.amountOut, 80 * ONE, "Converted: out");
-        eq(seen.paid, 80 * ONE, "Paid");
+        eq(seen.paid, 0, "nothing paid yet");
+        vm.warp(block.timestamp + SPREAD / 4);
+        vm.recordLogs();
+        cirrus.pay();
+        eq(_seen().paid, 20 * ONE, "Paid");
 
         weth.mint(address(cirrus), 10 * ONE);
         vm.recordLogs();
@@ -436,10 +620,14 @@ contract AetherCirrusTest is SwapTest {
                 if (part < 1_000) continue;
                 converted += _convert(address(weth), part);
             } else {
+                vm.warp(block.timestamp + roll % 30 hours);
                 USDC.transfer(address(cirrus), amount);
-                fees += amount;
-                if (fees / 2 > 0 && amount > 1) cirrus.pay();
+                fees += amount / 2;
+                if (amount > 1) cirrus.pay();
             }
+            (uint256 due, uint256 left, ) = cirrus.payments();
+            eq(due + left, AUSD.balanceOf(address(cirrus)), "every aUSD is on its way");
+            eq(due + left + AUSD.balanceOf(address(dividends)), converted + fees, "to the dividends");
             (uint256 kept, uint256 owed) = cirrus.waiting(address(weth));
             eq(kept + owed + converted + weth.balanceOf(treasury), arrived, "all of it is somewhere");
             uint256 forLockers = kept + converted;
@@ -448,6 +636,28 @@ contract AetherCirrusTest is SwapTest {
             eq(weth.allowance(address(cirrus), diamond), 0, "approval");
             eq(USDC.balanceOf(address(AUSD)), AUSD.totalSupply(), "backed");
         }
+        if (converted + fees == AUSD.balanceOf(address(dividends))) return;
+        _rest();
+        eq(AUSD.balanceOf(address(dividends)), converted + fees, "all of it within a day");
+    }
+
+    function testFuzz_payingMoreOftenChangesNothing(uint256 seed) public {
+        weth.mint(address(cirrus), 2_000 * ONE);
+        _convert(address(weth), 1_000 * ONE);
+        uint256 began = block.timestamp;
+        uint256 paid;
+        uint256 calls;
+        while (block.timestamp < began + SPREAD) {
+            seed = uint256(keccak256(abi.encode(seed)));
+            vm.warp(block.timestamp + 1 + seed % 6 hours);
+            if (seed >> 128 & 1 == 1) cirrus.share(address(AUSD));
+            paid += cirrus.pay();
+            calls++;
+            uint256 time = block.timestamp - began;
+            uint256 even = time < SPREAD ? 1_000 * ONE * time / SPREAD : 1_000 * ONE;
+            require(paid <= even && paid + 2 * calls >= even, "even over the day");
+        }
+        eq(paid, 1_000 * ONE, "all of it");
     }
 
     struct Seen {
@@ -497,6 +707,50 @@ contract AetherCirrusTest is SwapTest {
         return cirrus.convert(params);
     }
 
+    function _priced(address token, uint256 bps) private returns (uint256) {
+        return _priced(token, 100 * ONE, bps);
+    }
+
+    function _priced(address token, uint256 amount, uint256 bps) private returns (uint256) {
+        AetherSwapFacet.SwapParams memory params = _atPrice(token, amount, bps);
+        vm.prank(keeper);
+        return cirrus.convert(params);
+    }
+
+    function _refusedAt(uint256 bps, address token) private {
+        _refusedFor(100 * ONE, bps, token);
+    }
+
+    function _refusedFor(uint256 amount, uint256 bps, address token) private {
+        _refused(keeper, _atPrice(token, amount, bps), AetherCirrus.PriceTooLow.selector);
+    }
+
+    function _atPrice(address token, uint256 amount, uint256 bps)
+        private
+        returns (AetherSwapFacet.SwapParams memory params)
+    {
+        address pool = LibPoolSwap.poolV3(token, address(USDC), 500);
+        if (pool.code.length == 0) {
+            vm.etch(pool, address(new PricedPool()).code);
+            USDC.transfer(pool, 50_000 * ONE);
+        }
+        PricedPool(pool).setUp(token, address(USDC), bps);
+        params = _params(token, amount);
+        params.routes[0].legs[0].v3Single.fee = 500;
+    }
+
+    function _rest() private returns (uint256) {
+        vm.warp(block.timestamp + SPREAD);
+        return cirrus.pay();
+    }
+
+    function _streams(uint256 due, uint256 left, uint256 time) private view {
+        (uint256 now_, uint256 later, uint256 endsAt) = cirrus.payments();
+        eq(now_, due, "due");
+        eq(later, left, "left");
+        eq(endsAt > block.timestamp ? endsAt - block.timestamp : 0, time, "time left");
+    }
+
     function _refused(address caller, AetherSwapFacet.SwapParams memory params, bytes4 selector) private {
         vm.prank(caller);
         (bool ok, bytes memory reason) = address(cirrus).call(abi.encodeCall(AetherCirrus.convert, (params)));
@@ -504,8 +758,10 @@ contract AetherCirrusTest is SwapTest {
         require(bytes4(reason) == selector, "other reason");
     }
 
-    function _notBuilt(address a, address d, address w, address t, uint256 bps, bytes4 selector) private {
-        try new AetherCirrus(a, d, w, t, bps) returns (AetherCirrus) {
+    function _notBuilt(address a, address d, address w, address t, uint256 bps, uint256 time, bytes4 selector)
+        private
+    {
+        try new AetherCirrus(a, d, w, t, bps, time) returns (AetherCirrus) {
             revert("built");
         } catch (bytes memory reason) {
             require(bytes4(reason) == selector, "other reason");
