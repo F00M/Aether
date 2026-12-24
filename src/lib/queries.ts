@@ -2,7 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 
 import { loadSwaps } from "@/swap/activity";
 import { forgetAetherFee } from "@/swap/aetherFee";
-import { loadDividends } from "@/swap/aetherDividends";
+import { loadDividends, loadDividendTotals } from "@/swap/aetherDividends";
 import { loadLockPosition, loadLockTerms } from "@/swap/aetherLock";
 import { loadStaking } from "@/swap/aetherStaking";
 import { loadAusdHoldings, loadAusdReserve, loadAusdSwappable } from "@/swap/aetherUsd";
@@ -68,6 +68,9 @@ export const dividendsQuery = (account: `0x${string}` | undefined) => ({
   queryKey: ["aether-dividends", account?.toLowerCase() ?? null] as const,
   queryFn: () => loadDividends(account),
 });
+
+/** What all dividends come to: under the same first key, so that whatever changes one reads the other again. */
+export const dividendTotalsQuery = () => ({ queryKey: ["aether-dividends", "totals"] as const, queryFn: loadDividendTotals });
 
 export const ausdReserveQuery = () => ({ queryKey: ["aether-usd"] as const, queryFn: loadAusdReserve });
 /** Whether swaps can go through aUSD, which is listed as a token only then. */

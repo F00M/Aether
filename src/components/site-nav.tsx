@@ -138,12 +138,13 @@ function PageLinks({ layout, onNavigate }: { layout: "rail" | "drawer"; onNaviga
   // demand: the menu ships on every page and shouldn't carry the pool and history readers.
   const warm = (href: string) => {
     if (href === "/") return;
-    void import("@/lib/queries").then(({ ausdReserveQuery, dividendsQuery, stakingQuery, lockTermsQuery, poolsQuery, positionsQuery, statsQuery, v2PoolsQuery, v2PositionsQuery, v4PoolsQuery, v4PositionsQuery }) => {
-      if (href === "/pools") {
+    void import("@/lib/queries").then(({ ausdReserveQuery, dividendsQuery, dividendTotalsQuery, stakingQuery, lockTermsQuery, poolsQuery, positionsQuery, statsQuery, v2PoolsQuery, v2PositionsQuery, v4PoolsQuery, v4PositionsQuery }) => {
+      // The stats value tokens at the prices of the pools.
+      if (href === "/pools" || href === "/stats") {
         void queryClient.prefetchQuery(v2PoolsQuery());
         void queryClient.prefetchQuery(poolsQuery());
         void queryClient.prefetchQuery(v4PoolsQuery());
-        if (address) {
+        if (href === "/pools" && address) {
           void queryClient.prefetchQuery(v2PositionsQuery(address));
           void queryClient.prefetchQuery(positionsQuery(address));
           void queryClient.prefetchQuery(v4PositionsQuery(address));
@@ -155,7 +156,12 @@ function PageLinks({ layout, onNavigate }: { layout: "rail" | "drawer"; onNaviga
       }
       if (href === "/ausd") void queryClient.prefetchQuery(ausdReserveQuery());
       if (href === "/stake") void queryClient.prefetchQuery(stakingQuery(address));
-      if (href === "/stats") void queryClient.prefetchQuery(statsQuery());
+      if (href === "/stats") {
+        void queryClient.prefetchQuery(statsQuery());
+        void queryClient.prefetchQuery(dividendsQuery(undefined));
+        void queryClient.prefetchQuery(dividendTotalsQuery());
+        void queryClient.prefetchQuery(stakingQuery(undefined));
+      }
     });
   };
 

@@ -5,7 +5,7 @@ import { StatsView } from "@/components/stats/stats-view";
 
 export const metadata: Metadata = {
   title: "Stats",
-  description: "Swaps, volume and fees.",
+  description: "Swaps, volume, fees and dividends.",
 };
 
 export default function StatsPage() {
