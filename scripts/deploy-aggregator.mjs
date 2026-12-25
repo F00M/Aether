@@ -16,9 +16,14 @@
 //                                                              AetherNimbus (dividends) or AetherCirrus
 //                                                              (shares the swap fee with the dividends),
 //                                                              in that order, at the address the app
-//                                                              already names
+//                                                              already names. AetherCumulusLP is the
+//                                                              same staking contract for the tokens of
+//                                                              the pool aUSD/AETHER
+//   npm run deploy:aggregator -- --open-pool <aUSD>            make the first deposit in the Uniswap V2
+//                                --with <AETHER>               pool aUSD/AETHER, which sets its price
 //   npm run deploy:aggregator -- --fund-staking <AETHER>       pay a reward budget into AetherCumulus, for
 //                                                              good: only stakers can take it out again
+//   npm run deploy:aggregator -- --fund-lp-staking <AETHER>    the same for AetherCumulusLP
 //   npm run deploy:aggregator -- --keeper <address>            let this address swap the dividends' half of
 //                                                              the fees to aUSD (see lib/dividend-keeper.ts)
 //   npm run deploy:aggregator -- --fund-keeper <ETH>           send that address ETH for its gas
@@ -55,6 +60,8 @@ import {
   pad,
   parseAbi,
   parseEther,
+  parseUnits,
+  formatUnits,
   zeroAddress,
 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
@@ -219,14 +226,18 @@ const namedIn = (file, pattern) => getAddress(pattern.exec(readFileSync(resolve(
 const AUSD = namedIn('src/config/tokens.js', /AUSD = \{[^}]*address: '(0x[0-9a-fA-F]{40})'/)
 const DIVIDENDS = namedIn('src/swap/aetherDividends.ts', /DIVIDENDS_ADDRESS = "(0x[0-9a-fA-F]{40})"/)
 const DIAMOND = namedIn('src/swap/quoteConfig.js', /DEFAULT_AETHER_AGGREGATOR = '(0x[0-9a-fA-F]{40})'/)
+const LP_TOKEN = namedIn('src/swap/aetherStaking.ts', /const LP_TOKEN = "(0x[0-9a-fA-F]{40})"/)
+// `contract` is what it is an instance of, where that is not its name here.
 const FIXED = {
   AetherUSD: { args: [CONFIG.usdc], named: AUSD },
-  AetherCumulus: { args: [AUSD, CONFIG.aetherToken, CONFIG.stakingPeriod], named: namedIn('src/swap/aetherStaking.ts', /STAKING_ADDRESS = "(0x[0-9a-fA-F]{40})"/) },
+  AetherCumulus: { args: [AUSD, CONFIG.aetherToken, CONFIG.stakingPeriod], named: namedIn('src/swap/aetherStaking.ts', /const STAKING_ADDRESS = "(0x[0-9a-fA-F]{40})"/) },
+  AetherCumulusLP: { contract: 'AetherCumulus', args: [LP_TOKEN, CONFIG.aetherToken, CONFIG.stakingPeriod], named: namedIn('src/swap/aetherStaking.ts', /const LP_STAKING_ADDRESS = "(0x[0-9a-fA-F]{40})"/) },
   AetherNimbus: { args: [AUSD, CONFIG.aetherLock, CONFIG.dividendPeriod], named: DIVIDENDS },
   AetherCirrus: { args: [DIAMOND, DIVIDENDS, CONFIG.weth, CONFIG.treasury, CONFIG.dividendBps, CONFIG.dividendSpread], named: CONFIG.feeShare },
 }
-const constructorArgsOf = name => encodeAbiParameters(artifactOf(name).abi.find(item => item.type === 'constructor').inputs, FIXED[name].args)
-const creationCodeOf = name => concat([artifactOf(name).bytecode.object, constructorArgsOf(name)])
+const contractOf = name => FIXED[name]?.contract ?? name
+const constructorArgsOf = name => encodeAbiParameters(artifactOf(contractOf(name)).abi.find(item => item.type === 'constructor').inputs, FIXED[name].args)
+const creationCodeOf = name => concat([artifactOf(contractOf(name)).bytecode.object, constructorArgsOf(name)])
 const TOKEN_ABI = parseAbi(['function balanceOf(address) view returns (uint256)', 'function approve(address, uint256) returns (bool)'])
 
 // Control characters for the raw-mode prompt.
@@ -423,7 +434,7 @@ async function applyWrites(wallet, address, writes) {
 // Publishes one contract's source on one explorer. An explorer needs a moment to index a fresh contract
 // and can keep a request queued for longer than forge waits, so those answers are asked about again.
 async function verifyOn(explorer, apiKey, name, address, constructorArgs) {
-  const args = ['verify-contract', address, `${SOURCES[name]}:${name}`, '--chain', 'sepolia', '--watch', ...explorer.args]
+  const args = ['verify-contract', address, `${SOURCES[contractOf(name)]}:${contractOf(name)}`, '--chain', 'sepolia', '--watch', ...explorer.args]
   if (constructorArgs) args.push('--constructor-args', constructorArgs)
   if (flag('--again')) args.push('--skip-is-verified-check')
   let result
@@ -561,16 +572,61 @@ if (flag('--deploy')) {
   await finish()
 }
 
-// --fund-staking <AETHER>: the budget is shared over the staking period and cannot be taken back.
-if (flag('--fund-staking')) {
-  const staking = FIXED.AetherCumulus.named
-  const amount = parseEther(option('--fund-staking') ?? '0')
+// --open-pool <aUSD> --with <AETHER>: the first deposit in the pool whose tokens are staked. The two
+// amounts set its price, so the pool must still be empty: afterwards anyone can add on the pool's page.
+if (flag('--open-pool')) {
+  const [usd, aether] = [parseUnits(option('--open-pool') ?? '0', 6), parseEther(option('--with') ?? '0')]
+  if (usd <= 0n || aether <= 0n) throw new Error('Say how much of each: --open-pool <aUSD> --with <AETHER>')
+  const router = namedIn('src/swap/quoteConfig.js', /V2_ROUTER = '(0x[0-9a-fA-F]{40})'/)
+  const factory = namedIn('src/swap/quoteConfig.js', /V2_FACTORY = '(0x[0-9a-fA-F]{40})'/)
+  const abi = parseAbi([
+    'function getPair(address, address) view returns (address)',
+    'function totalSupply() view returns (uint256)',
+    'function addLiquidity(address, address, uint256, uint256, uint256, uint256, address, uint256) returns (uint256, uint256, uint256)',
+  ])
+  const pairNow = () => client.readContract({ address: factory, abi, functionName: 'getPair', args: [AUSD, CONFIG.aetherToken] })
+  const existing = await pairNow()
+  if (existing !== zeroAddress && (await client.readContract({ address: existing, abi, functionName: 'totalSupply' }))) {
+    throw new Error(`The pool ${existing} already has a price. Add to it on its page in the app.`)
+  }
+  console.log(`${LF}First deposit in the Uniswap V2 pool aUSD/AETHER${rpcNote}`)
+  console.log(`  ${formatUnits(usd, 6)} aUSD and ${formatEther(aether)} AETHER: 1 AETHER = ${(Number(formatUnits(usd, 6)) / Number(formatEther(aether))).toPrecision(6)} aUSD`)
+  if (dryRun) {
+    console.log('[dry-run] No transaction was sent.')
+    await finish()
+  }
+  const { account, wallet } = await signer(`${LF}Private key of the wallet that deposits (hidden): `)
+  for (const [address, amount, symbol, decimals] of [[AUSD, usd, 'aUSD', 6], [CONFIG.aetherToken, aether, 'AETHER', 18]]) {
+    const balance = await client.readContract({ address, abi: TOKEN_ABI, functionName: 'balanceOf', args: [account.address] })
+    if (balance < amount) throw new Error(`${account.address} holds ${formatUnits(balance, decimals)} ${symbol}, less than that.`)
+  }
+  if ((await confirm(`  Type 'open' to deposit it from ${account.address}: `)) !== 'open') {
+    console.log('Cancelled. No transaction was sent.')
+    await finish()
+  }
+  await sendWrite(wallet, AUSD, 'approve', [router, usd], TOKEN_ABI)
+  await sendWrite(wallet, CONFIG.aetherToken, 'approve', [router, aether], TOKEN_ABI)
+  const deadline = BigInt(Math.floor(Date.now() / 1000) + 1_200)
+  const { gasUsed } = await sendWrite(wallet, router, 'addLiquidity', [AUSD, CONFIG.aetherToken, usd, aether, usd, aether, account.address, deadline], abi)
+  const pair = await pairNow()
+  console.log(`  open ✓ (gas ${gasUsed}) ${pair}`)
+  if (pair !== LP_TOKEN) throw new Error(`The app has ${LP_TOKEN} on file for this pool: update LP_TOKEN in src/swap/aetherStaking.ts first.`)
+  await finish()
+}
+
+// --fund-staking <AETHER>, --fund-lp-staking <AETHER>: the budget is shared over the staking period and
+// cannot be taken back.
+const fundFlag = ['--fund-staking', '--fund-lp-staking'].find(flag)
+if (fundFlag) {
+  const name = fundFlag === '--fund-staking' ? 'AetherCumulus' : 'AetherCumulusLP'
+  const staking = FIXED[name].named
+  const amount = parseEther(option(fundFlag) ?? '0')
   const abi = artifactOf('AetherCumulus').abi
-  if (amount <= 0n) throw new Error('Say how much AETHER to pay in: --fund-staking <AETHER>')
-  if (!(await client.getCode({ address: staking }))) throw new Error('AetherCumulus is not deployed yet: --deploy AetherCumulus')
+  if (amount <= 0n) throw new Error(`Say how much AETHER to pay in: ${fundFlag} <AETHER>`)
+  if (!(await client.getCode({ address: staking }))) throw new Error(`${name} is not deployed yet: --deploy ${name}`)
   const [, left] = await client.readContract({ address: staking, abi, functionName: 'program' })
   const days = CONFIG.stakingPeriod / 86_400
-  console.log(`${LF}Staking rewards at ${staking}${rpcNote}`)
+  console.log(`${LF}Staking rewards of ${name} at ${staking}${rpcNote}`)
   console.log(`  ${formatEther(amount)} AETHER on top of the ${formatEther(left)} left, over the next ${days} days`)
   console.log('  It cannot be taken back: only stakers can claim it.')
   if (dryRun) {
