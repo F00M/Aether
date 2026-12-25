@@ -10,6 +10,7 @@ import { TxNotice } from "@/components/pools/tx-state";
 import { AmountField } from "@/components/ui/amount-field";
 import { DetailRow } from "@/components/ui/detail-row";
 import { Segmented } from "@/components/ui/segmented";
+import { TokenIcon } from "@/components/ui/token-icon";
 import { formatAmount } from "@/lib/format";
 import { AUSD, USDC, type AusdHoldings } from "@/swap/aetherUsd";
 
@@ -76,7 +77,10 @@ export function AusdForm({ holdings, paused }: { holdings: AusdHoldings | null; 
 
       <dl className="space-y-2 text-[13px]">
         <DetailRow label="You receive">
-          {formatAmount(Number(formatUnits(amount, receive.decimals)))} {receive.symbol}
+          <span className="flex items-center justify-end gap-1.5">
+            <TokenIcon token={receive} size="xs" />
+            {formatAmount(Number(formatUnits(amount, receive.decimals)))} {receive.symbol}
+          </span>
         </DetailRow>
         <DetailRow label="Rate">
           1 {pay.symbol} = 1 {receive.symbol}

@@ -11,6 +11,8 @@
  * the tracer's stray speckles are dropped.
  */
 
+import { useId } from "react";
+
 import { AETHER_MARK } from "@/components/brand";
 
 type GlyphProps = { size: number };
@@ -222,12 +224,20 @@ export function AetherGlyph({ size }: GlyphProps) {
   );
 }
 
-/** The A of AETHER on the green of the app. */
+/** Aether USD: the A of AETHER on a green, ringed coin. */
 export function AusdGlyph({ size }: GlyphProps) {
+  // An id of its own: a gradient shared with a copy that is hidden is not painted.
+  const face = useId();
   return (
     <svg width={size} height={size} viewBox="0 0 32 32" aria-hidden="true">
-      <circle cx="16" cy="16" r="16" fill="#14805e" />
-      <g transform="translate(8.24 6.05) scale(0.6987)" fill="none">
+      <linearGradient id={face} gradientUnits="userSpaceOnUse" x1="6" y1="3" x2="26" y2="29">
+        <stop offset="0" stopColor="#2fb487" />
+        <stop offset=".55" stopColor="#14805e" />
+        <stop offset="1" stopColor="#0b5a42" />
+      </linearGradient>
+      <circle cx="16" cy="16" r="16" fill={`url(#${face})`} />
+      <circle cx="16" cy="16" r="13.8" fill="none" stroke="#fff" strokeOpacity=".9" strokeWidth="1.5" />
+      <g transform="translate(9.3 8.15) scale(0.6)" fill="none">
         <path d={AETHER_MARK.stroke} stroke="#fff" strokeWidth={AETHER_MARK.strokeWidth} strokeLinejoin="round" />
         <path d={AETHER_MARK.foot} fill="#fff" />
       </g>

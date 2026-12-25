@@ -7,6 +7,7 @@ import { useAccount } from "wagmi";
 import { AusdForm } from "@/components/ausd/ausd-form";
 import { card, outlineButton } from "@/components/pools/pool-parts";
 import { ContractLink, FactRow } from "@/components/ui/detail-row";
+import { TokenIcon } from "@/components/ui/token-icon";
 import { formatAmount, shortenAddress } from "@/lib/format";
 import { ausdHoldingsQuery, ausdReserveQuery } from "@/lib/queries";
 import { AUSD, USDC, type AusdHoldings, type AusdReserve } from "@/swap/aetherUsd";
@@ -74,7 +75,10 @@ function BalanceSection({ holdings, loading, failed, onRetry }: { holdings: Ausd
             { token: USDC, amount: holdings?.usdc },
           ].map(({ token, amount }) => (
             <div key={token.symbol} className="min-w-0">
-              <dt className="text-[13px] text-ink-2">{token.symbol}</dt>
+              <dt className="flex items-center gap-1.5 text-[13px] text-ink-2">
+                <TokenIcon token={token} size="sm" />
+                {token.symbol}
+              </dt>
               <dd className="nums mt-0.5 truncate text-[22px] font-semibold tracking-[-0.02em] text-ink sm:text-[26px]">{figure(amount)}</dd>
             </div>
           ))}
