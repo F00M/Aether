@@ -139,6 +139,119 @@
     "AetherUSD": "0x32b7C60Bf4E933eAbb8A92DE745cfE02b98E3d5F",
     "AetherCumulus": "0xf5e585aE12c658E5DdbE5eB796Ad0A19799be009",
     "AetherNimbus": "0xB6ED97fdd003E02D0Fc4Ef581bbdF21C3cF69804",
-    "AetherCirrus": "0xFc7c9031b1a759E066959579d0e0bBaD2C9CD640"
-  }
+    "AetherCirrus": "0xFc7c9031b1a759E066959579d0e0bBaD2C9CD640",
+    "AetherStratus": "0x59a62c4b5724b6339D2fd53921fe11a99C887C61",
+    "AetherZephyr": "0x80416db980cace2B15fA9fCE70587e8989A89539",
+    "AetherStratusLP": "0xB5B0D32639d0787f699CbF7bEEAB9D2C6545Bb0c"
+  },
+  "stakingStorage": [
+    {
+      "name": "token",
+      "slot": 0,
+      "offset": 0,
+      "type": "contract IERC20V2",
+      "bytes": 20
+    },
+    {
+      "name": "period",
+      "slot": 1,
+      "offset": 0,
+      "type": "uint256",
+      "bytes": 32
+    },
+    {
+      "name": "boostPerLock",
+      "slot": 2,
+      "offset": 0,
+      "type": "uint256",
+      "bytes": 32
+    },
+    {
+      "name": "totalStaked",
+      "slot": 3,
+      "offset": 0,
+      "type": "uint256",
+      "bytes": 32
+    },
+    {
+      "name": "totalWeight",
+      "slot": 4,
+      "offset": 0,
+      "type": "uint256",
+      "bytes": 32
+    },
+    {
+      "name": "rate",
+      "slot": 5,
+      "offset": 0,
+      "type": "uint256",
+      "bytes": 32
+    },
+    {
+      "name": "endsAt",
+      "slot": 6,
+      "offset": 0,
+      "type": "uint256",
+      "bytes": 32
+    },
+    {
+      "name": "updatedAt",
+      "slot": 7,
+      "offset": 0,
+      "type": "uint256",
+      "bytes": 32
+    },
+    {
+      "name": "perWeight",
+      "slot": 8,
+      "offset": 0,
+      "type": "uint256",
+      "bytes": 32
+    },
+    {
+      "name": "positions",
+      "slot": 9,
+      "offset": 0,
+      "type": "mapping(address => struct AetherStratus.Position)",
+      "bytes": 32,
+      "key": {
+        "type": "address",
+        "bytes": 20
+      },
+      "value": {
+        "type": "struct AetherStratus.Position",
+        "bytes": 128,
+        "members": [
+          {
+            "name": "staked",
+            "slot": 0,
+            "offset": 0,
+            "type": "uint256",
+            "bytes": 32
+          },
+          {
+            "name": "weight",
+            "slot": 1,
+            "offset": 0,
+            "type": "uint256",
+            "bytes": 32
+          },
+          {
+            "name": "settledPerWeight",
+            "slot": 2,
+            "offset": 0,
+            "type": "uint256",
+            "bytes": 32
+          },
+          {
+            "name": "owed",
+            "slot": 3,
+            "offset": 0,
+            "type": "uint256",
+            "bytes": 32
+          }
+        ]
+      }
+    }
+  ]
 }
