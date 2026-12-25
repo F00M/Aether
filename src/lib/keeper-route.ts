@@ -1,9 +1,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
-import { isHex, type Hex } from "viem";
+import { isHex } from "viem";
 
 import { json, serverKey } from "./api-proxy";
-import type { KeeperRun } from "./dividend-keeper";
+import { startRun, type Keeper, type KeeperRun } from "./keeper";
 
 const digest = (value: string) => createHash("sha256").update(value).digest();
 
@@ -11,9 +11,15 @@ const digest = (value: string) => createHash("sha256").update(value).digest();
  * The handler of a route a schedule in vercel.json calls to have the keeper do `work`. Vercel sends
  * CRON_SECRET as the bearer token; nobody else gets past that. Server-only.
  */
-export function keeperRoute(name: string, work: (key: Hex) => Promise<KeeperRun>) {
+export function keeperRoute(name: string, work: (keeper: Keeper) => Promise<void>) {
   // Two runs at once would send with the same nonces.
   let running: Promise<KeeperRun> | null = null;
+  async function start(key: `0x${string}`): Promise<KeeperRun> {
+    const keeper = startRun(key);
+    await work(keeper);
+    await keeper.landed();
+    return keeper.run;
+  }
 
   return async function GET(request: Request): Promise<Response> {
     const secret = serverKey("CRON_SECRET");
@@ -24,7 +30,7 @@ export function keeperRoute(name: string, work: (key: Hex) => Promise<KeeperRun>
     if (!key || !isHex(key) || key.length !== 66) return json({ error: "DIVIDENDS_KEEPER_KEY is not set" }, 503);
 
     try {
-      running ??= work(key).finally(() => { running = null; });
+      running ??= start(key).finally(() => { running = null; });
       const run = await running;
       console.info(`[api/dividends/${name}]`, JSON.stringify(run));
       return json(run);

@@ -11,12 +11,10 @@
  */
 import "./server-engine";
 
-import { BaseError, ContractFunctionRevertedError, encodeFunctionData, formatUnits, keccak256, parseAbi, type Abi, type Hex } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
-import { sepolia } from "viem/chains";
+import { encodeFunctionData, formatUnits, parseAbi, type Abi, type Hex } from "viem";
 
 import { AUSD, TOKENS } from "../config/tokens";
-import { AETHER_AGGREGATOR_ABI, TX_GAS_CAP, buildAetherParams, quoteCanUseAether } from "../swap/aetherBuilder";
+import { AETHER_AGGREGATOR_ABI, buildAetherParams, quoteCanUseAether } from "../swap/aetherBuilder";
 import { loadFeeShare } from "../swap/aetherDividends";
 import { loadPools } from "../swap/liquidity";
 import { notDeployed } from "../swap/notDeployed";
@@ -25,7 +23,7 @@ import { usdcPriceOf, usdcPrices, type UsdcPrices } from "../swap/poolPrices";
 import { USDC_ADDRESS } from "../swap/quoteConfig";
 import { client } from "../swap/quoteProviders";
 import type { Token } from "../swap/types";
-import { withRoom } from "./gas";
+import { reasonOf, type Keeper as Run } from "./keeper";
 
 const FEES_ABI = [
   ...parseAbi([
@@ -54,46 +52,22 @@ const PARTS = [1n, 4n, 16n];
 // the contract after the check, and the rest is for the price to move until it lands.
 const LEAST_BPS = 9_850n;
 const DEADLINE_S = 600n;
-// A run has to end inside the route's maxDuration: no new sale after this, then a wait for receipts.
-const SELL_UNTIL_MS = 30_000;
 const ROUTE_RETRY_MS = 1_000;
-const RECEIPTS_UNTIL_MS = 52_000;
-const RECEIPT_POLL_MS = 2_000;
-
-type Sent = { what: string; hash: Hex; status: "confirmed" | "failed" | "waiting" };
-export type KeeperRun = { status: "done" | "not deployed" | "not the operator"; sent: Sent[]; skipped: Record<string, string> };
 
 type Fees = { token: Token; forDividends: bigint; isNew: boolean };
-type Keeper = {
-  run: KeeperRun;
-  account: Hex;
+type Keeper = Omit<Run, "send"> & {
   fees: { address: Hex; abi: Abi };
   waiting: Fees[];
   /** What the contract is paying out over the day: ready to be paid now, and after that. */
   payments: { due: bigint; left: bigint };
-  /** Whether there is time for another sale. */
-  hasTime: () => boolean;
   /** Sends a call that has just been simulated. False when no more can be sent after it. */
   send: (what: string, functionName: string, args: unknown[]) => Promise<boolean>;
-  /** Waits for what was sent to be in a block, as long as the run has time for it. */
-  landed: () => Promise<void>;
-};
-
-// Never the message itself: a client's error can quote the endpoint it asked, key included.
-const reasonOf = (error: unknown): string => {
-  const revert = error instanceof BaseError ? error.walk((cause) => cause instanceof ContractFunctionRevertedError) : null;
-  if (revert instanceof ContractFunctionRevertedError) return revert.data?.errorName ?? "reverted";
-  return "no answer from the network";
 };
 
 const isDollar = (token: Token) => [USDC_ADDRESS, AUSD.address].some((address) => address.toLowerCase() === token.address.toLowerCase());
 
-/** Reads what waits in `tokens` and hands `work` the means to pay it out, if the key may do that. */
-async function asKeeper(key: Hex, tokens: Token[], work: (keeper: Keeper) => Promise<void>): Promise<KeeperRun> {
-  const startedAt = Date.now();
-  const signer = privateKeyToAccount(key);
-  const run: KeeperRun = { status: "done", sent: [], skipped: {} };
-
+/** Reads what waits in `tokens` and hands `work` the means to pay it out, if the keeper may do that. */
+async function asKeeper(keeper: Run, tokens: Token[], work: (keeper: Keeper) => Promise<void>): Promise<void> {
   const fees = { address: await loadFeeShare(), abi: FEES_ABI };
   const [named, paying, ...answers] = await client.multicall({
     contracts: [
@@ -103,8 +77,9 @@ async function asKeeper(key: Hex, tokens: Token[], work: (keeper: Keeper) => Pro
     ],
   });
   if (named.status !== "success") {
-    if (notDeployed(named.error)) return { ...run, status: "not deployed" };
-    throw named.error;
+    if (!notDeployed(named.error)) throw named.error;
+    keeper.run.status = "not deployed";
+    return;
   }
   const operator = named.result as string;
   // The first version of the contract pays all it has at once.
@@ -114,59 +89,17 @@ async function asKeeper(key: Hex, tokens: Token[], work: (keeper: Keeper) => Pro
     const [forDividends, forTreasury] = answer.result as [bigint, bigint];
     return [{ token: tokens[index], forDividends, isNew: forTreasury > 0n }];
   });
-  if (operator.toLowerCase() !== signer.address.toLowerCase()) return { ...run, status: "not the operator" };
-
-  let start: { nonce: number; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint } | null = null;
-
-  async function send(what: string, functionName: string, args: unknown[]): Promise<boolean> {
-    if (!start) {
-      const [nonce, price] = await Promise.all([client.getTransactionCount({ address: signer.address, blockTag: "pending" }), client.estimateFeesPerGas()]);
-      // Room for the base fee to double before it lands.
-      start = { nonce, maxFeePerGas: price.maxFeePerGas * 2n, maxPriorityFeePerGas: price.maxPriorityFeePerGas };
-    }
-    const data = encodeFunctionData({ ...fees, functionName, args });
-    const estimate = await client.estimateGas({ account: signer.address, to: fees.address, data });
-    if (estimate > TX_GAS_CAP) {
-      run.skipped[what] = "needs too much gas";
-      return true;
-    }
-    const gas = withRoom(estimate) < TX_GAS_CAP ? withRoom(estimate) : TX_GAS_CAP;
-    const raw = await signer.signTransaction({ chainId: sepolia.id, type: "eip1559", to: fees.address, data, gas, ...start });
-    try {
-      await client.sendRawTransaction({ serializedTransaction: raw });
-    } catch (error) {
-      // A slow endpoint has a second one asked beside it, which may say it has the transaction already.
-      if (!/already|known/i.test((error as Error).message)) {
-        run.skipped[what] = /insufficient funds/i.test((error as Error).message) ? "no ETH left for gas" : "could not be sent";
-        return false;
-      }
-    }
-    start.nonce++;
-    run.sent.push({ what, hash: keccak256(raw), status: "waiting" });
-    return true;
+  if (operator.toLowerCase() !== keeper.account.toLowerCase()) {
+    keeper.run.status = "not the operator";
+    return;
   }
-
-  async function landed(): Promise<void> {
-    while (run.sent.some((sent) => sent.status === "waiting") && Date.now() - startedAt < RECEIPTS_UNTIL_MS) {
-      await new Promise((resolve) => setTimeout(resolve, RECEIPT_POLL_MS));
-      await Promise.all(
-        run.sent.map(async (sent) => {
-          if (sent.status !== "waiting") return;
-          const receipt = await client.getTransactionReceipt({ hash: sent.hash }).catch(() => null);
-          if (receipt) sent.status = receipt.status === "success" ? "confirmed" : "failed";
-        }),
-      );
-    }
-  }
-
-  await work({ run, account: signer.address, fees, waiting, payments: { due, left }, send, landed, hasTime: () => Date.now() - startedAt < SELL_UNTIL_MS });
-  await landed();
-  return run;
+  const send: Keeper["send"] = (what, functionName, args) => keeper.send(what, fees.address, encodeFunctionData({ ...fees, functionName, args }));
+  await work({ ...keeper, fees, waiting, payments: { due, left }, send });
 }
 
 /** Pays in what is due by now, and has the fees that came in USDC and aUSD join what is paid after it. */
-export const payDividends = (key: Hex): Promise<KeeperRun> =>
-  asKeeper(key, (TOKENS as Token[]).filter(isDollar), async ({ run, account, fees, waiting, payments: { due, left }, send }) => {
+export const payDividends = (keeper: Run): Promise<void> =>
+  asKeeper(keeper, (TOKENS as Token[]).filter(isDollar), async ({ run, account, fees, waiting, payments: { due, left }, send }) => {
     const fresh = waiting.reduce((sum, { forDividends }) => sum + forDividends, 0n) - due - left;
     if (due < LEAST_AUSD && fresh < LEAST_AUSD) return;
     try {
@@ -181,8 +114,8 @@ export const payDividends = (key: Hex): Promise<KeeperRun> =>
  * Swaps the fees that came in any other token to aUSD and pays them in. Working out a route reads
  * every pool: some 7 seconds of CPU for the first and one to four for each after it.
  */
-export const sellFees = (key: Hex): Promise<KeeperRun> =>
-  asKeeper(key, (TOKENS as Token[]).filter((token) => token.address !== "ETH" && !isDollar(token)), async ({ run, account, fees, waiting, hasTime, send, landed }) => {
+export const sellFees = (keeper: Run): Promise<void> =>
+  asKeeper(keeper, (TOKENS as Token[]).filter((token) => token.address !== "ETH" && !isDollar(token)), async ({ run, account, fees, waiting, hasTime, send, landed }) => {
     /**
      * The app's own quote. It is null while the pools are not all read, which a run that starts cold can
      * take longer over than the quote waits: asked again then, for as long as a sale may start.
