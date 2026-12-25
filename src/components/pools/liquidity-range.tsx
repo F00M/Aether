@@ -43,6 +43,7 @@ export function LiquidityRange({
   fullRange,
   inRange,
   liquidityAtPrice,
+  tallest = 1,
   onChange,
   onNudge,
 }: {
@@ -54,6 +55,8 @@ export function LiquidityRange({
   inRange: boolean;
   /** Active liquidity at a shown price; undefined until the pool's ticks have been read. */
   liquidityAtPrice: ((price: number) => number) | undefined;
+  /** How much of the plot's height the tallest bar takes. */
+  tallest?: number;
   /** A handle was dragged to this price; the owner snaps it to what the pool allows. */
   onChange: (edge: Edge, value: number) => void;
   /** One step up (+1) or down (−1) from the keyboard. */
@@ -163,7 +166,7 @@ export function LiquidityRange({
                     <span
                       key={index}
                       className={`relative min-w-0 flex-1 rounded-t-[2px] ${chosen ? (inRange ? "bg-accent" : "bg-warn") : "bg-accent/25"}`}
-                      style={{ height: `${height > 0 ? Math.max(height * 100, 1.5) : 0}%` }}
+                      style={{ height: `${height > 0 ? Math.max(height * tallest * 100, 1.5) : 0}%` }}
                     >
                       {/* A gap near the top: this bar runs past the scale. */}
                       {offScale ? <span className="absolute inset-x-0 top-1.5 h-[3px] bg-surface" /> : null}

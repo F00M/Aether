@@ -3,9 +3,9 @@ import { encodeAbiParameters, encodeFunctionData, parseAbi, parseAbiParameters }
 import { TOKENS } from "../config/tokens";
 import { loadToken } from "./activity";
 import type { Call, Pool, Position } from "./liquidity";
-import { isNative, isWeth } from "./liquidity";
+import { V3_FEE_TIERS, isNative, isWeth } from "./liquidity";
 import { loadPoolFeed } from "./poolFeed";
-import { v4PoolId } from "./poolReads";
+import { readSlots, v4PoolId, v4StateSlot } from "./poolReads";
 import { fetchServerV4Pools } from "./poolSnapshot";
 import { ETH_ADDRESS, POSITION_MANAGER, STATE_VIEW, WETH } from "./quoteConfig";
 import { client } from "./quoteProviders";
@@ -32,6 +32,7 @@ export const V4_POSITION_MANAGER_ABI = parseAbi([
   "function getPoolAndPositionInfo(uint256) view returns (PoolKey key, uint256 info)",
   "function getPositionLiquidity(uint256) view returns (uint128)",
   "function multicall(bytes[] data) payable returns (bytes[] results)",
+  "function initializePool(PoolKey key, uint160 sqrtPriceX96) payable returns (int24)",
   "function permitBatch(address owner, PermitBatch batch, bytes signature) payable returns (bytes)",
   "function modifyLiquidities(bytes unlockData, uint256 deadline) payable",
 ]);
@@ -46,7 +47,7 @@ const native = ETH_ADDRESS as `0x${string}`;
 const loadCurrency = (address: string): Promise<Token> => (address.toLowerCase() === ETH_ADDRESS ? Promise.resolve(ETH) : loadToken(address));
 /** A pool token as V4 names it: native ETH is the zero address. */
 export const currencyOf = (token: Token) => (isNative(token) ? native : (token.address as `0x${string}`));
-const keyOf = (pool: Pool) => ({ currency0: currencyOf(pool.token0), currency1: currencyOf(pool.token1), fee: pool.fee, tickSpacing: pool.tickSpacing, hooks: native });
+const keyOf = (pool: Pick<Pool, "token0" | "token1" | "fee" | "tickSpacing">) => ({ currency0: currencyOf(pool.token0), currency1: currencyOf(pool.token1), fee: pool.fee, tickSpacing: pool.tickSpacing, hooks: native });
 
 const ethCall = (to: string, data: string) => client.request({ method: "eth_call", params: [{ to: to as `0x${string}`, data: data as `0x${string}` }, "latest"] }) as Promise<string>;
 
@@ -112,6 +113,15 @@ export async function loadV4Pool(id: `0x${string}`): Promise<Pool> {
   const [state] = await readV4Pools([key], ethCall, { includeIdle: true });
   if (!state) throw new Error("Not a Uniswap V4 pool");
   return (await withTokens([state]))[0];
+}
+
+/** The V4 pools of two tokens (sorted as V4 does) at the usual fees, whether or not they are made yet. */
+export async function findV4Pools([token0, token1]: [Token, Token]): Promise<{ fee: number; id: `0x${string}`; open: boolean }[]> {
+  const pools = V3_FEE_TIERS.map(({ fee, tickSpacing }) => ({ fee, id: v4PoolId(keyOf({ token0, token1, fee, tickSpacing })) as `0x${string}` }));
+  const heads = (await readSlots(pools.map(({ id }) => v4StateSlot(id)), ethCall)) as (bigint | null)[];
+  if (heads.some((head) => head === null)) throw new Error("Could not read the V4 pools");
+  // The price is the low 160 bits; a pool nobody has opened has none.
+  return pools.map((pool, index) => ({ ...pool, open: BigInt.asUintN(160, heads[index]!) > 0n }));
 }
 
 // ------------------------------------------------------------------ positions
@@ -294,7 +304,8 @@ function modifyLiquidities(steps: Step[], deadline: bigint): `0x${string}` {
 /**
  * Opens a position of exactly `liquidity`, taking at most the two maximums. An ETH side is sent as
  * `value`; what the position does not need comes back in the same transaction. With `payWithEth`,
- * a WETH side is paid in ETH too: exactly what is owed gets wrapped.
+ * a WETH side is paid in ETH too: exactly what is owed gets wrapped. With `create`, the pool itself
+ * is made first, at the price it is described with.
  */
 export function buildV4MintCall({
   pool,
@@ -308,6 +319,7 @@ export function buildV4MintCall({
   deadline,
   payWithEth,
   permit,
+  create = false,
 }: {
   pool: Pool;
   tickLower: number;
@@ -321,8 +333,10 @@ export function buildV4MintCall({
   payWithEth: boolean;
   /** The signed Permit2 permission, when one was needed. */
   permit: { data: Permit; signature: `0x${string}` } | null;
+  create?: boolean;
 }): Call {
-  const { currency0, currency1, fee, tickSpacing, hooks } = keyOf(pool);
+  const key = keyOf(pool);
+  const { currency0, currency1, fee, tickSpacing, hooks } = key;
   const steps: Step[] = [
     step(ACTION.mint, `${POOL_KEY}, int24, int24, uint256, uint128, uint128, address, bytes`, [[currency0, currency1, fee, tickSpacing, hooks], tickLower, tickUpper, liquidity, amount0Max, amount1Max, recipient, "0x"]),
   ];
@@ -331,10 +345,13 @@ export function buildV4MintCall({
     else steps.push(settle(currencyOf(token), true));
   }
   if (value > 0n) steps.push(sweep(native, recipient));
-  const mint = modifyLiquidities(steps, deadline);
-  if (!permit) return { to: V4_POSITION_MANAGER, data: mint, value };
-  const allow = encodeFunctionData({ abi: V4_POSITION_MANAGER_ABI, functionName: "permitBatch", args: [recipient, permit.data, permit.signature] });
-  return { to: V4_POSITION_MANAGER, data: encodeFunctionData({ abi: V4_POSITION_MANAGER_ABI, functionName: "multicall", args: [[allow, mint]] }), value };
+  const abi = V4_POSITION_MANAGER_ABI;
+  const calls = [
+    ...(create ? [encodeFunctionData({ abi, functionName: "initializePool", args: [key, pool.sqrtPriceX96] })] : []),
+    ...(permit ? [encodeFunctionData({ abi, functionName: "permitBatch", args: [recipient, permit.data, permit.signature] })] : []),
+    modifyLiquidities(steps, deadline),
+  ];
+  return { to: V4_POSITION_MANAGER, data: calls.length === 1 ? calls[0] : encodeFunctionData({ abi, functionName: "multicall", args: [calls] }), value };
 }
 
 /** Pays both tokens out to `recipient`; with `receiveEth`, a WETH side arrives as ETH. */

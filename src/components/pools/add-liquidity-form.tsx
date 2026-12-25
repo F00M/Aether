@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
 import { erc20Abi, formatUnits, parseUnits } from "viem";
-import { useAccount, useBalance, usePublicClient, useReadContracts, useSignTypedData, useSwitchChain } from "wagmi";
+import { useAccount, useBalance, useGasPrice, usePublicClient, useReadContracts, useSignTypedData, useSwitchChain } from "wagmi";
 
 import { LiquidityRange } from "@/components/pools/liquidity-range";
 import {
@@ -31,6 +31,7 @@ import { refreshAfterLiquidity } from "@/lib/queries";
 import { buildMintCall, deadlineIn, isNative, isWeth, planDeposit, wethPayableInEth, withHeadroom, withTolerance, type Pool } from "@/swap/liquidity";
 import { V2_SPENDER, buildV2AddCall, planV2Deposit } from "@/swap/liquidityV2";
 import { PERMIT2, buildV4MintCall, permitFor, permitTypedData } from "@/swap/liquidityV4";
+import { openedPool } from "@/swap/newPool";
 import { liquidityAt, type LiquidityProfile } from "@/swap/poolData";
 import { V3_POSITION_MANAGER, WETH } from "@/swap/quoteConfig";
 import type { Token } from "@/swap/types";
@@ -45,6 +46,8 @@ const TOLERANCE_BPS = 100n;
 const DEADLINE_SECONDS = 1200;
 // Kept back when ETH pays for a deposit: the transaction's own gas.
 const ETH_GAS_RESERVE = 5_000_000_000_000_000n;
+// The gas limit of making a pool. A V2 or V3 pool is a contract of its own, and deploying it takes most of this.
+const NEW_POOL_GAS = { v2: 27_000_000n, v3: 47_000_000n, v4: 2_500_000n };
 const PRESETS = [
   { id: "full", label: "Full", spread: null },
   { id: "50", label: "±50%", spread: 0.5 },
@@ -56,8 +59,38 @@ type PresetId = (typeof PRESETS)[number]["id"];
 type Side = 0 | 1;
 type Edge = "low" | "high";
 
+/** What the form says at each step: a deposit, or the first one, which makes the pool. */
+const DEPOSIT = {
+  action: "add liquidity",
+  checking: "Checking the deposit…",
+  refusal: "This deposit would fail right now — the pool price has just moved. Try again.",
+  confirm: "Confirm the deposit in your wallet…",
+  sent: "Adding liquidity…",
+  submitted: "Deposit submitted",
+  failed: "Deposit failed",
+  reverted: "The deposit reverted on-chain",
+  unsent: "The deposit could not be sent.",
+};
+const CREATION: typeof DEPOSIT = {
+  action: "create pool",
+  checking: "Checking the new pool…",
+  refusal: "This pool cannot be created right now. Someone may have just made it, or one of its tokens does not allow this deposit.",
+  confirm: "Confirm the new pool in your wallet…",
+  sent: "Creating the pool…",
+  submitted: "New pool submitted",
+  failed: "The pool was not created",
+  reverted: "The transaction reverted on-chain, so the pool was not created",
+  unsent: "The pool could not be created.",
+};
+const capitalized = (text: string) => text[0].toUpperCase() + text.slice(1);
+
 /** The ERC-20 to read a balance and allowance from. Native ETH has neither: that side reads WETH's and ignores them. */
 const erc20Of = (token: Token) => (isNative(token) ? WETH : token.address) as `0x${string}`;
+
+const SHOWN_DECIMALS = 8;
+/** The amount that follows from the one typed in, to the nearest decimal shown: 0.625, not 0.62499999. */
+const derivedText = (amount: bigint, decimals: number) =>
+  trimDecimals(formatUnits(decimals > SHOWN_DECIMALS ? amount + 5n * 10n ** BigInt(decimals - SHOWN_DECIMALS - 1) : amount, decimals), SHOWN_DECIMALS);
 
 /** Ticks for a band of ±spread around the current price, snapped to the pool's spacing. */
 function ticksAround(pool: Pool, spread: number): [number, number] {
@@ -69,6 +102,8 @@ function ticksAround(pool: Pool, spread: number): [number, number] {
   return upper > lower ? [lower, upper] : [lower, lower + pool.tickSpacing];
 }
 
+const presetTicks = (pool: Pool, spread: number | null) => (spread === null ? fullRangeTicks(pool.tickSpacing) : ticksAround(pool, spread));
+
 /** The liquidity curve is kept by tick; the plot asks for it by shown price. */
 function curveLookup(profile: LiquidityProfile, pool: Pool) {
   const { inverted } = orientationOf(pool);
@@ -78,18 +113,27 @@ function curveLookup(profile: LiquidityProfile, pool: Pool) {
 /**
  * Adds liquidity to `pool`: fix the amount of one token, and the other follows. On V3 and V4 that
  * opens a position in a range picked on the pool's liquidity curve; on V2 it is a share of the pool,
- * spread over every price.
+ * spread over every price. A pool that does not exist yet is made with its first deposit: `pool` is
+ * then what it will be (see swap/newPool.ts), and `onCreated` gets it as it came out.
  */
 export function AddLiquidityForm({
   pool,
   profile,
   owned,
+  startInEth = true,
+  onWorking,
+  onCreated,
 }: {
   pool: Pool;
   /** The pool's liquidity across prices, once it is read. V2 has none. */
   profile: LiquidityProfile | undefined;
   /** The liquidity the wallet already has in the pool. */
   owned: bigint;
+  /** Whether a WETH side is paid in ETH until the box says otherwise. */
+  startInEth?: boolean;
+  /** Told when a deposit gets under way, and when it is over. */
+  onWorking?: (working: boolean) => void;
+  onCreated?: (pool: Pool) => void;
 }) {
   const { address, chain } = useAccount();
   const publicClient = usePublicClient();
@@ -101,6 +145,8 @@ export function AddLiquidityForm({
   const isV2 = pool.version === "v2";
   const isV4 = pool.version === "v4";
   const spender = SPENDER[pool.version];
+  const creates = Boolean(onCreated);
+  const says = creates ? CREATION : DEPOSIT;
 
   const orientation = orientationOf(pool);
   const price = currentPrice(pool, orientation);
@@ -108,10 +154,14 @@ export function AddLiquidityForm({
   // The base token is entered first: that is the one the price is quoted for.
   const order: [Side, Side] = orientation.inverted ? [1, 0] : [0, 1];
 
-  const [preset, setPreset] = useState<PresetId | null>("10");
-  const [[tickLower, tickUpper], setTicks] = useState<[number, number]>(() => ticksAround(pool, 0.1));
+  // Whoever opens a pool is all the liquidity it has: over every price, it goes on trading wherever that goes.
+  const [preset, setPreset] = useState<PresetId | null>(creates ? "full" : "10");
+  const [ticks, setTicks] = useState<[number, number]>(() => ticksAround(pool, 0.1));
+  // While a new pool's price is still being set, a preset keeps to it.
+  const following = creates ? PRESETS.find((entry) => entry.id === preset) : undefined;
+  const [tickLower, tickUpper] = following ? presetTicks(pool, following.spread) : ticks;
   const [fixed, setFixed] = useState<{ side: Side; text: string }>({ side: order[0], text: "" });
-  const [payWithEth, setPayWithEth] = useState(true);
+  const [payWithEth, setPayWithEth] = useState(startInEth);
   const [tx, setTx] = useState<TxState>({ kind: "idle" });
   const approve = useApproval(setTx);
 
@@ -119,6 +169,7 @@ export function AddLiquidityForm({
   const paysEth = (side: Side) => isNative(tokens[side]) || (usesEth && isWeth(tokens[side]));
 
   const native = useBalance({ address, query: { enabled: Boolean(address) } });
+  const gasPrice = useGasPrice({ query: { enabled: creates } });
   const account = address ?? "0x0000000000000000000000000000000000000000";
   const reads = useReadContracts({
     allowFailure: false,
@@ -134,7 +185,9 @@ export function AddLiquidityForm({
     if (!address) return null;
     if (paysEth(side)) {
       if (native.data?.value === undefined) return null;
-      return native.data.value > ETH_GAS_RESERVE ? native.data.value - ETH_GAS_RESERVE : 0n;
+      // Twice the price of now, which is about what wallets offer.
+      const kept = ETH_GAS_RESERVE + (creates ? NEW_POOL_GAS[pool.version] * 2n * (gasPrice.data ?? 0n) : 0n);
+      return native.data.value > kept ? native.data.value - kept : 0n;
     }
     return reads.data ? (reads.data[side] as bigint) : null;
   };
@@ -157,7 +210,7 @@ export function AddLiquidityForm({
   // that costs follows the price until the deposit lands, so it is allowed a little above them.
   const mostTaken = (side: Side) => (isV4 ? withHeadroom(amounts[side], TOLERANCE_BPS) : amounts[side]);
   const shownAmount = (side: Side) =>
-    fixed.side === side ? fixed.text : amounts[side] > 0n ? trimDecimals(formatUnits(amounts[side], tokens[side].decimals), 8) : "";
+    fixed.side === side ? fixed.text : amounts[side] > 0n ? derivedText(amounts[side], tokens[side].decimals) : "";
 
   const [low, high] = shownRange(pool, orientation, tickLower, tickUpper);
   const fullRange = isFullRange(pool, tickLower, tickUpper);
@@ -169,9 +222,7 @@ export function AddLiquidityForm({
     const isLowerTick = (edge === "low") !== orientation.inverted;
     const snapped = nearestUsableTick(tick, pool.tickSpacing);
     setPreset(null);
-    setTicks(([lower, upper]) =>
-      isLowerTick ? [Math.min(snapped, upper - pool.tickSpacing), upper] : [lower, Math.max(snapped, lower + pool.tickSpacing)],
-    );
+    setTicks(isLowerTick ? [Math.min(snapped, tickUpper - pool.tickSpacing), tickUpper] : [tickLower, Math.max(snapped, tickLower + pool.tickSpacing)]);
   };
   const edgeTick = (edge: Edge) => ((edge === "low") !== orientation.inverted ? tickLower : tickUpper);
   /** One spacing step in the direction that raises (+1) or lowers (−1) the shown price. */
@@ -180,10 +231,14 @@ export function AddLiquidityForm({
   const choosePreset = (id: PresetId) => {
     const chosen = PRESETS.find((entry) => entry.id === id)!;
     setPreset(id);
-    setTicks(chosen.spread == null ? fullRangeTicks(pool.tickSpacing) : ticksAround(pool, chosen.spread));
+    setTicks(presetTicks(pool, chosen.spread));
   };
 
-  const liquidityAtPrice = useMemo(() => (profile ? curveLookup(profile, pool) : undefined), [profile, pool]);
+  const liquidityAtPrice = useMemo(() => {
+    // A new pool has the liquidity of its first deposit and no other.
+    if (creates) return (shown: number) => (fullRange || (shown >= low && shown <= high) ? 1 : 0);
+    return profile ? curveLookup(profile, pool) : undefined;
+  }, [creates, fullRange, low, high, profile, pool]);
 
   const wrongNetwork = Boolean(address) && chain?.id !== SEPOLIA_ID;
   const short = ([0, 1] as const).find((side) => {
@@ -203,9 +258,10 @@ export function AddLiquidityForm({
       deadline: deadlineIn(DEADLINE_SECONDS),
       payWithEth: usesEth,
     };
+    // V2's router makes the pool by itself when there is none.
     return pool.version === "v2"
       ? buildV2AddCall({ pool, amount0, amount1, ...terms })
-      : buildMintCall({ pool, tickLower, tickUpper, amount0Desired: amount0, amount1Desired: amount1, ...terms });
+      : buildMintCall({ pool, tickLower, tickUpper, amount0Desired: amount0, amount1Desired: amount1, ...terms, create: creates });
   };
 
   /** Permit2 passes the tokens on only with a signed permission; the wallet is asked for it here. */
@@ -238,12 +294,14 @@ export function AddLiquidityForm({
       deadline,
       payWithEth: usesEth,
       permit: permit && signature ? { data: permit, signature } : null,
+      create: creates,
     });
   };
 
   const submit = async () => {
     if (!address) return openConnectModal?.();
     if (!publicClient) return;
+    onWorking?.(true);
     try {
       if (wrongNetwork) {
         setTx({ kind: "working", label: "Switch to Sepolia in your wallet…" });
@@ -252,7 +310,7 @@ export function AddLiquidityForm({
         return;
       }
 
-      setTx({ kind: "working", label: "Checking the deposit…" });
+      setTx({ kind: "working", label: says.checking });
       // Asked of the chain, not of the last read: an approval given in an attempt that was then
       // called off still stands, and must not be paid for twice.
       const spent = ([0, 1] as const).filter((side) => amounts[side] > 0n && !paysEth(side));
@@ -265,104 +323,118 @@ export function AddLiquidityForm({
         void reads.refetch();
       }
 
-      setTx({ kind: "working", label: "Checking the deposit…" });
+      setTx({ kind: "working", label: says.checking });
       const call = isV4 ? await v4Call(address) : directCall(address);
-      setTx({ kind: "working", label: "Checking the deposit…" });
+      setTx({ kind: "working", label: says.checking });
       // A deposit that would revert is caught here, not on-chain.
       const gas = await gasToSend(
         publicClient,
         { account: address, ...call },
-        { afterApproval: missing.length > 0, refusal: "This deposit would fail right now — the pool price has just moved. Try again." },
+        { afterApproval: missing.length > 0, refusal: says.refusal },
       );
 
-      setTx({ kind: "working", label: "Confirm the deposit in your wallet…" });
+      setTx({ kind: "working", label: says.confirm });
       const hash = await sendTransactionAsync({ ...call, gas });
-      setTx({ kind: "working", label: "Adding liquidity…" });
+      setTx({ kind: "working", label: says.sent });
       const pair = `${orientation.base.symbol} / ${orientation.quote.symbol}`;
-      notify({ id: hash, hash, status: "pending", title: "Deposit submitted", detail: pair });
+      notify({ id: hash, hash, status: "pending", title: says.submitted, detail: pair });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
-      const added = isV2 ? "Liquidity added" : "Position opened";
-      notify({ id: hash, hash, status: receipt.status === "success" ? "success" : "error", title: receipt.status === "success" ? added : "Deposit failed" });
-      if (receipt.status !== "success") throw new Error("The deposit reverted on-chain");
-      setTx({ kind: "idle" });
-      setFixed((current) => ({ ...current, text: "" }));
+      const added = creates ? "Pool created" : isV2 ? "Liquidity added" : "Position opened";
+      notify({ id: hash, hash, status: receipt.status === "success" ? "success" : "error", title: receipt.status === "success" ? added : says.failed });
+      if (receipt.status !== "success") throw new Error(says.reverted);
+      if (onCreated) {
+        setTx({ kind: "done", hash, label: added });
+        onCreated(openedPool(pool, { ...plan, inRange: needs0 && needs1 }, receipt.logs));
+      } else {
+        setTx({ kind: "idle" });
+        setFixed((current) => ({ ...current, text: "" }));
+      }
       refreshAfterLiquidity(queryClient);
     } catch (error) {
       void reads.refetch();
-      setTx({ kind: "error", message: describeError(error, "The deposit could not be sent.") });
+      if (creates) void queryClient.invalidateQueries({ queryKey: ["aether-pools-of"] });
+      setTx({ kind: "error", message: describeError(error, says.unsent) });
+    } finally {
+      onWorking?.(false);
     }
   };
 
   const actionLabel = () => {
     if (!address) return "Connect wallet";
     if (wrongNetwork) return "Switch to Sepolia";
-    if (plan.liquidity === 0n) return needs[fixed.side] ? "Enter an amount" : `Enter a ${tokens[fixed.side === 0 ? 1 : 0].symbol} amount`;
+    if (plan.liquidity === 0n) return needs[fixed.side] ? (fixedAmount > 0n ? "Amount too small" : "Enter an amount") : `Enter a ${tokens[fixed.side === 0 ? 1 : 0].symbol} amount`;
     // Not while a deposit is on its way: the balances can already be without what it took.
     if (short !== undefined && !busy) return `Insufficient ${paysEth(short) ? "ETH" : tokens[short].symbol}`;
     const approvals = ([0, 1] as const).filter(needsApproval);
-    return approvals.length ? `Approve ${approvals.map((side) => tokens[side].symbol).join(" + ")} & add liquidity` : "Add liquidity";
+    return approvals.length ? `Approve ${approvals.map((side) => tokens[side].symbol).join(" + ")} & ${says.action}` : capitalized(says.action);
   };
-  const disabled = busy || (Boolean(address) && !wrongNetwork && (plan.liquidity === 0n || short !== undefined));
+  const disabled = busy || tx.kind === "done" || (Boolean(address) && !wrongNetwork && (plan.liquidity === 0n || short !== undefined));
 
   return (
     <div className="space-y-5">
-      <section>
-        <dl className="space-y-2 rounded-field border border-line px-3.5 py-2.5 text-[13px]">
-          <div className="flex items-center justify-between gap-3">
-            <dt className="text-ink-2">Current price</dt>
-            <dd className="nums text-ink">
-              1 {orientation.base.symbol} = {formatPriceValue(price)} {orientation.quote.symbol}
-            </dd>
-          </div>
-          {pool.version === "v2" ? (
-            <div className="flex items-center justify-between gap-3">
-              <dt className="text-ink-2">Your share of the pool</dt>
-              <dd className="nums text-ink">{shareLabel(owned + plan.liquidity, pool.supply + plan.liquidity)}</dd>
-            </div>
-          ) : null}
-        </dl>
+      {creates && isV2 ? null : (
+        <section>
+          {creates ? null : (
+            <dl className="space-y-2 rounded-field border border-line px-3.5 py-2.5 text-[13px]">
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-ink-2">Current price</dt>
+                <dd className="nums text-ink">
+                  1 {orientation.base.symbol} = {formatPriceValue(price)} {orientation.quote.symbol}
+                </dd>
+              </div>
+              {pool.version === "v2" ? (
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="text-ink-2">Your share of the pool</dt>
+                  <dd className="nums text-ink">{shareLabel(owned + plan.liquidity, pool.supply + plan.liquidity)}</dd>
+                </div>
+              ) : null}
+            </dl>
+          )}
 
-        {isV2 ? null : (
-          <>
-            <div className="mt-3">
-              <LiquidityRange
-                low={low}
-                high={high}
-                price={price}
-                fullRange={fullRange}
-                inRange={needs0 && needs1}
-                liquidityAtPrice={liquidityAtPrice}
-                onChange={(edge, value) => setEdge(edge, tickAtShownPrice(pool, orientation, value))}
-                onNudge={nudge}
-              />
-            </div>
-
-            <Segmented label="Range presets" size="sm" className="mt-3" value={preset} onChange={choosePreset} options={PRESETS.map((entry) => ({ value: entry.id, label: entry.label }))} />
-
-            <div className="mt-3 grid grid-cols-2 gap-3">
-              {(["low", "high"] as const).map((edge) => (
-                <PriceField
-                  key={edge}
-                  label={edge === "low" ? "Min price" : "Max price"}
-                  unit={unit}
-                  value={edge === "low" ? low : high}
-                  current={price}
-                  unbounded={fullRange}
-                  onCommit={(value) => setEdge(edge, tickAtShownPrice(pool, orientation, value))}
-                  onNudge={(direction) => nudge(edge, direction)}
+          {isV2 ? null : (
+            <>
+              <div className={creates ? "" : "mt-3"}>
+                <LiquidityRange
+                  low={low}
+                  high={high}
+                  price={price}
+                  fullRange={fullRange}
+                  inRange={needs0 && needs1}
+                  liquidityAtPrice={liquidityAtPrice}
+                  // One deposit is one flat block, which needs no more than half the height.
+                  tallest={creates ? 0.5 : 1}
+                  onChange={(edge, value) => setEdge(edge, tickAtShownPrice(pool, orientation, value))}
+                  onNudge={nudge}
                 />
-              ))}
-            </div>
-          </>
-        )}
+              </div>
 
-        {needs0 && needs1 ? null : (
-          <p className="mt-2.5 rounded-field border border-warn/25 bg-warn/8 px-3 py-2 text-[12px] leading-relaxed text-warn">
-            The price is {shownPriceAtTick(pool, orientation, pool.tick) < low ? "below" : "above"} this range: the position takes only {tokens[needs0 ? 0 : 1].symbol} and earns nothing until the
-            price enters it.
-          </p>
-        )}
-      </section>
+              <Segmented label="Range presets" size="sm" className="mt-3" value={preset} onChange={choosePreset} options={PRESETS.map((entry) => ({ value: entry.id, label: entry.label }))} />
+
+              <div className="mt-3 grid grid-cols-2 gap-3">
+                {(["low", "high"] as const).map((edge) => (
+                  <PriceField
+                    key={edge}
+                    label={edge === "low" ? "Min price" : "Max price"}
+                    unit={unit}
+                    value={edge === "low" ? low : high}
+                    current={price}
+                    unbounded={fullRange}
+                    onCommit={(value) => setEdge(edge, tickAtShownPrice(pool, orientation, value))}
+                    onNudge={(direction) => nudge(edge, direction)}
+                  />
+                ))}
+              </div>
+            </>
+          )}
+
+          {needs0 && needs1 ? null : (
+            <p className="mt-2.5 rounded-field border border-warn/25 bg-warn/8 px-3 py-2 text-[12px] leading-relaxed text-warn">
+              The price is {shownPriceAtTick(pool, orientation, pool.tick) < low ? "below" : "above"} this range: the position takes only {tokens[needs0 ? 0 : 1].symbol} and earns nothing until the
+              price enters it.
+            </p>
+          )}
+        </section>
+      )}
 
       <section>
         <div className="flex items-center justify-between gap-3">

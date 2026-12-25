@@ -41,7 +41,7 @@ export function TokenSelector({
   onSelect,
   onClose,
 }: {
-  selected: Token;
+  selected: Token | null;
   onSelect: (token: Token) => void;
   onClose: () => void;
 }) {
@@ -122,7 +122,7 @@ export function TokenSelector({
           decimals: Number(decimals),
           address: search,
           chainId: 11155111,
-          color: "#7645d9",
+          color: `#${search.slice(2, 8)}`,
         });
       })
       .catch(() => setFetchError("Contract not found or not an ERC20"))
@@ -267,7 +267,7 @@ function TokenRow({
   onPick,
 }: {
   token: Token;
-  selected: Token;
+  selected: Token | null;
   balances: Record<string, string>;
   onPick: (token: Token) => void;
 }) {

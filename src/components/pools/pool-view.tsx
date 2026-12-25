@@ -7,7 +7,7 @@ import { useAccount } from "wagmi";
 
 import { AddLiquidityForm } from "@/components/pools/add-liquidity-form";
 import { currentPrice, feeLabel, formatPriceValue, formatTokenAmount, hasPrice, orientationOf, versionLabel } from "@/components/pools/pool-format";
-import { MissingNote, Notice, PairIcons, PositionCard, TokenName, card, outlineButton, positionKey, stagger } from "@/components/pools/pool-parts";
+import { BackToPools, MissingNote, Notice, PairIcons, PositionCard, TokenName, card, outlineButton, positionKey, stagger } from "@/components/pools/pool-parts";
 import { CHART_RANGES, bucketize, summarize, tvlOf, unitOf, type ChartRangeId } from "@/components/pools/pool-stats";
 import { PriceChart } from "@/components/pools/price-chart";
 import { RemoveLiquidityModal } from "@/components/pools/remove-liquidity-modal";
@@ -81,11 +81,7 @@ function LoadedPool({ pool }: { pool: Pool }) {
   return (
     <div>
       <header className="mb-5 flex flex-wrap items-center gap-x-3 gap-y-2.5">
-        <Link href="/pools" aria-label="Back to pools" className="pressable flex size-9 shrink-0 items-center justify-center rounded-xl border border-line bg-surface text-ink-2 hover:border-line-2 hover:text-ink">
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path d="M13 8H3M7 4 3 8l4 4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </Link>
+        <BackToPools />
         <PairIcons pool={pool} />
         <h1 className={pageTitle}>
           <TokenName token={orientation.base} /> / <TokenName token={orientation.quote} />

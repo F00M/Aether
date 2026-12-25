@@ -1,6 +1,6 @@
 import { formatUnits } from "viem";
 
-import { TOKENS } from "@/config/tokens";
+import { AUSD, TOKENS } from "@/config/tokens";
 import { compact, formatAmount } from "@/lib/format";
 import { isNative, isWeth, type Pool } from "@/swap/liquidity";
 import type { Token } from "@/swap/types";
@@ -8,6 +8,9 @@ import { MAX_TICK, MIN_TICK, priceAtSqrtRatio, priceAtTick, tickAtPrice } from "
 
 const USDC = (TOKENS as Token[]).find((token) => token.symbol === "USDC");
 export const ETH = (TOKENS as Token[]).find(isNative) as Token;
+
+/** The two tokens a pool holds, in its own order: all it takes to say which way its price is read. */
+type Pair = Pick<Pool, "token0" | "token1">;
 
 /**
  * A pool stores its price as token1 per token0, whichever way the addresses happen to sort. People
@@ -24,9 +27,9 @@ export type Orientation = {
 
 const sameAddress = (token: Token, address: string | undefined) => !!address && token.address.toLowerCase() === address.toLowerCase();
 
-export function orientationOf(pool: Pool): Orientation {
+export function orientationOf(pool: Pair): Orientation {
   // By address: an unlisted token calling itself "USDC" gets no special treatment.
-  const rank = (token: Token) => (sameAddress(token, USDC?.address) ? 2 : isWeth(token) || isNative(token) ? 1 : 0);
+  const rank = (token: Token) => (sameAddress(token, USDC?.address) ? 3 : sameAddress(token, AUSD.address) ? 2 : isWeth(token) || isNative(token) ? 1 : 0);
   const quoteIs0 = rank(pool.token0) > rank(pool.token1);
   return quoteIs0
     ? { base: pool.token1, quote: pool.token0, inverted: true }

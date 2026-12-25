@@ -57,6 +57,27 @@ function computeSqrtRatio(tick: number): bigint {
   return (ratio >> 32n) + (ratio % (1n << 32n) === 0n ? 0n : 1n);
 }
 
+/** The whole part of a square root. */
+export function squareRoot(value: bigint): bigint {
+  if (value < 2n) return value;
+  // Newton's method, from a power of two above the root.
+  let root = 1n << BigInt((value.toString(2).length + 1) >> 1);
+  for (;;) {
+    const next = (root + value / root) >> 1n;
+    if (next >= root) return root;
+    root = next;
+  }
+}
+
+/** The tick a pool at this price reports: the highest one whose own price is not above it. */
+export function tickAtSqrtRatio(sqrtPriceX96: bigint): number {
+  let tick = tickAtPrice(priceAtSqrtRatio(sqrtPriceX96, 0, 0), 0, 0);
+  // The logarithm is a float, so next to a tick's own price it can be one off.
+  while (tick > MIN_TICK && sqrtRatioAtTick(tick) > sqrtPriceX96) tick--;
+  while (tick < MAX_TICK && sqrtRatioAtTick(tick + 1) <= sqrtPriceX96) tick++;
+  return tick;
+}
+
 /** Closest tick the pool accepts for a position boundary, kept inside the usable range. */
 export function nearestUsableTick(tick: number, tickSpacing: number): number {
   const lowest = Math.ceil(MIN_TICK / tickSpacing) * tickSpacing;

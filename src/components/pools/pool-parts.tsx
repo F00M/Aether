@@ -17,6 +17,16 @@ export const card = "rounded-card border border-line bg-surface shadow-card";
 /** Sibling index for the staggered entrance (see .animate-rise). */
 export const stagger = (index: number) => ({ "--i": index }) as CSSProperties;
 
+export function BackToPools() {
+  return (
+    <Link href="/pools" aria-label="Back to pools" className="pressable flex size-9 shrink-0 items-center justify-center rounded-xl border border-line bg-surface text-ink-2 hover:border-line-2 hover:text-ink">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M13 8H3M7 4 3 8l4 4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    </Link>
+  );
+}
+
 export function PairIcons({ pool, size = "lg" }: { pool: Pool; size?: "md" | "lg" }) {
   const { base, quote } = orientationOf(pool);
   return (

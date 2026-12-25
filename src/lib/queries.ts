@@ -8,10 +8,12 @@ import { loadOwner } from "@/swap/aetherOwner";
 import { loadStaking, type Stakeable } from "@/swap/aetherStaking";
 import { loadAusdHoldings, loadAusdReserve, loadAusdSwappable } from "@/swap/aetherUsd";
 import { loadHoldings } from "@/swap/holdings";
-import { loadPool, loadPools, loadPositions, type Pool } from "@/swap/liquidity";
+import { loadPool, loadPools, loadPositions, type Pool, type PoolVersion } from "@/swap/liquidity";
 import { loadV2Pool, loadV2Pools, loadV2Positions } from "@/swap/liquidityV2";
 import { loadV4Pool, loadV4Pools, loadV4Positions } from "@/swap/liquidityV4";
+import { findPools } from "@/swap/newPool";
 import { loadPoolHistory, loadPoolsDay, type PoolHistory } from "@/swap/poolData";
+import type { Token } from "@/swap/types";
 
 /**
  * The data each page reads, in one place: the page uses these, and the header warms the same
@@ -50,6 +52,12 @@ const loadPoolAt = (address: `0x${string}`): Promise<Pool> =>
 export const poolQuery = (id: `0x${string}`) => ({
   queryKey: ["aether-pool", id.toLowerCase()] as const,
   queryFn: () => (id.length === 66 ? loadV4Pool(id) : loadPoolAt(id)),
+});
+
+/** Which pools two tokens have in one version of Uniswap. Asked before a new one is made. */
+export const pairPoolsQuery = (version: PoolVersion, pair: [Token, Token] | null) => ({
+  queryKey: ["aether-pools-of", version, ...(pair ?? []).map((token) => token.address.toLowerCase())] as const,
+  queryFn: () => (pair ? findPools(version, pair) : Promise.resolve([])),
 });
 
 /** Disabled by the caller while no wallet is connected; the key still has to be well-formed then. */
@@ -155,7 +163,7 @@ export function refreshAfterDividends(queryClient: QueryClient) {
 
 // What a deposit or a withdrawal changes: the pool, the positions, and the wallet's balances and
 // allowances (the last three are the keys wagmi reads them under).
-const CHANGED_BY_LIQUIDITY = new Set(["aether-pools", "aether-pool", "aether-pool-liquidity", "aether-positions", "aether-staking", "aether-holdings", "balance", "readContract", "readContracts"]);
+const CHANGED_BY_LIQUIDITY = new Set(["aether-pools", "aether-pool", "aether-pools-of", "aether-pool-liquidity", "aether-positions", "aether-staking", "aether-holdings", "balance", "readContract", "readContracts"]);
 
 /** After a deposit, a withdrawal or a collect. */
 export function refreshAfterLiquidity(queryClient: QueryClient) {

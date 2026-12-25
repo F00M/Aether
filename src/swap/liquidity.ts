@@ -42,6 +42,7 @@ export const POSITION_MANAGER_ABI = parseAbi([
   "function tokenOfOwnerByIndex(address, uint256) view returns (uint256)",
   "function positions(uint256) view returns (uint96 nonce, address operator, address token0, address token1, uint24 fee, int24 tickLower, int24 tickUpper, uint128 liquidity, uint256 feeGrowthInside0LastX128, uint256 feeGrowthInside1LastX128, uint128 tokensOwed0, uint128 tokensOwed1)",
   "function multicall(bytes[] data) payable returns (bytes[] results)",
+  "function createAndInitializePoolIfNecessary(address token0, address token1, uint24 fee, uint160 sqrtPriceX96) payable returns (address pool)",
   "function mint((address token0, address token1, uint24 fee, int24 tickLower, int24 tickUpper, uint256 amount0Desired, uint256 amount1Desired, uint256 amount0Min, uint256 amount1Min, address recipient, uint256 deadline) params) payable returns (uint256 tokenId, uint128 liquidity, uint256 amount0, uint256 amount1)",
   "function decreaseLiquidity((uint256 tokenId, uint128 liquidity, uint256 amount0Min, uint256 amount1Min, uint256 deadline) params) payable returns (uint256 amount0, uint256 amount1)",
   "function collect((uint256 tokenId, address recipient, uint128 amount0Max, uint128 amount1Max) params) payable returns (uint256 amount0, uint256 amount1)",
@@ -159,6 +160,18 @@ export async function loadPools(): Promise<Pool[]> {
     existing.map((pool) => pool.tokens),
     existing.map((pool) => pool.fee),
   );
+}
+
+/** The V3 pools of two tokens (sorted by address). One that was made but never given a price has `open` false. */
+export async function findV3Pools([a, b]: [Token, Token]): Promise<{ fee: number; id: `0x${string}`; open: boolean }[]> {
+  const ids = await client.multicall({
+    allowFailure: false,
+    contracts: V3_FEE_TIERS.map(({ fee }) => ({ address: POOL_FACTORY as `0x${string}`, abi: FACTORY_ABI, functionName: "getPool", args: [a.address as `0x${string}`, b.address as `0x${string}`, fee] }) as const),
+  });
+  const made = V3_FEE_TIERS.map(({ fee }, index) => ({ fee, id: ids[index] })).filter(({ id }) => id !== zeroAddress);
+  if (!made.length) return [];
+  const prices = await client.multicall({ allowFailure: false, contracts: made.map(({ id }) => ({ address: id, abi: POOL_ABI, functionName: "slot0" }) as const) });
+  return made.map((pool, index) => ({ ...pool, open: prices[index][0] > 0n }));
 }
 
 /**
@@ -310,7 +323,8 @@ const encode = (functionName: string, args: readonly unknown[]) =>
 
 /**
  * Opens a position. With `payWithEth`, the WETH side is sent as ETH: the manager wraps what the
- * position needs and `refundETH` returns the rest in the same transaction.
+ * position needs and `refundETH` returns the rest in the same transaction. With `create`, the pool
+ * itself is made first, at the price it is described with.
  */
 export function buildMintCall({
   pool,
@@ -323,6 +337,7 @@ export function buildMintCall({
   recipient,
   deadline,
   payWithEth,
+  create = false,
 }: {
   pool: Pool;
   tickLower: number;
@@ -334,6 +349,7 @@ export function buildMintCall({
   recipient: `0x${string}`;
   deadline: bigint;
   payWithEth: boolean;
+  create?: boolean;
 }): Call {
   const mint = encode("mint", [
     {
@@ -351,12 +367,14 @@ export function buildMintCall({
     },
   ]);
   const to = V3_POSITION_MANAGER as `0x${string}`;
-  if (!payWithEth || !poolHasWeth(pool)) return { to, data: mint, value: 0n };
-  return {
-    to,
-    data: encode("multicall", [[mint, encode("refundETH", [])]]),
-    value: isWeth(pool.token0) ? amount0Desired : amount1Desired,
-  };
+  const usesEth = payWithEth && poolHasWeth(pool);
+  if (!usesEth && !create) return { to, data: mint, value: 0n };
+  const calls = [
+    ...(create ? [encode("createAndInitializePoolIfNecessary", [pool.token0.address, pool.token1.address, pool.fee, pool.sqrtPriceX96])] : []),
+    mint,
+    ...(usesEth ? [encode("refundETH", [])] : []),
+  ];
+  return { to, data: encode("multicall", [calls]), value: !usesEth ? 0n : isWeth(pool.token0) ? amount0Desired : amount1Desired };
 }
 
 /**

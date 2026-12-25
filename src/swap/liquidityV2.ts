@@ -7,7 +7,7 @@ import { permitFor, permitTypedData, type Permit, type SignedPermit } from "./pe
 import { V2_FACTORY, V2_ROUTER } from "./quoteConfig";
 import { client } from "./quoteProviders";
 import type { Token } from "./types";
-import { MAX_TICK, MIN_TICK, tickAtPrice } from "./v3Math";
+import { MAX_TICK, MIN_TICK, squareRoot, tickAtPrice } from "./v3Math";
 
 /**
  * Uniswap V2 liquidity through the official Router02: what a position owner does on V3
@@ -18,7 +18,9 @@ import { MAX_TICK, MIN_TICK, tickAtPrice } from "./v3Math";
 const FACTORY = V2_FACTORY as `0x${string}`;
 export const V2_SPENDER = V2_ROUTER as `0x${string}`;
 /** Every V2 pool takes the same 0.3%. */
-const V2_FEE = 3000;
+export const V2_FEE = 3000;
+/** Of the first deposit, this much of the pool's own token is locked in the pool for good. */
+export const V2_LOCKED = 1_000n;
 
 const FACTORY_ABI = parseAbi(["function getPair(address, address) view returns (address)", "function allPairsLength() view returns (uint256)"]);
 const PAIR_ABI = parseAbi([
@@ -38,17 +40,6 @@ const ROUTER_ABI = parseAbi([
 ]);
 
 // ------------------------------------------------------------------ pools
-
-function squareRoot(value: bigint): bigint {
-  if (value < 2n) return value;
-  // Newton's method, from a power of two above the root.
-  let root = 1n << BigInt((value.toString(2).length + 1) >> 1);
-  for (;;) {
-    const next = (root + value / root) >> 1n;
-    if (next >= root) return root;
-    root = next;
-  }
-}
 
 /** A V2 pool in V3's terms: it holds what one position over every price would, and that ratio is its price. */
 function toPool(id: `0x${string}`, [token0, token1]: [Token, Token], [reserve0, reserve1]: readonly [bigint, bigint, ...unknown[]], supply: bigint): V2Pool {
@@ -110,6 +101,17 @@ export async function loadV2Pool(address: `0x${string}`): Promise<V2Pool> {
   if (official.toLowerCase() !== address.toLowerCase()) throw new Error("Not a Uniswap V2 pool");
   const tokens = (await Promise.all([loadToken(token0), loadToken(token1)])) as [Token, Token];
   return toPool(address, tokens, reserves, supply);
+}
+
+/**
+ * The V2 pool of two tokens, or null. One that was made but never paid into has no price yet: `open`
+ * is false, and the next deposit sets it.
+ */
+export async function findV2Pool([a, b]: [Token, Token]): Promise<{ id: `0x${string}`; open: boolean } | null> {
+  const id = await client.readContract({ address: FACTORY, abi: FACTORY_ABI, functionName: "getPair", args: [a.address as `0x${string}`, b.address as `0x${string}`] });
+  if (id === zeroAddress) return null;
+  const [reserve0, reserve1] = await client.readContract({ address: id, abi: PAIR_ABI, functionName: "getReserves" });
+  return { id, open: reserve0 > 0n || reserve1 > 0n };
 }
 
 /** What `liquidity` of the pool's own token stands for: that share of everything the pool holds. */
@@ -177,15 +179,26 @@ export async function loadV2Positions(account: `0x${string}`): Promise<Position[
 
 /**
  * The deposit for a fixed amount of one token: the other in the ratio the pool holds them, and how
- * much of the pool's own token the two bring.
+ * much of the pool's own token the two bring. The first deposit into a pool has only the price it
+ * is to open at to go by.
  */
 export function planV2Deposit({ pool, amount, side }: { pool: V2Pool; amount: bigint; side: 0 | 1 }): { liquidity: bigint; amount0: bigint; amount1: bigint } {
   const { balance0, balance1, supply } = pool;
-  if (balance0 === 0n || balance1 === 0n) return { liquidity: 0n, amount0: 0n, amount1: 0n };
+  if (balance0 === 0n || balance1 === 0n) return planFirstDeposit(pool.sqrtPriceX96, amount, side);
   const amount0 = side === 0 ? amount : (amount * balance0) / balance1;
   const amount1 = side === 1 ? amount : (amount * balance1) / balance0;
   const [from0, from1] = [(amount0 * supply) / balance0, (amount1 * supply) / balance1];
   const liquidity = from0 < from1 ? from0 : from1;
+  return liquidity > 0n ? { liquidity, amount0, amount1 } : { liquidity: 0n, amount0: 0n, amount1: 0n };
+}
+
+function planFirstDeposit(sqrtPriceX96: bigint, amount: bigint, side: 0 | 1): { liquidity: bigint; amount0: bigint; amount1: bigint } {
+  if (sqrtPriceX96 === 0n) return { liquidity: 0n, amount0: 0n, amount1: 0n };
+  const ratio = sqrtPriceX96 * sqrtPriceX96;
+  // To the nearest unit: rounded down, a price of 2 would ask for 1.999999 of a token with six decimals.
+  const amount0 = side === 0 ? amount : ((amount << 192n) + ratio / 2n) / ratio;
+  const amount1 = side === 1 ? amount : (amount * ratio + (1n << 191n)) >> 192n;
+  const liquidity = squareRoot(amount0 * amount1) - V2_LOCKED;
   return liquidity > 0n ? { liquidity, amount0, amount1 } : { liquidity: 0n, amount0: 0n, amount1: 0n };
 }
 
