@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { Log } from "viem";
-import { useAccount, usePublicClient, useSendTransaction, useSignTypedData, useSwitchChain } from "wagmi";
+import { useAccount, usePublicClient, useSignTypedData, useSwitchChain } from "wagmi";
 
 import { describeError, isUserRejection, type TxState } from "@/components/pools/tx-state";
 import { useApproval } from "@/components/pools/use-approval";
 import { notify } from "@/components/ui/toaster";
+import { useSendTransaction } from "@/hooks/useSendTransaction";
 import { gasToSend } from "@/lib/gas";
 import { deadlineIn } from "@/swap/liquidity";
 import { checkPermit, permitFor, permitTypedData, type PermitTerms, type PermitWithDeadline } from "@/swap/permit";

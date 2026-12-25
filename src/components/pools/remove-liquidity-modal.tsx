@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useAccount, usePublicClient, useSendTransaction, useSignTypedData, useSwitchChain } from "wagmi";
+import { useAccount, usePublicClient, useSignTypedData, useSwitchChain } from "wagmi";
 
 import { ETH, feeLabel, formatTokenAmount, orientationOf, versionLabel } from "@/components/pools/pool-format";
 import { TxNotice, describeError, isUserRejection, type TxState } from "@/components/pools/tx-state";
@@ -11,6 +11,7 @@ import { Modal } from "@/components/ui/modal";
 import { Segmented } from "@/components/ui/segmented";
 import { notify } from "@/components/ui/toaster";
 import { TokenIcon } from "@/components/ui/token-icon";
+import { useSendTransaction } from "@/hooks/useSendTransaction";
 import { gasToSend } from "@/lib/gas";
 import { refreshAfterLiquidity } from "@/lib/queries";
 import { buildCollectCall, buildRemoveCall, deadlineIn, isWeth, poolHasWeth, withTolerance, type Call, type Position } from "@/swap/liquidity";

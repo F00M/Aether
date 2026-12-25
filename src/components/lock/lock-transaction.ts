@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { erc20Abi, formatUnits } from "viem";
-import { useAccount, usePublicClient, useSendTransaction, useSwitchChain, useWriteContract } from "wagmi";
+import { useAccount, usePublicClient, useSwitchChain, useWriteContract } from "wagmi";
 
 import { describeError, type TxState } from "@/components/pools/tx-state";
 import { notify } from "@/components/ui/toaster";
+import { useSendTransaction } from "@/hooks/useSendTransaction";
 import { formatAmount } from "@/lib/format";
 import { gasToSend } from "@/lib/gas";
 import { refreshAfterLock } from "@/lib/queries";

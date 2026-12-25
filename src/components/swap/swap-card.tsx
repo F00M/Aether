@@ -9,7 +9,6 @@ import {
   useBalance,
   usePublicClient,
   useReadContract,
-  useSendTransaction,
   useSwitchChain,
   useWaitForTransactionReceipt,
   useWriteContract,
@@ -33,6 +32,7 @@ import {
   rememberRouteFailures,
   withDeadRouteKeys,
 } from "@/hooks/useQuote";
+import { useSendTransaction } from "@/hooks/useSendTransaction";
 import {
   AETHER_AGGREGATOR,
   TX_GAS_CAP,
@@ -471,6 +471,7 @@ export function SwapCard() {
   const refetchBalances = useCallback(() => {
     const predicate = ({ queryKey }: { queryKey: readonly unknown[] }) =>
       queryKey[0] === "balance" ||
+      queryKey[0] === "aether-holdings" ||
       (queryKey[0] === "readContract" && (queryKey[1] as { functionName?: string } | undefined)?.functionName === "balanceOf");
     queryClient.removeQueries({ predicate, type: "inactive" });
     return queryClient.invalidateQueries({ predicate });
@@ -519,11 +520,10 @@ export function SwapCard() {
   }, [approveSendError]);
   useEffect(() => {
     if (!swapSendError) return;
-    const err = swapSendError as { shortMessage?: string; message?: string };
     setPreflightError(
       isUserRejection(swapSendError)
         ? "Rejected in the wallet."
-        : `The swap could not be sent: ${err.shortMessage || err.message || "unknown error"}`,
+        : `The swap could not be sent: ${describeError(swapSendError, "unknown error")}`,
     );
   }, [swapSendError]);
 
@@ -1146,8 +1146,7 @@ export function SwapCard() {
         if (active) setStep(active.id, { status: "error" });
         // Failed before any step began: the list set at the click goes, and the notice tells it.
         else if (!steps.some((step) => step.status === "done")) setExecSteps(null);
-        const err = error as { shortMessage?: string; message?: string };
-        const reason = isUserRejection(error) ? "Rejected in the wallet" : err?.shortMessage || err?.message || "The swap failed";
+        const reason = isUserRejection(error) ? "Rejected in the wallet" : describeError(error, "The swap failed");
         setPreflightError(`${reason.replace(/\.$/, "")}.${wrappedNote}`);
       }
       if (!isUserRejection(error)) setLifiExecBroken(true);

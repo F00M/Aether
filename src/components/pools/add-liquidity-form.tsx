@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
 import { erc20Abi, formatUnits, parseUnits } from "viem";
-import { useAccount, useBalance, usePublicClient, useReadContracts, useSendTransaction, useSignTypedData, useSwitchChain } from "wagmi";
+import { useAccount, useBalance, usePublicClient, useReadContracts, useSignTypedData, useSwitchChain } from "wagmi";
 
 import { LiquidityRange } from "@/components/pools/liquidity-range";
 import {
@@ -24,6 +24,7 @@ import { useApproval } from "@/components/pools/use-approval";
 import { Segmented } from "@/components/ui/segmented";
 import { notify } from "@/components/ui/toaster";
 import { TokenIcon } from "@/components/ui/token-icon";
+import { useSendTransaction } from "@/hooks/useSendTransaction";
 import { sanitizeAmount, trimDecimals } from "@/lib/amount-input";
 import { gasToSend } from "@/lib/gas";
 import { refreshAfterLiquidity } from "@/lib/queries";
