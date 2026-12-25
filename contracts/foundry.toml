@@ -6,3 +6,11 @@ cache_path = "cache"
 solc_version = "0.8.26"
 optimizer = true
 optimizer_runs = 200
+# What deploy-aggregator.mjs compares before staking code is replaced.
+extra_output = ["storageLayout"]
+
+# Only the tests read this.
+[invariant]
+runs = 200
+depth = 150
+fail_on_revert = true

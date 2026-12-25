@@ -22,9 +22,11 @@ interface Vm {
     function deal(address account, uint256 amount) external;
     function envOr(string calldata name, string calldata fallback_) external view returns (string memory);
     function etch(address target, bytes calldata code) external;
+    function expectRevert() external;
     function expectRevert(bytes4 selector) external;
     function expectRevert(bytes calldata data) external;
     function getRecordedLogs() external returns (Log[] memory);
+    function load(address target, bytes32 slot) external view returns (bytes32);
     function prank(address sender) external;
     function recordLogs() external;
     function revertToState(uint256 id) external returns (bool);
