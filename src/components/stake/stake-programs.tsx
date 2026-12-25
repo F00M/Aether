@@ -30,7 +30,7 @@ export function StakePrograms({ current }: { current: Stakeable }) {
       <ul className="space-y-0.5">
         {open.map(({ what, staking }) => {
           const total = prices ? valueOf(what, staking, staking.program.totalStaked, prices) : null;
-          const apr = prices ? stakingApr(staking.program, total, usdcPriceOf(prices, AETHER)) : null;
+          const apr = prices ? stakingApr(staking.program, valueOf(what, staking, staking.program.totalWeight, prices), usdcPriceOf(prices, AETHER)) : null;
           const loading = <span className="skeleton inline-block h-4 w-14 rounded align-middle" aria-label="Loading" />;
           // In USDC, as a number of pool tokens says nothing about what they are worth.
           const own = prices && staking.position?.staked ? valueOf(what, staking, staking.position.staked, prices) : null;

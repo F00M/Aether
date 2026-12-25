@@ -8,11 +8,12 @@ import { useAccount } from "wagmi";
 
 import { TxNotice } from "@/components/pools/tx-state";
 import { StakeIcon } from "@/components/stake/stake-icon";
-import { amountText, rewardText, useStakingTransaction } from "@/components/stake/stake-transaction";
+import { LockHint } from "@/components/stake/lock-hint";
+import { amountText, boostText, rewardText, useStakingTransaction } from "@/components/stake/stake-transaction";
 import { AmountField } from "@/components/ui/amount-field";
 import { DetailRow } from "@/components/ui/detail-row";
 import { Segmented } from "@/components/ui/segmented";
-import { DAY_SECONDS, madeOf, type Stakeable, type Staking } from "@/swap/aetherStaking";
+import { boostOf, DAY_SECONDS, madeOf, weightWith, type Stakeable, type Staking } from "@/swap/aetherStaking";
 
 type Mode = "stake" | "unstake";
 const MODES = [
@@ -42,9 +43,11 @@ export function StakeForm({ what, staking: latest }: { what: Stakeable; staking:
   const staked = position?.staked ?? 0n;
   const remaining = short ? staked : staked - amount;
 
-  // What the whole stake would earn a day, with this amount in it and in everyone's total.
-  const own = staked + amount;
-  const total = program.totalStaked + amount;
+  // What the whole stake would earn a day, with this amount in it and in everyone's total. Staking counts
+  // the locked AETHER anew.
+  const locked = position?.locked ?? 0n;
+  const own = weightWith(program, staked + amount, locked);
+  const total = program.totalWeight - (position?.weight.counted ?? 0n) + own;
   const daily = total > 0n ? (program.perSecond * DAY_SECONDS * own) / total : 0n;
 
   const type = (value: string) => {
@@ -102,7 +105,10 @@ export function StakeForm({ what, staking: latest }: { what: Stakeable; staking:
           </DetailRow>
         ) : null}
         {staking ? (
-          <DetailRow label="You earn">{rewardText(daily)} a day</DetailRow>
+          <>
+            {what.boosts ? <DetailRow label="Boost">{own > 0n ? boostText(boostOf(staked + amount, own)) : "—"}</DetailRow> : null}
+            <DetailRow label="You earn">{rewardText(daily)} a day</DetailRow>
+          </>
         ) : (
           <>
             <DetailRow label="You receive">
@@ -113,6 +119,8 @@ export function StakeForm({ what, staking: latest }: { what: Stakeable; staking:
           </>
         )}
       </dl>
+
+      {staking && what.boosts && position && !short && (amount > 0n || staked === 0n) ? <LockHint program={program} staked={staked + amount} locked={locked} /> : null}
 
       <div className="space-y-2.5">
         <TxNotice state={tx} />

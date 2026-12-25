@@ -132,9 +132,9 @@ function readAgain(queryClient: QueryClient, changed: Set<string>, first?: () =>
   for (const wait of REREADS_MS) setTimeout(read, wait);
 }
 
-const CHANGED_BY_LOCK = new Set(["aether-lock-position", "aether-dividends", "aether-holdings", "balance", "readContract", "readContracts"]);
+const CHANGED_BY_LOCK = new Set(["aether-lock-position", "aether-dividends", "aether-staking", "aether-holdings", "balance", "readContract", "readContracts"]);
 
-/** After a lock, an unlock or a withdrawal: the position, the wallet's balances, and the fee its next swap pays. */
+/** After a lock, an unlock or a withdrawal: the position, the boost it gives a stake, the wallet's balances, and the fee its next swap pays. */
 export function refreshAfterLock(queryClient: QueryClient) {
   readAgain(queryClient, CHANGED_BY_LOCK, forgetAetherFee);
 }

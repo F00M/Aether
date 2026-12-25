@@ -98,8 +98,14 @@ export function formatSignedPercent(value: number, digits = 2): string {
   return `${sign}${value.toFixed(digits)}%`;
 }
 
-/** A day and an hour, in the reader's own time zone: "Dec 30, 04:14". */
-export const formatWhen = (ms: number) => new Date(ms).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const HALF_A_YEAR = 182 * 86_400_000;
+/** A day and an hour, in the reader's own time zone: "Dec 30, 04:14". Far off, the year says more than the hour: "Dec 25, 2027". */
+export const formatWhen = (ms: number) =>
+  new Date(ms).toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    ...(Math.abs(ms - Date.now()) > HALF_A_YEAR ? { year: "numeric" } : { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }),
+  });
 
 export function shortenAddress(address: string, chars = 4): string {
   if (address.length <= chars * 2 + 2) return address;

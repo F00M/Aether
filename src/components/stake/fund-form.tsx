@@ -15,7 +15,7 @@ import { useNow } from "@/hooks/useNow";
 import { formatWhen } from "@/lib/format";
 import { ownerQuery } from "@/lib/queries";
 import { AETHER } from "@/swap/aetherLock";
-import { DAY_SECONDS, leastFunding, rateAfter, type Stakeable, type Staking } from "@/swap/aetherStaking";
+import { DAY_SECONDS, fundedWith, leastFunding, type Stakeable, type Staking } from "@/swap/aetherStaking";
 
 /**
  * Adds to the rewards. Shown to Aether's owner alone, who pays for them: the contract itself takes them
@@ -45,9 +45,11 @@ function FundForm({ account, what, staking: latest }: { account: `0x${string}`; 
   const short = balance !== undefined && amount > balance;
   // In whole AETHER, and up: what is shown has to be enough when it is typed in.
   const unit = 10n ** BigInt(AETHER.decimals);
-  const least = ((leastFunding(program) + unit - 1n) / unit) * unit;
+  const least = ((leastFunding(what, program) + unit - 1n) / unit) * unit;
   const low = amount < least;
-  const days = Math.round(program.period / Number(DAY_SECONDS));
+  const { perSecond, seconds } = fundedWith(program, amount);
+  const inDays = (length: number) => Math.round(length / Number(DAY_SECONDS));
+  const days = inDays(program.period);
 
   const type = (value: string) => {
     setText(value);
@@ -86,15 +88,20 @@ function FundForm({ account, what, staking: latest }: { account: `0x${string}`; 
       />
 
       <dl className="space-y-2 text-[13px]">
-        <DetailRow label="Paid a day">{amount === 0n ? "—" : rewardText(rateAfter(program, amount) * DAY_SECONDS)}</DetailRow>
+        <DetailRow label="Paid a day">{amount === 0n ? "—" : rewardText(perSecond * DAY_SECONDS)}</DetailRow>
         <DetailRow label="Ends">
-          {amount === 0n ? "—" : program.totalStaked === 0n ? `${days} days after the first stake` : formatWhen(now + program.period * 1000)}
+          {amount === 0n ? "—" : program.totalStaked === 0n ? `${inDays(seconds)} days after the first stake` : formatWhen(now + seconds * 1000)}
         </DetailRow>
       </dl>
 
       <div className="space-y-2 text-[13px] leading-relaxed text-ink-2">
         <p>
-          {program.left > 0n ? `What is left and what you add are paid out over a new ${days} days.` : `What you add is paid out over ${days} days.`} Rewards cannot be taken back.
+          {program.left === 0n
+            ? `What you add is paid out over ${days} days.`
+            : what.boosts
+              ? `The daily amount never goes down: a small amount makes the rewards last longer, up to ${days} days from now, and a larger one raises it.`
+              : `What is left and what you add are paid out over a new ${days} days.`}{" "}
+          Rewards cannot be taken back.
         </p>
         {least > 0n ? (
           <p>
