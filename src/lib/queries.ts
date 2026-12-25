@@ -9,7 +9,7 @@ import { loadAusdHoldings, loadAusdReserve, loadAusdSwappable } from "@/swap/aet
 import { loadPool, loadPools, loadPositions, type Pool } from "@/swap/liquidity";
 import { loadV2Pool, loadV2Pools, loadV2Positions } from "@/swap/liquidityV2";
 import { loadV4Pool, loadV4Pools, loadV4Positions } from "@/swap/liquidityV4";
-import { loadPoolsDay } from "@/swap/poolData";
+import { loadPoolHistory, loadPoolsDay, type PoolHistory } from "@/swap/poolData";
 
 /**
  * The data each page reads, in one place: the page uses these, and the header warms the same
@@ -25,6 +25,17 @@ export const poolsDayQuery = (pools: Pool[] | undefined) => ({
   queryKey: ["aether-pools-day", pools?.length ?? 0] as const,
   queryFn: () => loadPoolsDay(pools ?? []),
 });
+
+/** One pool's trades. Reading it again only reads the blocks since. */
+export const poolHistoryQuery = (pool: Pool) => {
+  const queryKey = ["aether-pool-history", pool.id.toLowerCase()] as const;
+  return {
+    queryKey,
+    queryFn: ({ client }: { client: QueryClient }) => loadPoolHistory(pool, client.getQueryData<PoolHistory>(queryKey)),
+    // A failed read has already been to every endpoint.
+    retry: 1,
+  };
+};
 
 /** The pool at an address: a V3 one, or a V2 one when V3's factory does not know it. */
 const loadPoolAt = (address: `0x${string}`): Promise<Pool> =>

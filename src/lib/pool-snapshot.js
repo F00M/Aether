@@ -73,7 +73,7 @@ async function post(url, method, params) {
 }
 
 /** One call, tried on each endpoint in turn until one answers. */
-const rpc = (method, params) => firstAnswer(endpoints(), async url => {
+export const rpc = (method, params) => firstAnswer(endpoints(), async url => {
   try {
     return await post(url, method, params)
   } catch (error) {
@@ -87,6 +87,7 @@ const ethCall = (to, data) => rpc('eth_call', [{ to, data }, 'latest'])
 // ------------------------------------------------------------------ logs
 
 const logLimit = new Map()   // url -> widest range (blocks) it has said it serves
+const logServed = new Map()  // url -> widest range it has served without naming a limit
 
 // Range refusals name the limit as their last number: "up to a 10 block range", "maximum allowed is
 // 500 blocks", "range 199999 exceeds limit of 10000", "maximum block range: 50000".
@@ -126,6 +127,7 @@ async function logsOn(url, filter, from, to) {
     throw error
   }
   if (!Array.isArray(logs)) throw new Error('getLogs answered no list')
+  if (span > (logServed.get(url) ?? 0n)) logServed.set(url, span)
   if (logs.length >= SUSPECT_LOGS && span > MIN_SPLIT_SPAN) {
     const mid = from + span / 2n
     return [...await logsOn(url, filter, from, mid), ...await logsOn(url, filter, mid + 1n, to)]
@@ -134,11 +136,11 @@ async function logsOn(url, filter, from, to) {
 }
 
 /** Every log of `filter` in [from, to], from the first endpoint that can serve the whole range. */
-async function getLogs(filter, from, to) {
+export async function getLogs(filter, from, to) {
   // Endpoints known to serve the widest ranges first, then the unknown ones.
   const urls = endpoints().sort((a, b) => {
-    const la = logLimit.get(a) ?? 0n
-    const lb = logLimit.get(b) ?? 0n
+    const la = logLimit.get(a) ?? logServed.get(a) ?? 0n
+    const lb = logLimit.get(b) ?? logServed.get(b) ?? 0n
     return la === lb ? 0 : la > lb ? -1 : 1
   })
   let lastError = new Error('no endpoint')

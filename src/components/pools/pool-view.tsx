@@ -16,9 +16,9 @@ import { useUsdcPrices } from "@/components/pools/use-usdc-prices";
 import { pageTitle } from "@/components/page";
 import { Segmented } from "@/components/ui/segmented";
 import { compact, formatFigure, formatUsdc, shortenAddress } from "@/lib/format";
-import { poolQuery } from "@/lib/queries";
+import { poolHistoryQuery, poolQuery } from "@/lib/queries";
 import type { Pool, Position } from "@/swap/liquidity";
-import { loadLiquidityProfile, loadPoolHistory } from "@/swap/poolData";
+import { loadLiquidityProfile } from "@/swap/poolData";
 
 const EXPLORER = "https://sepolia.etherscan.io";
 const POOL_REFRESH_MS = 30_000;
@@ -62,7 +62,7 @@ function LoadedPool({ pool }: { pool: Pool }) {
   const orientation = orientationOf(pool);
 
   const key = pool.id.toLowerCase();
-  const history = useQuery({ queryKey: ["aether-pool-history", key], queryFn: () => loadPoolHistory(pool), refetchInterval: HISTORY_REFRESH_MS, staleTime: 60_000 });
+  const history = useQuery({ ...poolHistoryQuery(pool), refetchInterval: HISTORY_REFRESH_MS, staleTime: 60_000 });
   const profile = useQuery({ queryKey: ["aether-pool-liquidity", key], queryFn: () => loadLiquidityProfile(pool), refetchInterval: PROFILE_REFRESH_MS, enabled: pool.version !== "v2" });
   const owned = usePositions(account);
   const mine = owned.positions.filter((position) => position.pool.id.toLowerCase() === key);

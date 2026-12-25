@@ -60,7 +60,17 @@ const ALLOWED_METHODS = new Set([
   "web3_clientVersion",
 ]);
 
-type RpcCall = { method?: unknown; id?: unknown };
+type RpcCall = { method?: unknown; id?: unknown; params?: unknown };
+
+// The endpoint that last served logs over more blocks than the ten nearly all of them allow. It is
+// asked first for the next such range, and for nothing else: it has little to spare.
+let wideLogsServer: string | null = null;
+function asksWideLogs(calls: RpcCall[]): boolean {
+  return calls.some((call) => {
+    const range = Array.isArray(call.params) ? call.params[0] : null;
+    return Number(range?.toBlock) - Number(range?.fromBlock) > 10;
+  });
+}
 
 function methodsAllowed(calls: RpcCall[]): boolean {
   return calls.length > 0 && calls.every((call) => typeof call?.method === "string" && ALLOWED_METHODS.has(call.method));
@@ -99,6 +109,14 @@ export async function POST(request: Request, { params }: { params: Promise<{ sha
   const queue = [...order.filter((url) => !isCoolingDown(url)), ...order.filter(isCoolingDown)];
   const deadline = Date.now() + TOTAL_BUDGET_MS;
 
+  // A call for logs of more blocks than an endpoint serves is refused by most of them, and says nothing
+  // about their health: the next one may serve it.
+  const onlyLogs = calls.every((call) => call.method === "eth_getLogs");
+  const wideLogs = onlyLogs && asksWideLogs(calls);
+  if (wideLogs && wideLogsServer && !isCoolingDown(wideLogsServer)) {
+    queue.sort((a, b) => Number(b === wideLogsServer) - Number(a === wideLogsServer));
+  }
+  let refused = false;
   let lastError: unknown = null;
   for (const url of queue) {
     const left = deadline - Date.now();
@@ -111,13 +129,23 @@ export async function POST(request: Request, { params }: { params: Promise<{ sha
         signal: AbortSignal.timeout(Math.min(UPSTREAM_TIMEOUT_MS, left)),
       });
       if (!upstream.ok) {
-        cooldown.set(url, Date.now() + COOLDOWN_MS);
+        // A 400 is about this request. Benching for it once took a dozen healthy endpoints out for a
+        // minute, and everything else then went to the few that were left.
+        if (upstream.status === 400) refused = true;
+        else cooldown.set(url, Date.now() + COOLDOWN_MS);
         lastError = new Error(`upstream ${upstream.status}`);
         continue;
       }
       cooldown.delete(url);
+      const answer = await upstream.text();
+      if (onlyLogs && /^\s*\[?\s*\{[^[\]]*"error"\s*:/.test(answer.slice(0, 300))) {
+        refused = true;
+        lastError = new Error("logs refused");
+        continue;
+      }
+      if (wideLogs) wideLogsServer = url;
       // Relayed as-is minus upstream headers, so nothing about the provider leaks to the browser.
-      return new Response(await upstream.text(), {
+      return new Response(answer, {
         status: 200,
         headers: { "content-type": "application/json", "cache-control": "no-store" },
       });
@@ -126,6 +154,8 @@ export async function POST(request: Request, { params }: { params: Promise<{ sha
       lastError = error;
     }
   }
+  // Every endpoint has been asked: the other shards would only ask them again.
+  if (onlyLogs && refused) return json({ error: "logs_refused" }, 400);
   console.error("[api/rpc] every upstream failed:", lastError);
   return json({ error: "upstream_unavailable" }, 502);
 }

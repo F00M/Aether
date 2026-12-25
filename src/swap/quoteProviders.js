@@ -308,6 +308,8 @@ function shardedTransport() {
         // The app's own proxy counts every shard against one budget: the next shard would refuse too,
         // and asking all of them turned one refusal into dozens of requests. Nor is the endpoint at fault.
         if (res.status === 429 && text.includes('"rate_limited"')) throw Object.assign(new Error('HTTP 429'), { final: true })
+        // It also asks every endpoint for logs before it gives up on them.
+        if (text.includes('"logs_refused"')) throw Object.assign(new Error('HTTP 400'), { final: true })
         if (res.status !== 400) strikeUrl(url, { dead: res.status === 401 || res.status === 403 || DEAD_RE.test(text), sentAt: startedAt })
         throw new Error(`HTTP ${res.status}`)
       }
@@ -619,6 +621,8 @@ export function v4PoolKnownLive(pool) {
 
 // How many blocks one window of a split log query spans.
 const LOG_WINDOW = 45_000n
+/** What several endpoints serve, for a query short enough to be split into that many more. */
+export const SMALL_LOG_WINDOW = 9_999n
 
 export async function getLatestBlockNumber() {
   return client.getBlockNumber().catch(() => 0n)
@@ -666,8 +670,8 @@ export async function fetchEventLogs({ address, event, args, fromBlock, toBlock,
 // viem against 6ms sliced by hand (the page froze for those two seconds on the first quote, and for
 // far longer on a phone). A caller that only wants a few fixed fields reads them off the hex itself.
 // `topics` filters on the indexed fields after the event's own topic (null = any), see addressTopic.
-/** @param {{ address: any, topic0: string | string[], topics?: (string | string[] | null)[], fromBlock: bigint, toBlock: bigint, windowFloor?: bigint }} filter */
-export async function fetchRawLogs({ address, topic0, topics = [], fromBlock, toBlock, windowFloor = fromBlock }) {
+/** @param {{ address: any, topic0: string | string[], topics?: (string | string[] | null)[], fromBlock: bigint, toBlock: bigint, windowFloor?: bigint, window?: bigint }} filter */
+export async function fetchRawLogs({ address, topic0, topics = [], fromBlock, toBlock, windowFloor = fromBlock, window = LOG_WINDOW }) {
   if (fromBlock > toBlock) return { logs: [], complete: true }
   const query = (from, to) => client.request({
     method: 'eth_getLogs',
@@ -678,8 +682,8 @@ export async function fetchRawLogs({ address, topic0, topics = [], fromBlock, to
   } catch {
     const floor = windowFloor > fromBlock ? windowFloor : fromBlock
     const ranges = []
-    for (let to = toBlock; to > floor; to -= (LOG_WINDOW + 1n)) {
-      const from = to - LOG_WINDOW > floor ? to - LOG_WINDOW : floor
+    for (let to = toBlock; to > floor; to -= (window + 1n)) {
+      const from = to - window > floor ? to - window : floor
       ranges.push([from, to])
     }
     return readWindows(ranges, query)

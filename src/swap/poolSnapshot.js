@@ -49,6 +49,17 @@ export function fetchServerV4Pools() {
   return getJson('/api/pool-snapshot/v4', V4_POOLS_FETCH_TIMEOUT_MS)
 }
 
+const HISTORY_FETCH_TIMEOUT_MS = 12_000
+
+/**
+ * A pool's trades over the last HISTORY_DAYS as the server holds them (see lib/pool-history.js), or null.
+ * @returns {Promise<{ from: number, to: number, fromTime: number, toTime: number, rows: import('./swapEvents').SwapRow[] } | null>}
+ */
+export async function fetchServerPoolHistory(id) {
+  const body = await getJson(`/api/pool-history/${id.toLowerCase()}`, HISTORY_FETCH_TIMEOUT_MS)
+  return body?.v === 1 && Array.isArray(body.rows) ? body : null
+}
+
 const CORE_FETCH_TIMEOUT_MS = 5_000
 let coreRequest = null
 
