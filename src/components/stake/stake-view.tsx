@@ -7,6 +7,7 @@ import { useAccount } from "wagmi";
 import { accentButton, card, outlineButton } from "@/components/pools/pool-parts";
 import { TxNotice } from "@/components/pools/tx-state";
 import { useUsdcPrices } from "@/components/pools/use-usdc-prices";
+import { FundSection } from "@/components/stake/fund-form";
 import { StakeForm } from "@/components/stake/stake-form";
 import { StakePrograms } from "@/components/stake/stake-programs";
 import { amountText, rewardText, useStakingTransaction } from "@/components/stake/stake-transaction";
@@ -60,12 +61,13 @@ function StakeProgram({ what }: { what: Stakeable }) {
 
   const { position } = staking.data;
   return (
-    <div className="animate-rise grid grid-cols-1 items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,440px)] lg:grid-rows-[auto_1fr]">
-      <section className={`${card} min-w-0 p-4 sm:p-5 lg:col-start-2 lg:row-span-2 lg:row-start-1`}>
+    <div className="animate-rise grid grid-cols-1 items-start gap-4 sm:gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,440px)] lg:grid-rows-[auto_auto_1fr]">
+      <section className={`${card} min-w-0 p-4 sm:p-5 lg:col-start-2 lg:row-span-3 lg:row-start-1`}>
         <StakeForm key={address ?? "none"} what={what} staking={staking.data} />
       </section>
       <PositionSection key={`position-${address ?? "none"}`} what={what} staking={staking.data} loading={Boolean(address) && !position} />
       <RewardsSection what={what} staking={staking.data} />
+      <FundSection what={what} staking={staking.data} />
     </div>
   );
 }

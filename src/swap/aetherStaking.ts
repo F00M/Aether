@@ -56,6 +56,8 @@ const STAKING_ABI = parseAbi([
   "function stakedOf(address account) view returns (uint256)",
   "function earned(address account) view returns (uint256)",
   "function program() view returns (uint256 perSecond, uint256 left, uint256 ends)",
+  "function period() view returns (uint256)",
+  "function fund(uint256 amount)",
   "function stake(uint256 amount)",
   "function stakeWithPermit(uint256 amount, uint256 deadline, uint8 v, bytes32 r, bytes32 s)",
   "function unstake(uint256 amount)",
@@ -73,6 +75,8 @@ export type StakingProgram = {
   left: bigint;
   /** When it runs out, in seconds. While nobody stakes it waits, and this moves on with the clock. */
   ends: number;
+  /** How long a budget is spread over, in seconds. */
+  period: number;
 };
 export type StakingPosition = { balance: bigint; staked: bigint; earned: bigint };
 
@@ -89,6 +93,24 @@ export function stakingApr({ perSecond }: StakingProgram, stakedValue: number | 
   const yearly = Number(formatUnits(perSecond * DAY_SECONDS * 365n, AETHER.decimals)) * aetherPrice;
   return (yearly / stakedValue) * 100;
 }
+
+// How much later than now an addition may land and still be enough.
+const FUNDING_MARGIN = 600n;
+
+/**
+ * The least AETHER that can be added to a budget. An addition is spread together with what is left over
+ * a whole new period, and the contract refuses one that would bring the daily amount down: it has to
+ * make up for the time that has already gone. Any amount will do once the budget is spent.
+ */
+export function leastFunding({ perSecond, left, period }: StakingProgram): bigint {
+  if (perSecond === 0n) return 0n;
+  const whole = BigInt(period);
+  const gone = whole - left / perSecond + FUNDING_MARGIN;
+  return (perSecond + 1n) * (gone < whole ? gone : whole);
+}
+
+/** The AETHER paid out every second once this much is added. */
+export const rateAfter = ({ left, period }: StakingProgram, amount: bigint): bigint => (left + amount) / BigInt(period);
 
 export type Staking = {
   program: StakingProgram;
@@ -115,17 +137,18 @@ export async function loadStaking({ id, contract, token }: Stakeable, account: `
   const reads = [
     { ...staking, functionName: "totalStaked" },
     { ...staking, functionName: "program" },
+    { ...staking, functionName: "period" },
     { ...staking, functionName: "stakedOf", args: [who] },
     { ...staking, functionName: "earned", args: [who] },
     { address: token.address, abi: erc20Abi, functionName: "balanceOf", args: [who] },
   ] as const;
   try {
-    const [totalStaked, [perSecond, left, ends], staked, earned, balance, supply, held] =
+    const [totalStaked, [perSecond, left, ends], period, staked, earned, balance, supply, held] =
       id === "lp"
         ? await client.multicall({ allowFailure: false, contracts: [...reads, { ...pool, functionName: "totalSupply" }, { ...pool, functionName: "getReserves" }] })
         : [...(await client.multicall({ allowFailure: false, contracts: reads })), null, null];
     return {
-      program: { totalStaked, perSecond, left, ends: Number(ends) },
+      program: { totalStaked, perSecond, left, ends: Number(ends), period: Number(period) },
       position: account ? { balance, staked, earned } : null,
       pool: supply === null || held === null ? null : { supply, held: [held[0], held[1]] },
     };
@@ -134,6 +157,10 @@ export async function loadStaking({ id, contract, token }: Stakeable, account: `
     throw error;
   }
 }
+
+/** The AETHER the contract may already take from a wallet for its budget. */
+export const fundingAllowance = ({ contract }: Stakeable, account: `0x${string}`): Promise<bigint> =>
+  client.readContract({ address: AETHER.address as `0x${string}`, abi: erc20Abi, functionName: "allowance", args: [account, contract] });
 
 /** What the wallet has to sign to stake. */
 export const stakeTerms = ({ contract, token, domain }: Stakeable): PermitTerms => ({ token: token.address, symbol: token.symbol, spender: contract, domain });
@@ -159,3 +186,5 @@ export const unstakeCall = (what: Stakeable, amount: bigint) => call(what, encod
 export const claimCall = (what: Stakeable) => call(what, encodeFunctionData({ abi: STAKING_ABI, functionName: "claim" }));
 /** Takes out the whole stake and the rewards with it. */
 export const exitCall = (what: Stakeable) => call(what, encodeFunctionData({ abi: STAKING_ABI, functionName: "exit" }));
+/** Adds to the rewards. Anyone may, and nobody can take them out again. */
+export const fundCall = (what: Stakeable, amount: bigint) => call(what, encodeFunctionData({ abi: STAKING_ABI, functionName: "fund", args: [amount] }));

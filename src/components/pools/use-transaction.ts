@@ -19,6 +19,8 @@ type Call = { to: `0x${string}`; data: `0x${string}` };
 type Prepared = { call: Call; afterApproval?: boolean };
 /** Lets the token of `terms` be taken, for exactly `amount`. */
 type Allow = (terms: PermitTerms, amount: bigint) => Promise<{ permit: PermitWithDeadline | null; approved: boolean }>;
+/** The same with an approval, for a call that takes no signed permit. */
+type Approve = ReturnType<typeof useApproval>;
 
 export type Transaction = {
   submitted: string;
@@ -28,7 +30,7 @@ export type Transaction = {
   detail: string;
   /** The same once it has landed, where only the receipt tells the exact amount. */
   settled?: (logs: Log[]) => string;
-  prepare: (wallet: { account: `0x${string}`; allow: Allow }) => Prepared | Promise<Prepared>;
+  prepare: (wallet: { account: `0x${string}`; allow: Allow; approve: Approve }) => Prepared | Promise<Prepared>;
 };
 
 /**
@@ -75,7 +77,7 @@ export function useTransaction(refresh: (queryClient: QueryClient) => void) {
         return false;
       }
       setTx({ kind: "working", label: "Checking…" });
-      const { call, afterApproval } = await prepare({ account: address, allow: allowFrom(address) });
+      const { call, afterApproval } = await prepare({ account: address, allow: allowFrom(address), approve });
       setTx({ kind: "working", label: "Checking…" });
       const gas = await gasToSend(publicClient, { account: address, ...call }, { afterApproval, refusal: "This would fail right now. Try again in a few seconds." });
       setTx({ kind: "working", label: "Confirm in your wallet…" });

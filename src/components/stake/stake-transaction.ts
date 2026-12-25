@@ -4,13 +4,13 @@ import { useTransaction } from "@/components/pools/use-transaction";
 import { formatAmount } from "@/lib/format";
 import { refreshAfterStaking } from "@/lib/queries";
 import { AETHER } from "@/swap/aetherLock";
-import { claimCall, claimedIn, exitCall, stakeCall, stakeTerms, unstakeCall, type Stakeable } from "@/swap/aetherStaking";
+import { claimCall, claimedIn, exitCall, fundCall, fundingAllowance, stakeCall, stakeTerms, unstakeCall, type Stakeable } from "@/swap/aetherStaking";
 
 /** "12.5 aUSD": an amount of any token. */
 export const amountText = ({ symbol, decimals }: { symbol: string; decimals: number }, amount: bigint) => `${formatAmount(Number(formatUnits(amount, decimals)))} ${symbol}`;
 export const rewardText = (amount: bigint) => amountText(AETHER, amount);
 
-/** Stakes, takes the stake out again, or claims the AETHER it has earned. */
+/** Stakes, takes the stake out again, claims the AETHER it has earned, or adds AETHER to the rewards. */
 export function useStakingTransaction(what: Stakeable) {
   const { send, ...rest } = useTransaction(refreshAfterStaking(what));
   const stakedText = (amount: bigint) => amountText(what.token, amount);
@@ -46,6 +46,18 @@ export function useStakingTransaction(what: Stakeable) {
         // Rewards kept coming in until it was mined.
         settled: (logs) => rewardText(claimedIn(what, logs)),
         prepare: () => ({ call: claimCall(what) }),
+      }),
+    fund: (amount: bigint) =>
+      send({
+        submitted: "Rewards submitted",
+        confirmed: "Rewards added",
+        failed: "Adding rewards failed",
+        detail: rewardText(amount),
+        prepare: async ({ account, approve }) => {
+          const approves = (await fundingAllowance(what, account)) < amount;
+          if (approves) await approve({ token: AETHER.address as `0x${string}`, symbol: AETHER.symbol, spender: what.contract, amount });
+          return { call: fundCall(what, amount), afterApproval: approves };
+        },
       }),
   };
 }

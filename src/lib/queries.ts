@@ -4,6 +4,7 @@ import { loadSwaps } from "@/swap/activity";
 import { forgetAetherFee } from "@/swap/aetherFee";
 import { loadDividends, loadDividendTotals } from "@/swap/aetherDividends";
 import { loadLockPosition, loadLockTerms } from "@/swap/aetherLock";
+import { loadOwner } from "@/swap/aetherOwner";
 import { loadStaking, type Stakeable } from "@/swap/aetherStaking";
 import { loadAusdHoldings, loadAusdReserve, loadAusdSwappable } from "@/swap/aetherUsd";
 import { loadHoldings } from "@/swap/holdings";
@@ -102,6 +103,9 @@ export const stakingQuery = (what: Stakeable, account: `0x${string}` | undefined
   queryKey: ["aether-staking", what.id, account?.toLowerCase() ?? null] as const,
   queryFn: () => loadStaking(what, account),
 });
+
+/** Who owns Aether: read once, as it hardly ever changes. */
+export const ownerQuery = () => ({ queryKey: ["aether-owner"] as const, queryFn: loadOwner, staleTime: Infinity });
 
 // The endpoints learn of a block up to a few seconds apart, and the one that served the receipt is
 // not always the one that is read next: what it answers can still be from before the transaction.
