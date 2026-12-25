@@ -1,8 +1,9 @@
 "use client";
 
+import type { ReactNode } from "react";
 import { formatUnits } from "viem";
 
-import { TokenIcon, type TokenLike } from "@/components/ui/token-icon";
+import type { TokenLike } from "@/components/ui/token-icon";
 import { sanitizeAmount } from "@/lib/amount-input";
 import { formatAmount } from "@/lib/format";
 
@@ -10,13 +11,15 @@ import { formatAmount } from "@/lib/format";
 export function AmountField({
   label,
   token,
+  icon,
   value,
   onChange,
   available,
   disabled = false,
 }: {
   label: string;
-  token: TokenLike;
+  token: Pick<TokenLike, "symbol" | "decimals">;
+  icon: ReactNode;
   value: string;
   onChange: (value: string) => void;
   /** null until it is known. */
@@ -55,7 +58,7 @@ export function AmountField({
           className="amount-input min-w-0 flex-1 bg-transparent text-[22px] outline-none placeholder:text-ink-3 disabled:cursor-not-allowed"
         />
         <span className="flex shrink-0 items-center gap-1.5 text-[14px] font-medium">
-          <TokenIcon token={token} size="sm" />
+          {icon}
           {token.symbol}
         </span>
       </div>

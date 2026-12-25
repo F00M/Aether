@@ -7,12 +7,12 @@ import { parseUnits } from "viem";
 import { useAccount } from "wagmi";
 
 import { TxNotice } from "@/components/pools/tx-state";
-import { rewardText, stakedText, useStakingTransaction } from "@/components/stake/stake-transaction";
+import { StakeIcon } from "@/components/stake/stake-icon";
+import { amountText, rewardText, useStakingTransaction } from "@/components/stake/stake-transaction";
 import { AmountField } from "@/components/ui/amount-field";
 import { DetailRow } from "@/components/ui/detail-row";
 import { Segmented } from "@/components/ui/segmented";
-import { DAY_SECONDS, type Staking } from "@/swap/aetherStaking";
-import { AUSD } from "@/swap/aetherUsd";
+import { DAY_SECONDS, madeOf, type Stakeable, type Staking } from "@/swap/aetherStaking";
 
 type Mode = "stake" | "unstake";
 const MODES = [
@@ -20,20 +20,21 @@ const MODES = [
   { value: "unstake", label: "Unstake" },
 ] as const;
 
-/** Stakes aUSD or takes it out: the same amount field, and what it earns or gives back. */
-export function StakeForm({ staking: latest }: { staking: Staking }) {
+/** Stakes or takes the stake out: the same amount field, and what it earns or gives back. */
+export function StakeForm({ what, staking: latest }: { what: Stakeable; staking: Staking }) {
   const { address } = useAccount();
   const { openConnectModal } = useConnectModal();
-  const { tx, busy, wrongNetwork, stake, unstake, reset } = useStakingTransaction();
+  const { tx, busy, wrongNetwork, stake, unstake, reset } = useStakingTransaction(what);
   const [mode, setMode] = useState<Mode>("stake");
   const [text, setText] = useState("");
 
   // What the form went by when it was sent: once it is mined, the latest already has the amount in it.
   const [sent, setSent] = useState<Staking | null>(null);
   const { program, position } = sent ?? latest;
+  const stakedText = (value: bigint) => amountText(what.token, value);
 
   const staking = mode === "stake";
-  const amount = parseUnits(text || "0", AUSD.decimals);
+  const amount = parseUnits(text || "0", what.token.decimals);
   const available = position ? (staking ? position.balance : position.staked) : null;
   const short = available !== null && amount > available;
   const everything = !staking && position !== null && amount === position.staked && position.earned > 0n;
@@ -57,11 +58,14 @@ export function StakeForm({ staking: latest }: { staking: Staking }) {
     setSent(null);
   };
 
+  /** Where to get some of what is staked. */
+  const source = what.id === "lp" ? { href: `/pools/${what.token.address}`, text: "Add liquidity to get LP tokens" } : { href: "/ausd", text: `Mint ${what.token.symbol} with USDC` };
+
   const label = () => {
     if (!address) return "Connect wallet";
     if (wrongNetwork) return "Switch to Sepolia";
     if (amount === 0n) return "Enter an amount";
-    if (short) return staking ? `Insufficient ${AUSD.symbol}` : "More than you have staked";
+    if (short) return staking ? `Insufficient ${what.token.symbol}` : "More than you have staked";
     return staking ? "Stake" : "Unstake";
   };
   const disabled = busy || (Boolean(address) && !wrongNetwork && (amount === 0n || short || !position));
@@ -81,7 +85,8 @@ export function StakeForm({ staking: latest }: { staking: Staking }) {
 
       <AmountField
         label={staking ? "You stake" : "You unstake"}
-        token={AUSD}
+        token={what.token}
+        icon={<StakeIcon what={what} size="sm" />}
         value={text}
         onChange={type}
         available={available === null ? null : { label: staking ? "Balance" : "Staked", amount: available }}
@@ -89,6 +94,13 @@ export function StakeForm({ staking: latest }: { staking: Staking }) {
       />
 
       <dl className="space-y-2 text-[13px]">
+        {what.made.length > 1 ? (
+          <DetailRow label="Worth">
+            {madeOf(what, latest, amount)
+              .map((part) => amountText(part.token, part.amount))
+              .join(" + ")}
+          </DetailRow>
+        ) : null}
         {staking ? (
           <DetailRow label="You earn">{rewardText(daily)} a day</DetailRow>
         ) : (
@@ -114,8 +126,8 @@ export function StakeForm({ staking: latest }: { staking: Staking }) {
         </button>
         {staking && !busy && position?.balance === 0n ? (
           <p className="text-center text-[13px] text-ink-2">
-            <Link href="/ausd" className="underline decoration-line-2 underline-offset-2 transition-colors hover:text-accent">
-              Mint {AUSD.symbol} with USDC
+            <Link href={source.href} className="underline decoration-line-2 underline-offset-2 transition-colors hover:text-accent">
+              {source.text}
             </Link>
           </p>
         ) : null}

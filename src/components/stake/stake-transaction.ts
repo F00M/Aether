@@ -4,15 +4,16 @@ import { useTransaction } from "@/components/pools/use-transaction";
 import { formatAmount } from "@/lib/format";
 import { refreshAfterStaking } from "@/lib/queries";
 import { AETHER } from "@/swap/aetherLock";
-import { AUSD_TERMS, claimCall, claimedIn, exitCall, stakeCall, unstakeCall } from "@/swap/aetherStaking";
-import { AUSD } from "@/swap/aetherUsd";
+import { claimCall, claimedIn, exitCall, stakeCall, stakeTerms, unstakeCall, type Stakeable } from "@/swap/aetherStaking";
 
-export const stakedText = (amount: bigint) => `${formatAmount(Number(formatUnits(amount, AUSD.decimals)))} ${AUSD.symbol}`;
-export const rewardText = (amount: bigint) => `${formatAmount(Number(formatUnits(amount, AETHER.decimals)))} ${AETHER.symbol}`;
+/** "12.5 aUSD": an amount of any token. */
+export const amountText = ({ symbol, decimals }: { symbol: string; decimals: number }, amount: bigint) => `${formatAmount(Number(formatUnits(amount, decimals)))} ${symbol}`;
+export const rewardText = (amount: bigint) => amountText(AETHER, amount);
 
-/** Stakes aUSD, takes it out again, or claims the AETHER it has earned. */
-export function useStakingTransaction() {
-  const { send, ...rest } = useTransaction(refreshAfterStaking);
+/** Stakes, takes the stake out again, or claims the AETHER it has earned. */
+export function useStakingTransaction(what: Stakeable) {
+  const { send, ...rest } = useTransaction(refreshAfterStaking(what));
+  const stakedText = (amount: bigint) => amountText(what.token, amount);
   return {
     ...rest,
     stake: (amount: bigint) =>
@@ -22,8 +23,8 @@ export function useStakingTransaction() {
         failed: "Stake failed",
         detail: stakedText(amount),
         prepare: async ({ allow }) => {
-          const { permit, approved } = await allow(AUSD_TERMS, amount);
-          return { call: stakeCall(amount, permit), afterApproval: approved };
+          const { permit, approved } = await allow(stakeTerms(what), amount);
+          return { call: stakeCall(what, amount, permit), afterApproval: approved };
         },
       }),
     /** `everything` takes the rewards out along with the whole stake. */
@@ -33,8 +34,8 @@ export function useStakingTransaction() {
         confirmed: "Unstaked",
         failed: "Unstake failed",
         detail: stakedText(amount),
-        settled: everything ? (logs) => `${stakedText(amount)} + ${rewardText(claimedIn(logs))}` : undefined,
-        prepare: () => ({ call: everything ? exitCall() : unstakeCall(amount) }),
+        settled: everything ? (logs) => `${stakedText(amount)} + ${rewardText(claimedIn(what, logs))}` : undefined,
+        prepare: () => ({ call: everything ? exitCall(what) : unstakeCall(what, amount) }),
       }),
     claim: (amount: bigint) =>
       send({
@@ -43,8 +44,8 @@ export function useStakingTransaction() {
         failed: "Claim failed",
         detail: rewardText(amount),
         // Rewards kept coming in until it was mined.
-        settled: (logs) => rewardText(claimedIn(logs)),
-        prepare: () => ({ call: claimCall() }),
+        settled: (logs) => rewardText(claimedIn(what, logs)),
+        prepare: () => ({ call: claimCall(what) }),
       }),
   };
 }

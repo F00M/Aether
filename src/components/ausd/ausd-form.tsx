@@ -69,6 +69,7 @@ export function AusdForm({ holdings, paused }: { holdings: AusdHoldings | null; 
       <AmountField
         label="You pay"
         token={pay}
+        icon={<TokenIcon token={pay} size="sm" />}
         value={text}
         onChange={type}
         available={balance === null ? null : { label: "Balance", amount: balance }}

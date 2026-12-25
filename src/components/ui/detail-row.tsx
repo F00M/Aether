@@ -20,12 +20,13 @@ export function FactRow({ label, children }: { label: string; children: ReactNod
   );
 }
 
-/** A card's headline value under its name; the list lays out several side by side. */
-export function Figure({ label, children }: { label: string; children: ReactNode }) {
+/** A card's headline value under its name, and what else there is to say of it; the list lays out several side by side. */
+export function Figure({ label, note, children }: { label: string; note?: string; children: ReactNode }) {
   return (
     <div className="min-w-0">
       <dt className="text-[13px] text-ink-2">{label}</dt>
       <dd className="nums mt-0.5 truncate text-[22px] font-semibold tracking-[-0.02em] text-ink">{children}</dd>
+      {note ? <dd className="nums mt-1 text-[13px] text-ink-2">{note}</dd> : null}
     </div>
   );
 }

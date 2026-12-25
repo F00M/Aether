@@ -14,6 +14,7 @@ import { RemoveLiquidityModal } from "@/components/pools/remove-liquidity-modal"
 import { usePositions } from "@/components/pools/use-positions";
 import { useUsdcPrices } from "@/components/pools/use-usdc-prices";
 import { pageTitle } from "@/components/page";
+import { PoolStakeLink } from "@/components/stake/pool-stake-link";
 import { Segmented } from "@/components/ui/segmented";
 import { compact, formatFigure, formatUsdc, shortenAddress } from "@/lib/format";
 import { poolHistoryQuery, poolQuery } from "@/lib/queries";
@@ -122,6 +123,7 @@ function LoadedPool({ pool }: { pool: Pool }) {
                 : "The last trade emptied this pool and left it without a usable price. Anything deposited now would be sold at that price, so deposits are off."}
             </p>
           )}
+          <PoolStakeLink poolId={pool.id} account={account} />
         </section>
 
         <div className="contents">

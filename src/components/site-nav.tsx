@@ -16,6 +16,7 @@ const PAGES: { label: string; href: string; icon: ReactNode }[] = [
   { label: "Lock", href: "/lock", icon: <path d="M6.6 8.8V6.4a3.4 3.4 0 0 1 6.8 0v2.4M5.6 8.8h8.8a1.4 1.4 0 0 1 1.4 1.4v5a1.4 1.4 0 0 1-1.4 1.4H5.6a1.4 1.4 0 0 1-1.4-1.4v-5a1.4 1.4 0 0 1 1.4-1.4ZM10 11.8v1.8" /> },
   { label: "aUSD", href: "/ausd", icon: <path d="M10 3.3a6.7 6.7 0 1 1 0 13.4 6.7 6.7 0 0 1 0-13.4ZM12.1 8.1c-.4-.7-1.2-1.1-2.1-1.1-1.2 0-2.1.6-2.1 1.5 0 2.1 4.3 1 4.3 3.1 0 .9-1 1.5-2.2 1.5-1 0-1.8-.4-2.2-1.1M10 5.9V7M10 13.1v1.1" /> },
   { label: "Stake", href: "/stake", icon: <path d="M10 3.4 16.4 6.7 10 10 3.6 6.7ZM3.6 10 10 13.3 16.4 10M3.6 13.3 10 16.6 16.4 13.3" /> },
+  { label: "Portfolio", href: "/portfolio", icon: <path d="M15 6.6V5.2a1.4 1.4 0 0 0-1.4-1.4H5a1.4 1.4 0 0 0 0 2.8h9.9a1.4 1.4 0 0 1 1.4 1.4v6.8a1.4 1.4 0 0 1-1.4 1.4H5a1.4 1.4 0 0 1-1.4-1.4V5.2M13.2 11.4h.01" /> },
   { label: "Stats", href: "/stats", icon: <path d="M4 16.2v-5M10 16.2V3.8M16 16.2V8" /> },
 ];
 
@@ -138,13 +139,14 @@ function PageLinks({ layout, onNavigate }: { layout: "rail" | "drawer"; onNaviga
   // demand: the menu ships on every page and shouldn't carry the pool and history readers.
   const warm = (href: string) => {
     if (href === "/") return;
-    void import("@/lib/queries").then(({ ausdReserveQuery, dividendsQuery, dividendTotalsQuery, stakingQuery, lockTermsQuery, poolsQuery, positionsQuery, statsQuery, v2PoolsQuery, v2PositionsQuery, v4PoolsQuery, v4PositionsQuery }) => {
-      // The stats value tokens at the prices of the pools.
-      if (href === "/pools" || href === "/stats") {
+    void Promise.all([import("@/lib/queries"), import("@/swap/aetherStaking")]).then(([{ ausdReserveQuery, dividendsQuery, dividendTotalsQuery, holdingsQuery, stakingQuery, lockTermsQuery, poolsQuery, positionsQuery, statsQuery, v2PoolsQuery, v2PositionsQuery, v4PoolsQuery, v4PositionsQuery }, { STAKEABLES }]) => {
+      if (href === "/portfolio" && !address) return;
+      // The stats and the portfolio value tokens at the prices of the pools.
+      if (href === "/pools" || href === "/stats" || href === "/portfolio") {
         void queryClient.prefetchQuery(v2PoolsQuery());
         void queryClient.prefetchQuery(poolsQuery());
         void queryClient.prefetchQuery(v4PoolsQuery());
-        if (href === "/pools" && address) {
+        if (href !== "/stats" && address) {
           void queryClient.prefetchQuery(v2PositionsQuery(address));
           void queryClient.prefetchQuery(positionsQuery(address));
           void queryClient.prefetchQuery(v4PositionsQuery(address));
@@ -154,13 +156,19 @@ function PageLinks({ layout, onNavigate }: { layout: "rail" | "drawer"; onNaviga
         void queryClient.prefetchQuery(lockTermsQuery());
         void queryClient.prefetchQuery(dividendsQuery(address));
       }
+      if (href === "/portfolio") {
+        void queryClient.prefetchQuery(holdingsQuery(address));
+        void queryClient.prefetchQuery(lockTermsQuery());
+        for (const what of STAKEABLES) void queryClient.prefetchQuery(stakingQuery(what, address));
+        void queryClient.prefetchQuery(dividendsQuery(address));
+      }
       if (href === "/ausd") void queryClient.prefetchQuery(ausdReserveQuery());
-      if (href === "/stake") void queryClient.prefetchQuery(stakingQuery(address));
+      if (href === "/stake") for (const what of STAKEABLES) void queryClient.prefetchQuery(stakingQuery(what, address));
       if (href === "/stats") {
         void queryClient.prefetchQuery(statsQuery());
         void queryClient.prefetchQuery(dividendsQuery(undefined));
         void queryClient.prefetchQuery(dividendTotalsQuery());
-        void queryClient.prefetchQuery(stakingQuery(undefined));
+        for (const what of STAKEABLES) void queryClient.prefetchQuery(stakingQuery(what, undefined));
       }
     });
   };

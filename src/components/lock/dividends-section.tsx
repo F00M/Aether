@@ -4,13 +4,13 @@ import { useQuery } from "@tanstack/react-query";
 import { formatUnits } from "viem";
 import { useAccount } from "wagmi";
 
+import { paidText, useDividendsTransaction } from "@/components/lock/dividends-transaction";
 import { accentButton, card, outlineButton } from "@/components/pools/pool-parts";
 import { TxNotice } from "@/components/pools/tx-state";
-import { useTransaction } from "@/components/pools/use-transaction";
 import { ContractLink, FactRow, Figure } from "@/components/ui/detail-row";
 import { formatAmount, formatPercent, formatWhen, shortenAddress } from "@/lib/format";
-import { dividendsQuery, refreshAfterDividends } from "@/lib/queries";
-import { claimDividendsCall, DIVIDENDS_ADDRESS, dividendsClaimedIn, dividendShare } from "@/swap/aetherDividends";
+import { dividendsQuery } from "@/lib/queries";
+import { DIVIDENDS_ADDRESS, dividendShare } from "@/swap/aetherDividends";
 import { AETHER } from "@/swap/aetherLock";
 import { AUSD } from "@/swap/aetherUsd";
 
@@ -24,8 +24,6 @@ export const shareText = (share: bigint, total: bigint) => {
   return percent < 0.01 ? "<0.01%" : formatPercent(percent);
 };
 
-const paidText = (amount: bigint) => `${formatAmount(Number(formatUnits(amount, AUSD.decimals)))} ${AUSD.symbol}`;
-
 /** The part of the swap fees that goes to those who lock, and claiming it. Not there while it is not deployed. */
 export function DividendsSection() {
   const { address } = useAccount();
@@ -35,7 +33,7 @@ export function DividendsSection() {
     // Another wallet changes only the position: the rest stays on screen while that is read.
     placeholderData: (previous) => previous && { ...previous, position: null },
   });
-  const { tx, busy, wrongNetwork, send } = useTransaction(refreshAfterDividends);
+  const { tx, busy, wrongNetwork, claim } = useDividendsTransaction();
   const frame = `${card} min-w-0 px-4 pb-3 pt-3.5 sm:px-5 lg:col-start-1 lg:row-start-2`;
 
   if (isPending) return <div className={`${card} skeleton h-[311px] lg:col-start-1 lg:row-start-2`} aria-label="Loading" />;
@@ -59,16 +57,6 @@ export function DividendsSection() {
     if (address && !position) return <span className="skeleton inline-block h-6 w-24 rounded align-middle" aria-label="Loading" />;
     return value ?? "—";
   };
-  const claim = (amount: bigint) =>
-    send({
-      submitted: "Claim submitted",
-      confirmed: "Claimed",
-      failed: "Claim failed",
-      detail: paidText(amount),
-      // More may have been paid in before it was mined.
-      settled: (logs) => paidText(dividendsClaimedIn(logs)),
-      prepare: () => ({ call: claimDividendsCall() }),
-    });
 
   return (
     <section className={frame}>

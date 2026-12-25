@@ -1,6 +1,5 @@
 "use client";
 
-import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useAccount } from "wagmi";
 
@@ -10,6 +9,7 @@ import { useLockTransaction } from "@/components/lock/lock-transaction";
 import { card, outlineButton } from "@/components/pools/pool-parts";
 import { TxNotice } from "@/components/pools/tx-state";
 import { Figure } from "@/components/ui/detail-row";
+import { useNow } from "@/hooks/useNow";
 import { formatAmount, formatFee, formatWhen } from "@/lib/format";
 import { lockPositionQuery, lockTermsQuery } from "@/lib/queries";
 import { AETHER, cancelUnlockCall, discountFor, feeAfter, withdrawCall, type LockPosition, type LockTerms } from "@/swap/aetherLock";
@@ -19,16 +19,6 @@ const REFRESH_MS = 30_000;
 
 /** Whole tokens read in full: a tier is "1,000,000", not "1.00M". */
 const formatLocked = (amount: bigint) => formatAmount(Number(formatUnits(amount, AETHER.decimals)));
-
-/** The clock, for telling a wait that is over from one that is not. */
-function useNow(): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 10_000);
-    return () => clearInterval(timer);
-  }, []);
-  return now;
-}
 
 export function LockView() {
   const { address } = useAccount();

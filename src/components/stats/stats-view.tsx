@@ -1,17 +1,20 @@
 "use client";
 
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { keepPreviousData, useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useIsFetching, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { formatUnits } from "viem";
 
 import { useUsdcPrices } from "@/components/pools/use-usdc-prices";
 import { ColumnChart, ColumnTable, type ColumnDatum } from "@/components/stats/column-chart";
+import { valueOf } from "@/components/stake/stake-value";
 import { Segmented } from "@/components/ui/segmented";
+import { ShowMore } from "@/components/ui/show-more";
 import { TokenIcon } from "@/components/ui/token-icon";
 import { compact, formatAmount, formatFigure, formatUsdc } from "@/lib/format";
 import { dividendsQuery, dividendTotalsQuery, stakingQuery, statsQuery } from "@/lib/queries";
 import { loadToken } from "@/swap/activity";
 import { AETHER } from "@/swap/aetherLock";
+import { STAKEABLES } from "@/swap/aetherStaking";
 import { AUSD } from "@/swap/aetherUsd";
 import { usdcPriceOf, type UsdcPrices } from "@/swap/poolPrices";
 import { buildStats, type PairTotal, type Stats, type TokenTotal } from "@/swap/stats";
@@ -157,17 +160,25 @@ function Totals({ stats, priced }: { stats: Stats; priced: boolean }) {
 function Protocol({ prices }: { prices: UsdcPrices | null }) {
   const dividends = useQuery({ ...dividendsQuery(undefined), refetchInterval: REFRESH_MS });
   const totals = useQuery({ ...dividendTotalsQuery(), refetchInterval: REFRESH_MS });
-  const staking = useQuery({ ...stakingQuery(undefined), refetchInterval: REFRESH_MS });
+  const staking = useQueries({ queries: STAKEABLES.map((what) => ({ ...stakingQuery(what, undefined), refetchInterval: REFRESH_MS })) });
   const figure = (query: { isPending: boolean }, amount: bigint | undefined, decimals: number) =>
     query.isPending ? undefined : amount === undefined ? "—" : formatFigure(Number(formatUnits(amount, decimals)));
   const waiting = totals.data?.waiting.reduce((sum, { token, amount }) => sum + Number(formatUnits(amount, token.decimals)) * (usdcPriceOf(prices ?? NO_PRICES, token) ?? 0), 0);
+
+  // One of them unread would make the sum too low without saying so. One that is not open yet has nothing in it.
+  const staked = staking.some(({ data }) => data === undefined)
+    ? undefined
+    : STAKEABLES.reduce((sum, what, index) => {
+        const { data } = staking[index];
+        return data ? sum + (valueOf(what, data, data.program.totalStaked, prices ?? NO_PRICES) ?? 0) : sum;
+      }, 0);
 
   return (
     <section>
       <h2 className="mb-3 mt-2 text-[14px] font-medium text-ink">Lock, stake and dividends</h2>
       <dl className={tiles}>
         <Tile label="Locked" unit={AETHER.symbol} value={figure(dividends, dividends.data?.totalLocked, AETHER.decimals)} />
-        <Tile label="Staked" unit={AUSD.symbol} value={figure(staking, staking.data?.program.totalStaked, AUSD.decimals)} />
+        <Tile label="Staked" unit="USDC" value={staking.some(({ isPending }) => isPending) || !prices ? undefined : staked === undefined ? "—" : formatUsdc(staked)} />
         <Tile label="Dividends paid" unit={AUSD.symbol} value={figure(totals, totals.data?.paid, AUSD.decimals)} />
         <Tile label="Dividends due" unit={AUSD.symbol} value={totals.isPending || !prices ? undefined : waiting === undefined ? "—" : formatUsdc(waiting)} />
       </dl>
@@ -315,18 +326,7 @@ function TableCard({
       <h2 className="text-[14px] font-medium text-ink">{title}</h2>
       {total ? children : <p className="mt-4 pb-2 text-[13px] text-ink-2">{empty}</p>}
       {total > TOP_ROWS ? (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          aria-label={`${expanded ? "Show less" : "Show more"}: ${title}`}
-          onClick={toggle}
-          className="mt-1 flex h-10 w-full items-center justify-center gap-1.5 rounded-lg text-[13px] font-medium text-ink-2 transition-colors hover:bg-inset hover:text-ink"
-        >
-          {expanded ? "Show less" : "Show more"}
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true" className={`transition-transform ${expanded ? "rotate-180" : ""}`}>
-            <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
+        <ShowMore expanded={expanded} title={title} onToggle={toggle} />
       ) : null}
     </section>
   );

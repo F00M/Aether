@@ -12,6 +12,7 @@ import { TxNotice } from "@/components/pools/tx-state";
 import { AmountField } from "@/components/ui/amount-field";
 import { DetailRow } from "@/components/ui/detail-row";
 import { Segmented } from "@/components/ui/segmented";
+import { TokenIcon } from "@/components/ui/token-icon";
 import { formatAmount, formatFee, formatWhen } from "@/lib/format";
 import { dividendsQuery } from "@/lib/queries";
 import { AETHER, discountFor, feeAfter, lockCall, requestUnlockCall, type LockPosition, type LockTerms } from "@/swap/aetherLock";
@@ -97,6 +98,7 @@ export function LockForm({ terms, lock, position: latest, now }: { terms: LockTe
       <AmountField
         label="Amount"
         token={AETHER}
+        icon={<TokenIcon token={AETHER} size="sm" />}
         value={text}
         onChange={type}
         available={available === null ? null : { label: locking ? "Balance" : "Locked", amount: available }}

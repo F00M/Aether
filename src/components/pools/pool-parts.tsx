@@ -214,3 +214,13 @@ export function Notice({ icon, text, action }: { icon?: ReactNode; text: string;
     </div>
   );
 }
+
+export function WalletIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <rect x="2.5" y="5" width="15" height="11" rx="2.5" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M5 5V4.5A1.5 1.5 0 0 1 6.5 3h8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <circle cx="13.5" cy="10.5" r="1.1" fill="currentColor" />
+    </svg>
+  );
+}

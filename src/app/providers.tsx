@@ -15,6 +15,7 @@ import {
 } from "@rainbow-me/rainbowkit";
 
 import { AccountIcon } from "@/components/brand";
+import { markWalletRestored } from "@/hooks/useWalletRestored";
 import { config } from "@/lib/wagmi";
 
 // The wallet dialogs use the app's own typeface instead of the system one.
@@ -72,6 +73,8 @@ function worthAsking(connector: Connector, recent: string | null | undefined): b
   return true;
 }
 
+const RESTORE_LIMIT_MS = 4_000;
+
 /**
  * Brings the wallet session back on page load.
  *
@@ -97,6 +100,7 @@ function RestoreWallet() {
       if (cancelled) return;
       const present = getConnectors(config).filter((connector) => worthAsking(connector, recent));
       if (present.length) await reconnect(config, { connectors: present });
+      if (!cancelled) markWalletRestored();
       if (cancelled || !recent || getConnectors(config).some((connector) => connector.id === recent)) return;
 
       // The wallet used last is a browser extension that hasn't announced itself yet (EIP-6963):
@@ -123,10 +127,13 @@ function RestoreWallet() {
       timer = window.setTimeout(hydrated ? () => void restore() : begin, hydrated ? 0 : 20);
     };
     begin();
+    // A wallet that never answers must not keep a page waiting for it.
+    const giveUp = window.setTimeout(markWalletRestored, RESTORE_LIMIT_MS);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      window.clearTimeout(giveUp);
       stopWatching();
     };
   }, [config]);

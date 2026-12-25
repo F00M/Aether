@@ -7,7 +7,7 @@ import { useConnectModal } from "@rainbow-me/rainbowkit";
 import { useAccount } from "wagmi";
 
 import { currentPrice, feeLabel, formatPriceValue, hasPrice, orientationOf, versionLabel } from "@/components/pools/pool-format";
-import { MissingNote, Notice, PairIcons, PositionCard, TokenName, card, outlineButton, positionKey, solidButton, stagger } from "@/components/pools/pool-parts";
+import { MissingNote, Notice, PairIcons, PositionCard, TokenName, WalletIcon, card, outlineButton, positionKey, solidButton, stagger } from "@/components/pools/pool-parts";
 import { summarizeDay, tvlOf, unitOf } from "@/components/pools/pool-stats";
 import { RemoveLiquidityModal } from "@/components/pools/remove-liquidity-modal";
 import { usePositions } from "@/components/pools/use-positions";
@@ -484,16 +484,6 @@ function ArrowIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function WalletIcon() {
-  return (
-    <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-      <rect x="2.5" y="5" width="15" height="11" rx="2.5" stroke="currentColor" strokeWidth="1.5" />
-      <path d="M5 5V4.5A1.5 1.5 0 0 1 6.5 3h8" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-      <circle cx="13.5" cy="10.5" r="1.1" fill="currentColor" />
     </svg>
   );
 }

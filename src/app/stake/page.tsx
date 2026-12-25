@@ -11,8 +11,8 @@ export const metadata: Metadata = {
 export default function StakePage() {
   return (
     <Page>
-      <PageTitle title="Stake aUSD" />
-      <StakeView />
+      <PageTitle title="Stake" />
+      <StakeView id="ausd" />
     </Page>
   );
 }
