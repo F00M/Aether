@@ -1,5 +1,6 @@
 pragma solidity ^0.8.24;
 
+import { Network } from "networks/sepolia/Network.sol";
 import { LibAether } from "./LibAether.sol";
 import { IERC20V2, SafeTransferV2 } from "./LibAsset.sol";
 
@@ -43,14 +44,15 @@ interface IPoolManagerV4 {
 library LibPoolSwap {
     using SafeTransferV2 for IERC20V2;
 
-    address internal constant V3_FACTORY = 0x0227628f3F023bb0B980b67D528571c95c6DaC1c;
+    address internal constant V3_FACTORY = Network.V3_FACTORY;
     bytes32 internal constant V3_INIT_CODE_HASH =
         0xe34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54;
-    address internal constant V2_FACTORY = 0xF62c03E08ada871A0bEb309762E260a7a6a880E6;
+    address internal constant V2_FACTORY = Network.V2_FACTORY;
     bytes32 internal constant V2_INIT_CODE_HASH =
         0x96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f;
+    uint256 internal constant V2_FEE_BPS = 30;
 
-    address internal constant POOL_MANAGER = 0xE03A1074c86CFeDd5C142C4F04F1a1536e203543;
+    address internal constant POOL_MANAGER = Network.POOL_MANAGER;
 
     struct V4Hop {
         address currencyOut;
@@ -86,12 +88,33 @@ library LibPoolSwap {
     }
 
     function pairV2(address tokenA, address tokenB) internal pure returns (address pair) {
+        pair = _pairOf(tokenA, tokenB, V2_FACTORY, V2_INIT_CODE_HASH);
+    }
+
+    function _pairWithFee(
+        address tokenA,
+        address tokenB,
+        address fork
+    ) private pure returns (address pair, uint256 feeBps) {
+        if (fork == address(0)) return (pairV2(tokenA, tokenB), V2_FEE_BPS);
+        bytes32 initCodeHash;
+        (initCodeHash, feeBps) = Network.v2Fork(fork);
+        if (initCodeHash == 0) revert InvalidRoute();
+        pair = _pairOf(tokenA, tokenB, fork, initCodeHash);
+    }
+
+    function _pairOf(
+        address tokenA,
+        address tokenB,
+        address factory,
+        bytes32 initCodeHash
+    ) private pure returns (address pair) {
         (address token0, address token1) = tokenA < tokenB ? (tokenA, tokenB) : (tokenB, tokenA);
         pair = address(uint160(uint256(keccak256(abi.encodePacked(
             hex"ff",
-            V2_FACTORY,
+            factory,
             keccak256(abi.encodePacked(token0, token1)),
-            V2_INIT_CODE_HASH
+            initCodeHash
         )))));
     }
 
@@ -124,9 +147,10 @@ library LibPoolSwap {
         address tokenIn,
         address tokenOut,
         uint256 amountIn,
-        address recipient
+        address recipient,
+        address fork
     ) internal returns (uint256 amountOut) {
-        address pair = pairV2(tokenIn, tokenOut);
+        (address pair, uint256 feeBps) = _pairWithFee(tokenIn, tokenOut, fork);
         if (pair.code.length == 0) revert PoolDoesNotExist();
         bool zeroForOne = tokenIn < tokenOut;
 
@@ -137,8 +161,8 @@ library LibPoolSwap {
         if (reserveIn == 0 || reserveOut == 0) revert InsufficientLiquidity();
 
         IERC20V2(tokenIn).safeTransfer(pair, amountIn);
-        uint256 amountInWithFee = (IERC20V2(tokenIn).balanceOf(pair) - reserveIn) * 997;
-        amountOut = (amountInWithFee * reserveOut) / (reserveIn * 1000 + amountInWithFee);
+        uint256 amountInWithFee = (IERC20V2(tokenIn).balanceOf(pair) - reserveIn) * (10_000 - feeBps);
+        amountOut = (amountInWithFee * reserveOut) / (reserveIn * 10_000 + amountInWithFee);
         if (amountOut == 0) revert InsufficientLiquidity();
 
         IUniswapV2PairSwap(pair).swap(

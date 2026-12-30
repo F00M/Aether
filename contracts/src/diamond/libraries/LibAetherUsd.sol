@@ -1,5 +1,6 @@
 pragma solidity ^0.8.24;
 
+import { Network } from "networks/sepolia/Network.sol";
 import { IERC20V2 } from "./LibAsset.sol";
 
 interface IAetherUsd {
@@ -8,8 +9,8 @@ interface IAetherUsd {
 }
 
 library LibAetherUsd {
-    address internal constant USDC = 0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238;
-    address internal constant AUSD = 0x32b7C60Bf4E933eAbb8A92DE745cfE02b98E3d5F;
+    address internal constant USDC = Network.USDC;
+    address internal constant AUSD = Network.AUSD;
 
     error InvalidRoute();
 

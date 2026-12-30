@@ -9,7 +9,7 @@ import { LibPoolSwap } from "../libraries/LibPoolSwap.sol";
 contract AetherSwapFacet {
     using SafeTransferV2 for IERC20V2;
 
-    string public constant VERSION = "3.7.0";
+    string public constant VERSION = "3.8.0";
 
     enum LegType {
         RETIRED_0,
@@ -293,7 +293,7 @@ contract AetherSwapFacet {
         if (leg.legType == LegType.V3_POOL) {
             LibPoolSwap.swapV3(tokenIn, tokenOut, leg.v3Single.fee, amountIn, address(this));
         } else if (leg.legType == LegType.V2_PAIR) {
-            LibPoolSwap.swapV2(tokenIn, tokenOut, amountIn, address(this));
+            LibPoolSwap.swapV2(tokenIn, tokenOut, amountIn, address(this), leg.target);
         } else if (leg.legType == LegType.V4_POOL) {
             LibPoolSwap.swapV4(leg.tokenIn, leg.tokenOut, amountIn, leg.callData);
         } else if (leg.legType == LegType.AETHER_USD) {

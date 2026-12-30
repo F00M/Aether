@@ -67,7 +67,7 @@ contract SepoliaForkTest is SwapTest {
     }
 
     function test_upgradeKeepsConfiguration() public view {
-        require(keccak256(bytes(aether.VERSION())) == keccak256("3.7.0"), "version");
+        require(keccak256(bytes(aether.VERSION())) == keccak256("3.8.0"), "version");
         require(dex.weth() == address(WETH), "weth");
         require(dex.permit2() == PERMIT2, "permit2");
         require(dex.universalRouter() == UNIVERSAL_ROUTER, "router");
