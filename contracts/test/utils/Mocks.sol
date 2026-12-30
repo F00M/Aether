@@ -229,7 +229,7 @@ contract MockPoolManager {
     uint256 private overcharge;
     uint256 private open;
     uint256 public unlocks;
-    bool private unlocked;
+    bool internal unlocked;
     address private synced;
     uint256 private reserves;
 
@@ -253,7 +253,7 @@ contract MockPoolManager {
         unlocked = false;
     }
 
-    function swap(PoolKey memory key, SwapParams memory params, bytes calldata) external returns (int256) {
+    function swap(PoolKey memory key, SwapParams memory params, bytes calldata) external virtual returns (int256) {
         require(unlocked && key.currency0 < key.currency1, "pool");
         require(params.amountSpecified < 0, "exact in");
         uint256 amount = uint256(-params.amountSpecified);
@@ -294,7 +294,7 @@ contract MockPoolManager {
         }
     }
 
-    function _account(address currency, int256 change) private {
+    function _account(address currency, int256 change) internal {
         int256 before = deltas[currency];
         int256 current = before + change;
         if (before == 0 && current != 0) open++;
@@ -304,5 +304,133 @@ contract MockPoolManager {
 
     function _pair(address tokenA, address tokenB) private pure returns (bytes32) {
         return tokenA < tokenB ? keccak256(abi.encode(tokenA, tokenB)) : keccak256(abi.encode(tokenB, tokenA));
+    }
+}
+
+contract CurvePoolManager is MockPoolManager {
+    struct Reserves {
+        uint256 amount0;
+        uint256 amount1;
+        uint256 most;
+    }
+
+    mapping(bytes32 => Reserves) public pools;
+    uint160 public lastLimit;
+
+    function open(PoolKey memory key, uint256 amount0, uint256 amount1) external {
+        pools[keccak256(abi.encode(key))] = Reserves(amount0, amount1, type(uint256).max);
+    }
+
+    function limit(PoolKey memory key, uint256 most) external {
+        pools[keccak256(abi.encode(key))].most = most;
+    }
+
+    function reservesOf(PoolKey memory key) external view returns (uint256 amount0, uint256 amount1) {
+        Reserves memory pool = pools[keccak256(abi.encode(key))];
+        return (pool.amount0, pool.amount1);
+    }
+
+    function swap(PoolKey memory key, SwapParams memory params, bytes calldata) external override returns (int256) {
+        require(unlocked && key.currency0 < key.currency1, "pool");
+        require(params.amountSpecified < 0, "exact in");
+        Reserves storage pool = pools[keccak256(abi.encode(key))];
+        require(pool.amount0 > 0, "not initialized");
+        uint256 amountIn = uint256(-params.amountSpecified);
+        if (amountIn > pool.most) amountIn = pool.most;
+        lastLimit = params.sqrtPriceLimitX96;
+        require(_within(pool, params, key.fee, 0), "price limit");
+        if (!_within(pool, params, key.fee, amountIn)) {
+            uint256 fits;
+            while (amountIn - fits > 1) {
+                uint256 half = (fits + amountIn) / 2;
+                if (_within(pool, params, key.fee, half)) fits = half;
+                else amountIn = half;
+            }
+            amountIn = fits;
+        }
+        uint256 amountOut;
+        if (params.zeroForOne) {
+            amountOut = CurveMath.amountOut(amountIn, pool.amount0, pool.amount1, key.fee);
+            pool.amount0 += amountIn;
+            pool.amount1 -= amountOut;
+        } else {
+            amountOut = CurveMath.amountOut(amountIn, pool.amount1, pool.amount0, key.fee);
+            pool.amount1 += amountIn;
+            pool.amount0 -= amountOut;
+        }
+        (int256 amount0, int256 amount1) =
+            params.zeroForOne ? (-int256(amountIn), int256(amountOut)) : (int256(amountOut), -int256(amountIn));
+        _account(key.currency0, amount0);
+        _account(key.currency1, amount1);
+        return amount0 << 128 | int256(uint256(uint128(int128(amount1))));
+    }
+
+    function _within(Reserves memory pool, SwapParams memory params, uint256 fee, uint256 amountIn)
+        private
+        pure
+        returns (bool)
+    {
+        (uint256 reserveIn, uint256 reserveOut) =
+            params.zeroForOne ? (pool.amount0, pool.amount1) : (pool.amount1, pool.amount0);
+        reserveOut -= CurveMath.amountOut(amountIn, reserveIn, reserveOut, fee);
+        reserveIn += amountIn;
+        if (params.sqrtPriceLimitX96 != 1 << 96) return true;
+        return amountIn == 0 ? reserveIn < reserveOut : reserveIn <= reserveOut;
+    }
+}
+
+library CurveMath {
+    function amountOut(uint256 amountIn, uint256 reserveIn, uint256 reserveOut, uint256 fee)
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 taken = amountIn * (1e6 - fee);
+        return taken * reserveOut / (reserveIn * 1e6 + taken);
+    }
+
+    function root(uint256 value) internal pure returns (uint256 result) {
+        result = value;
+        for (uint256 next = value / 2 + 1; next < result; next = (value / next + next) / 2) result = next;
+    }
+}
+
+contract CurveV3Pool {
+    address private token0;
+    address private token1;
+    uint256 private fee;
+    uint256 private most;
+
+    function setUp(address token0_, address token1_, uint256 fee_) external {
+        token0 = token0_;
+        token1 = token1_;
+        fee = fee_;
+        most = type(uint256).max;
+    }
+
+    function limit(uint256 most_) external {
+        most = most_;
+    }
+
+    function slot0() external view returns (uint160, int24, uint16, uint16, uint16, uint8, bool) {
+        uint256 held0 = IMintable(token0).balanceOf(address(this));
+        return (uint160(CurveMath.root((IMintable(token1).balanceOf(address(this)) << 192) / held0)), 0, 0, 0, 0, 0, true);
+    }
+
+    function swap(address recipient, bool zeroForOne, int256 amountSpecified, uint160, bytes calldata data)
+        external
+        returns (int256 amount0, int256 amount1)
+    {
+        (address tokenIn, address tokenOut) = zeroForOne ? (token0, token1) : (token1, token0);
+        uint256 amountIn = uint256(amountSpecified);
+        if (amountIn > most) amountIn = most;
+        uint256 before = IMintable(tokenIn).balanceOf(address(this));
+        uint256 amountOut =
+            CurveMath.amountOut(amountIn, before, IMintable(tokenOut).balanceOf(address(this)), fee);
+        IMintable(tokenOut).transfer(recipient, amountOut);
+        (amount0, amount1) =
+            zeroForOne ? (int256(amountIn), -int256(amountOut)) : (-int256(amountOut), int256(amountIn));
+        ISwapCallback(msg.sender).uniswapV3SwapCallback(amount0, amount1, data);
+        require(IMintable(tokenIn).balanceOf(address(this)) >= before + amountIn, "IIA");
     }
 }
