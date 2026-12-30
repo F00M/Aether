@@ -1,7 +1,7 @@
 import { formatUnits } from "viem";
 
 import { AUSD, TOKENS } from "@/config/tokens";
-import { compact, formatAmount } from "@/lib/format";
+import { compact, formatAmount, formatFigure } from "@/lib/format";
 import { isNative, isWeth, type Pool } from "@/swap/liquidity";
 import type { Token } from "@/swap/types";
 import { MAX_TICK, MIN_TICK, priceAtSqrtRatio, priceAtTick, tickAtPrice } from "@/swap/v3Math";
@@ -107,6 +107,12 @@ export function formatTokenAmount(amount: bigint, decimals: number): string {
 }
 
 export const feeLabel = (fee: number) => `${fee / 10_000}%`;
+
+// The market price is an estimate from Sepolia's own pools: closer than this to it is as good as at it.
+export const FAR_OFF = 0.05;
+
+/** How far a price is from the market's, given the share it is off by. */
+export const fromMarket = (away: number) => (away >= 1 ? `${formatFigure(1 + away)}x` : away > 0 ? `${Math.round(away * 100)}% above` : `${Math.min(99, Math.round(-away * 100))}% below`);
 
 /** How much of `whole` a part is, as a percentage. */
 export function shareLabel(part: bigint, whole: bigint): string {

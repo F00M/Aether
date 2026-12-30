@@ -6,8 +6,8 @@ import { useRouter } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { AddLiquidityForm } from "@/components/pools/add-liquidity-form";
-import { ETH, currentPrice, feeLabel, formatPriceValue, hasPrice, isListed, orientationOf } from "@/components/pools/pool-format";
-import { MissingNote, PairIcons, PairTitle, TokenName, card, solidButton } from "@/components/pools/pool-parts";
+import { ETH, FAR_OFF, currentPrice, feeLabel, formatPriceValue, hasPrice, isListed, orientationOf } from "@/components/pools/pool-format";
+import { MissingNote, OffMarketWarning, PairIcons, PairTitle, TokenName, Warning, card, solidButton } from "@/components/pools/pool-parts";
 import { tvlOf, unitOf } from "@/components/pools/pool-stats";
 import { useUsdcPrices } from "@/components/pools/use-usdc-prices";
 import { TokenSelector } from "@/components/swap/token-selector";
@@ -19,7 +19,7 @@ import { pairPoolsQuery, poolQuery } from "@/lib/queries";
 import { V3_FEE_TIERS, isNative, type Pool, type PoolVersion } from "@/swap/liquidity";
 import { V2_FEE } from "@/swap/liquidityV2";
 import { emptyPool, pairFor, sqrtPriceOf, type FoundPool } from "@/swap/newPool";
-import { usdcPriceOf } from "@/swap/poolPrices";
+import { marketPrice } from "@/swap/poolPrices";
 import type { Token } from "@/swap/types";
 
 const VERSIONS = [
@@ -29,14 +29,9 @@ const VERSIONS = [
 ] as const;
 const FEES = V3_FEE_TIERS.map(({ fee }) => fee);
 const DEFAULT_FEE = 3000;
-// The market price is an estimate from Sepolia's own pools: closer than this to it is as good as at it.
-const FAR_OFF = 0.05;
 
 /** A number the way it would be typed: no thousands separators, no exponent. */
 const typed = (value: number) => value.toLocaleString("en-US", { useGrouping: false, maximumSignificantDigits: 6 });
-
-/** How far a price is from the market's, given the share it is off by. */
-const fromMarket = (away: number) => (away >= 1 ? `${formatFigure(1 + away)}x` : away > 0 ? `${Math.round(away * 100)}% above` : `${Math.min(99, Math.round(-away * 100))}% below`);
 
 /**
  * Opens a pool: the two tokens, the version and fee it is to have, the price it starts at, and its
@@ -73,9 +68,7 @@ export function CreatePoolView() {
 
   const prices = useUsdcPrices();
   const orientation = pair && orientationOf({ token0: pair[0], token1: pair[1] });
-  const worth = (token: Token) => (prices ? usdcPriceOf(prices, token) : undefined);
-  const [baseWorth, quoteWorth] = orientation ? [worth(orientation.base), worth(orientation.quote)] : [];
-  const market = baseWorth && quoteWorth ? baseWorth / quoteWorth : null;
+  const market = prices && orientation ? marketPrice(prices, orientation.base, orientation.quote) : null;
   const price = ownPrice ?? (market ? typed(market) : "");
   const sqrtPriceX96 = pair && orientation ? sqrtPriceOf(price, pair, orientation.inverted) : null;
   const newPool = pair && sqrtPriceX96 ? emptyPool(version, pair, fee, sqrtPriceX96, existing?.id) : null;
@@ -160,9 +153,7 @@ export function CreatePoolView() {
             {Number(price) > 0 && !sqrtPriceX96 ? (
               <Warning>This price is too far out for a pool. Check the number.</Warning>
             ) : market && Math.abs(away) > FAR_OFF ? (
-              <Warning>
-                This is {fromMarket(away)} the market price of about {formatPriceValue(market)} {orientation.quote.symbol}. Traders can take the difference out of your deposit.
-              </Warning>
+              <OffMarketWarning away={away} market={market} quote={orientation.quote} />
             ) : prices && !market ? (
               <p className="mt-2 text-[13px] leading-relaxed text-ink-2">No pool says what this pair is worth, so the price is yours to set.</p>
             ) : null}
@@ -211,10 +202,6 @@ function Choice({ label, action, children }: { label: string; action?: React.Rea
       {children}
     </div>
   );
-}
-
-function Warning({ children }: { children: React.ReactNode }) {
-  return <p className="mt-2 rounded-field border border-warn/25 bg-warn/8 px-3 py-2 text-[13px] leading-relaxed text-warn">{children}</p>;
 }
 
 function TokenPick({ token, onClick }: { token: Token | null; onClick: () => void }) {

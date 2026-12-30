@@ -20,6 +20,13 @@ const keyOf = (token: Token) => (isNative(token) ? WETH : token.address).toLower
 
 export const usdcPriceOf = (prices: UsdcPrices, token: Token): number | undefined => prices.get(keyOf(token));
 
+/** What one `base` is worth in `quote`; null when no pool says what one of them is worth. */
+export function marketPrice(prices: UsdcPrices, base: Token, quote: Token): number | null {
+  const baseWorth = usdcPriceOf(prices, base);
+  const quoteWorth = usdcPriceOf(prices, quote);
+  return baseWorth && quoteWorth ? baseWorth / quoteWorth : null;
+}
+
 /**
  * Starting from USDC, the next token to get a price is always the one whose best pool holds the
  * most on the side already priced. Anyone can open a pool at any price with next to nothing in it;

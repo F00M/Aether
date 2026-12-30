@@ -4,7 +4,7 @@ import type { CSSProperties, ReactNode } from "react";
 import Link from "next/link";
 import { formatUnits } from "viem";
 
-import { currentPrice, feeLabel, formatPriceValue, formatTokenAmount, isFullRange, isListed, orientationOf, shareLabel, shownRange, versionLabel } from "@/components/pools/pool-format";
+import { currentPrice, feeLabel, formatPriceValue, formatTokenAmount, fromMarket, isFullRange, isListed, orientationOf, shareLabel, shownRange, versionLabel } from "@/components/pools/pool-format";
 import { RangeTrack } from "@/components/pools/range-track";
 import { TokenIcon } from "@/components/ui/token-icon";
 import { compact, shortenAddress } from "@/lib/format";
@@ -34,6 +34,19 @@ export function PairIcons({ pool, size = "lg" }: { pool: Pool; size?: "md" | "lg
       <TokenIcon token={base} size={size} />
       <TokenIcon token={quote} size={size} className="-ml-2 rounded-full ring-2 ring-surface" />
     </span>
+  );
+}
+
+export function Warning({ children }: { children: ReactNode }) {
+  return <p className="mt-2 rounded-field border border-warn/25 bg-warn/8 px-3 py-2 text-[13px] leading-relaxed text-warn">{children}</p>;
+}
+
+/** Said of a pool whose price is `away` from the market's. */
+export function OffMarketWarning({ away, market, quote }: { away: number; market: number; quote: Token }) {
+  return (
+    <Warning>
+      This is {fromMarket(away)} the market price of about {formatPriceValue(market)} {quote.symbol}. Traders can take the difference out of your deposit.
+    </Warning>
   );
 }
 

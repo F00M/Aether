@@ -9,9 +9,11 @@ import { useAccount, useBalance, useGasPrice, usePublicClient, useReadContracts,
 import { LiquidityRange } from "@/components/pools/liquidity-range";
 import {
   ETH,
+  FAR_OFF,
   currentPrice,
   formatPriceValue,
   formatTokenAmount,
+  fromMarket,
   isFullRange,
   orientationOf,
   shareLabel,
@@ -19,8 +21,10 @@ import {
   shownRange,
   tickAtShownPrice,
 } from "@/components/pools/pool-format";
+import { MissingNote, OffMarketWarning } from "@/components/pools/pool-parts";
 import { TxNotice, describeError, type TxState } from "@/components/pools/tx-state";
 import { useApproval } from "@/components/pools/use-approval";
+import { useUsdcPriceReads } from "@/components/pools/use-usdc-prices";
 import { Segmented } from "@/components/ui/segmented";
 import { notify } from "@/components/ui/toaster";
 import { TokenIcon } from "@/components/ui/token-icon";
@@ -33,6 +37,7 @@ import { V2_SPENDER, buildV2AddCall, planV2Deposit } from "@/swap/liquidityV2";
 import { PERMIT2, buildV4MintCall, permitFor, permitTypedData } from "@/swap/liquidityV4";
 import { openedPool } from "@/swap/newPool";
 import { liquidityAt, type LiquidityProfile } from "@/swap/poolData";
+import { marketPrice } from "@/swap/poolPrices";
 import { V3_POSITION_MANAGER, WETH } from "@/swap/quoteConfig";
 import type { Token } from "@/swap/types";
 import { fullRangeTicks, nearestUsableTick, rangeSides, tickAtPrice } from "@/swap/v3Math";
@@ -43,6 +48,8 @@ const SEPOLIA_ID = 11155111;
 const SPENDER = { v2: V2_SPENDER, v3: V3_POSITION_MANAGER as `0x${string}`, v4: PERMIT2 };
 // How far the price may move between signing and landing before the deposit reverts instead.
 const TOLERANCE_BPS = 100n;
+// A pool this far from the market takes an explicit yes, as a swap with a severe price impact does.
+const SEVERELY_OFF = 0.15;
 const DEADLINE_SECONDS = 1200;
 // Kept back when ETH pays for a deposit: the transaction's own gas.
 const ETH_GAS_RESERVE = 5_000_000_000_000_000n;
@@ -164,6 +171,18 @@ export function AddLiquidityForm({
   const [payWithEth, setPayWithEth] = useState(startInEth);
   const [tx, setTx] = useState<TxState>({ kind: "idle" });
   const approve = useApproval(setTx);
+
+  // Anyone can push a pool's price, wait for a deposit at it and trade it back. A pool being made is
+  // left out: its price is its maker's own, and is checked where it is typed (see create-pool-view.tsx).
+  const { prices, incomplete, retry: retryPrices } = useUsdcPriceReads({ refresh: !creates, without: pool.id });
+  const market = prices && !creates ? marketPrice(prices, orientation.base, orientation.quote) : null;
+  const ofMarket = market ? price / market : 1;
+  const away = ofMarket - 1;
+  const [acceptedAt, setAcceptedAt] = useState<number | null>(null);
+  // The yes was to the price as it stood: one that has moved on since is asked about again.
+  const accepted = acceptedAt !== null && Math.abs(ofMarket / acceptedAt - 1) <= FAR_OFF;
+  const needsConsent = Math.abs(away) > SEVERELY_OFF;
+  const checkingPrice = !creates && !prices;
 
   const usesEth = payWithEth && wethPayableInEth(pool);
   const paysEth = (side: Side) => isNative(tokens[side]) || (usesEth && isWeth(tokens[side]));
@@ -348,6 +367,7 @@ export function AddLiquidityForm({
       } else {
         setTx({ kind: "idle" });
         setFixed((current) => ({ ...current, text: "" }));
+        setAcceptedAt(null);
       }
       refreshAfterLiquidity(queryClient);
     } catch (error) {
@@ -365,10 +385,11 @@ export function AddLiquidityForm({
     if (plan.liquidity === 0n) return needs[fixed.side] ? (fixedAmount > 0n ? "Amount too small" : "Enter an amount") : `Enter a ${tokens[fixed.side === 0 ? 1 : 0].symbol} amount`;
     // Not while a deposit is on its way: the balances can already be without what it took.
     if (short !== undefined && !busy) return `Insufficient ${paysEth(short) ? "ETH" : tokens[short].symbol}`;
+    if (checkingPrice) return "Checking the price…";
     const approvals = ([0, 1] as const).filter(needsApproval);
     return approvals.length ? `Approve ${approvals.map((side) => tokens[side].symbol).join(" + ")} & ${says.action}` : capitalized(says.action);
   };
-  const disabled = busy || tx.kind === "done" || (Boolean(address) && !wrongNetwork && (plan.liquidity === 0n || short !== undefined));
+  const disabled = busy || tx.kind === "done" || (Boolean(address) && !wrongNetwork && (plan.liquidity === 0n || short !== undefined || checkingPrice || (needsConsent && !accepted)));
 
   return (
     <div className="space-y-5">
@@ -390,6 +411,15 @@ export function AddLiquidityForm({
               ) : null}
             </dl>
           )}
+          {market && Math.abs(away) > FAR_OFF ? (
+            <OffMarketWarning away={away} market={market} quote={orientation.quote} />
+          ) : !creates && incomplete ? (
+            <div className="mt-2">
+              <MissingNote what="Some of the pools this price is checked against" onRetry={retryPrices} />
+            </div>
+          ) : !creates && prices && !market ? (
+            <p className="mt-2 text-[13px] leading-relaxed text-ink-2">No other pool in the list says what this pair is worth, so this price could not be checked.</p>
+          ) : null}
 
           {isV2 ? null : (
             <>
@@ -494,6 +524,12 @@ export function AddLiquidityForm({
 
       <div className="space-y-2.5">
         <TxNotice state={tx} />
+        {needsConsent ? (
+          <label className="flex min-h-11 cursor-pointer items-center gap-3 rounded-field border border-neg/22 bg-neg/8 px-3.5 py-2.5 text-[13px] leading-relaxed text-neg">
+            <input type="checkbox" checked={accepted} disabled={busy} onChange={(event) => setAcceptedAt(event.target.checked ? ofMarket : null)} className="size-5 shrink-0 accent-neg" />
+            <span>Deposit anyway, at {fromMarket(away)} the market price</span>
+          </label>
+        ) : null}
         <button
           type="button"
           onClick={submit}
