@@ -412,8 +412,10 @@ export function RouteDisplay({
     const listed = tokenByAddress(address);
     if (listed) return listed;
     const read = symbolReads?.[unknown.indexOf(address)];
-    const symbol =
-      read?.status === "success" && typeof read.result === "string" && read.result ? read.result : `${address.slice(0, 6)}…`;
+    const named = read?.status === "success" && typeof read.result === "string" ? read.result : "";
+    const short = `${address.slice(0, 6)}…`;
+    // Anyone can call a token USDC: one that shares a listed token's symbol shows its address too.
+    const symbol = !named ? short : (TOKENS as Token[]).some((token) => token.symbol === named) ? `${named} ${short}` : named;
     return { symbol, name: symbol, address, decimals: 18, chainId: SEPOLIA_CHAIN_ID, color: colorFromAddress(address) };
   };
 

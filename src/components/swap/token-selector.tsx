@@ -273,7 +273,7 @@ function TokenRow({
 }) {
   const isSelected = selected?.address.toLowerCase() === token.address.toLowerCase();
   const bal = balances[token.address];
-  const balFormatted = bal ? formatAmount(parseFloat(bal)) : "";
+  const balFormatted = bal ? formatAmount(parseFloat(bal), { roundDown: true }) : "";
 
   return (
     <button

@@ -38,7 +38,7 @@ export function AmountField({
             // The padding is tap area only; the negative margin keeps the row's height.
             className="nums -my-2.5 min-w-0 truncate py-2.5 pl-3 transition-colors hover:text-accent disabled:hover:text-ink-2"
           >
-            {available.label}: {formatAmount(Number(formatUnits(available.amount, token.decimals)))}
+            {available.label}: {formatAmount(Number(formatUnits(available.amount, token.decimals)), { roundDown: true })}
           </button>
         ) : null}
       </div>
