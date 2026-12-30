@@ -142,7 +142,10 @@
     "AetherCirrus": "0xFc7c9031b1a759E066959579d0e0bBaD2C9CD640",
     "AetherStratus": "0x59a62c4b5724b6339D2fd53921fe11a99C887C61",
     "AetherZephyr": "0x80416db980cace2B15fA9fCE70587e8989A89539",
-    "AetherStratusLP": "0xB5B0D32639d0787f699CbF7bEEAB9D2C6545Bb0c"
+    "AetherStratusLP": "0xB5B0D32639d0787f699CbF7bEEAB9D2C6545Bb0c",
+    "AetherLenticular": "0x41F7255EB1bA748355aE0D30E61A678162E56cC6",
+    "AetherLenticularZephyr": "0xfC5FF15624406876AF006218d600E00C9cf3C785",
+    "AetherLenticularProxy": "0x2541AEb094dEF3323caE3ea655945e62126b3ABb"
   },
   "stakingStorage": [
     {
@@ -253,5 +256,6 @@
         ]
       }
     }
-  ]
+  ],
+  "pegStorage": []
 }

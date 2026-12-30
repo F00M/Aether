@@ -20,10 +20,15 @@
 //                                                              be upgraded: AetherStratus (its code),
 //                                                              AetherZephyr (says which code is live) and
 //                                                              AetherStratusLP (the program for the tokens
-//                                                              of the pool aUSD/AETHER)
+//                                                              of the pool aUSD/AETHER). And to keep aUSD at
+//                                                              one USDC in the pools: AetherLenticular (its
+//                                                              code), AetherLenticularZephyr (says which code
+//                                                              is live) and AetherLenticularProxy
 //   npm run deploy:aggregator -- --propose-upgrade             deploy the AetherStratus of this repo and name
-//                                                              it as the next code of every program. Refused
-//                                                              if it would read the stored stakes wrongly
+//                                [AetherLenticular]            it as the next code of every program. Refused
+//                                                              if it would read the stored stakes wrongly.
+//                                                              Named here, AetherLenticular is upgraded, and
+//                                                              so for the next two
 //   npm run deploy:aggregator -- --finish-upgrade              switch to it, once the delay is over
 //   npm run deploy:aggregator -- --cancel-upgrade              or drop it
 //   npm run deploy:aggregator -- --open-pool <aUSD>            make the first deposit in the Uniswap V2
@@ -123,6 +128,8 @@ const SOURCES = {
   AetherStratus: 'src/stake/AetherStratus.sol',
   AetherStratusProxy: 'src/upgrade/AetherStratusProxy.sol',
   AetherZephyr: 'src/upgrade/AetherZephyr.sol',
+  AetherLenticular: 'src/peg/AetherLenticular.sol',
+  AetherLenticularProxy: 'src/upgrade/AetherLenticularProxy.sol',
   AetherNimbus: 'src/dividends/AetherNimbus.sol',
   AetherCirrus: 'src/fees/AetherCirrus.sol',
 }
@@ -221,6 +228,10 @@ const CONFIG = {
   // short here to be tried out, days on a network where the stakes are worth something.
   stakingCode: '0x59a62c4b5724b6339D2fd53921fe11a99C887C61',
   upgradeDelay: 600,
+  // The same for the contract that keeps aUSD at one USDC in the pools: the code it started with, and the
+  // AetherZephyr of its own that says which code is live.
+  pegCode: '0x41F7255EB1bA748355aE0D30E61A678162E56cC6',
+  pegZephyr: '0xfC5FF15624406876AF006218d600E00C9cf3C785',
   // How long a budget lasts in its programs, in seconds: a year, the longest they take. What is paid a day
   // is the budget over this, so a short one hands out a large budget at once.
   programPeriod: 365 * 86_400,
@@ -241,11 +252,15 @@ const CONFIG = {
 
 // Contracts beside the diamond. Their addresses follow from their code and arguments (CREATE2), so the
 // app, the swap facet and CONFIG name them before they exist. Nothing in them can be changed afterwards, except
-// that every AetherStratus program runs the code AetherZephyr names, which the diamond's owner can replace
-// after a delay. The owner also sets the programs' boost, and the keeper that swaps the fees for AetherCirrus.
+// that every AetherStratus program, and AetherLenticular, runs the code an AetherZephyr names, which the
+// diamond's owner can replace after a delay. The owner also sets the programs' boost, and the keeper that swaps the fees for AetherCirrus.
 const CREATE2_FACTORY = '0x4e59b44847b379578588920cA78FbF26c0B4956C'
 const NO_SALT = pad('0x00', { size: 32 })
-const namedIn = (file, pattern) => getAddress(pattern.exec(readFileSync(resolve(ROOT, file), 'utf8'))?.[1] ?? zeroAddress)
+const namedIn = (file, pattern) => {
+  const address = pattern.exec(readFileSync(resolve(ROOT, file), 'utf8'))?.[1]
+  if (!address) throw new Error(`${file} no longer has the address this script reads there: ${pattern}`)
+  return getAddress(address)
+}
 const AUSD = namedIn('src/config/tokens.js', /AUSD = \{[^}]*address: '(0x[0-9a-fA-F]{40})'/)
 const DIVIDENDS = namedIn('src/swap/aetherDividends.ts', /DIVIDENDS_ADDRESS = "(0x[0-9a-fA-F]{40})"/)
 const DIAMOND = namedIn('src/swap/quoteConfig.js', /DEFAULT_AETHER_AGGREGATOR = '(0x[0-9a-fA-F]{40})'/)
@@ -259,8 +274,17 @@ const FIXED = {
   AetherStratus: { args: [DIAMOND, CONFIG.aetherToken, CONFIG.aetherLock], named: CONFIG.stakingCode },
   AetherZephyr: { args: [DIAMOND, CONFIG.stakingCode, CONFIG.upgradeDelay], named: ZEPHYR },
   AetherStratusLP: { contract: 'AetherStratusProxy', args: [ZEPHYR, openCall(LP_TOKEN, CONFIG.lpBoost)], named: namedIn('src/swap/aetherStaking.ts', /const LP_STAKING_ADDRESS = "(0x[0-9a-fA-F]{40})"/) },
+  AetherLenticular: { args: [DIAMOND], named: getAddress(CONFIG.pegCode) },
+  AetherLenticularZephyr: { contract: 'AetherZephyr', args: [DIAMOND, CONFIG.pegCode, CONFIG.upgradeDelay], named: getAddress(CONFIG.pegZephyr) },
+  AetherLenticularProxy: { args: [CONFIG.pegZephyr], named: namedIn('src/lib/peg-keeper.ts', /PEG_ADDRESS = "(0x[0-9a-fA-F]{40})"/) },
   AetherNimbus: { args: [AUSD, CONFIG.aetherLock, CONFIG.dividendPeriod], named: DIVIDENDS },
   AetherCirrus: { args: [DIAMOND, DIVIDENDS, CONFIG.weth, CONFIG.treasury, CONFIG.dividendBps, CONFIG.dividendSpread], named: CONFIG.feeShare },
+}
+// Code that can be replaced: the AetherZephyr that names it, what it was deployed with and must keep, and
+// where the record has the place of everything it stores.
+const UPGRADABLE = {
+  AetherStratus: { zephyr: 'AetherZephyr', keeps: ['aether', 'rewardToken', 'lock'], storage: 'stakingStorage' },
+  AetherLenticular: { zephyr: 'AetherLenticularZephyr', keeps: ['aether'], storage: 'pegStorage' },
 }
 const contractOf = name => FIXED[name]?.contract ?? name
 const constructorArgsOf = name => encodeAbiParameters(artifactOf(contractOf(name)).abi.find(item => item.type === 'constructor').inputs, FIXED[name].args)
@@ -559,12 +583,17 @@ if (flag('--deploy-lock')) {
 async function deployFixed(wallet, name, address, data) {
   const hash = await sendTracked(wallet.account, nonce => wallet.sendTransaction({ to: CREATE2_FACTORY, data: concat([NO_SALT, data]), nonce }))
   const receipt = await client.waitForTransactionReceipt({ hash })
-  const code = receipt.status === 'success' ? await client.getCode({ address, blockNumber: receipt.blockNumber }) : null
+  // The endpoint that answers may be a block behind the one that had the receipt.
+  let code
+  for (let attempt = 0; receipt.status === 'success' && !code && attempt < 10; attempt++) {
+    if (attempt) await new Promise(done => setTimeout(done, 3_000))
+    code = await client.getCode({ address })
+  }
   if (!code) throw new Error(`Deploying ${name} failed: ${hash}`)
   console.log(`  deployed ✓ (gas ${receipt.gasUsed}) ${hash}`)
 }
 
-// Where the staking code keeps its values. New code reads what the old left behind, so everything has to stay
+// Where code that can be replaced keeps its values. New code reads what the old left behind, so everything has to stay
 // where it was and new values may only follow: at the end, or at the end of what is kept per account.
 function storageOf(name) {
   const { storage, types } = artifactOf(name).storageLayout
@@ -612,14 +641,19 @@ if (flag('--deploy')) {
   const address = create2AddressOf(data)
   console.log(`${LF}${fixedName} at ${address}${rpcNote}`)
   console.log(`  arguments: ${fixed.args.join(', ')}`)
-  if (address !== fixed.named) throw new Error(`${fixed.named} is on file for it, but it now comes to ${address}. Its code, arguments or compiler changed: update that first (in the app, or in CONFIG here). For AetherStratus once it is live: --propose-upgrade.`)
+  if (address !== fixed.named && !UPGRADABLE[fixedName] && (await client.getCode({ address: fixed.named }))) {
+    console.log(`  Already deployed at ${fixed.named}, from an earlier version of its code or of what it imports. Nothing to send.`)
+    console.log('  To deploy this version as well, put its address on file first (in the app, or in CONFIG here).')
+    await finish()
+  }
+  if (address !== fixed.named) throw new Error(`${fixed.named} is on file for it, but it now comes to ${address}. Its code, arguments or compiler changed: update that first (in the app, or in CONFIG here). For ${Object.keys(UPGRADABLE).join(' and ')} once live: --propose-upgrade.`)
   const needed = [CREATE2_FACTORY, ...fixed.args.filter(arg => typeof arg === 'string' && isAddress(arg) && arg !== CONFIG.treasury)]
   const [existing, ...codes] = await Promise.all([address, ...needed].map(target => client.getCode({ address: target })))
   const missing = needed.filter((_, index) => !codes[index])
   if (missing.length) throw new Error(`Nothing is deployed at ${missing.join(', ')} yet, which it needs.`)
   const remember = () => {
     const record = readRecord()
-    const storage = fixedName === 'AetherStratus' ? { stakingStorage: storageOf(fixedName) } : {}
+    const storage = UPGRADABLE[fixedName] ? { [UPGRADABLE[fixedName].storage]: storageOf(fixedName) } : {}
     if (record) writeRecord({ ...record, fixed: { ...record.fixed, [fixedName]: address }, ...storage })
   }
   if (existing) {
@@ -642,41 +676,46 @@ if (flag('--deploy')) {
   await finish()
 }
 
-// --propose-upgrade, --finish-upgrade, --cancel-upgrade: new code for the staking programs. It is named
-// first and takes over in a second transaction, so that anyone who does not want it can take their stake out.
+// --propose-upgrade, --finish-upgrade, --cancel-upgrade: new code for the staking programs, or for
+// AetherLenticular when that is named after it. It is named first and takes over in a second transaction,
+// so that anyone who does not want it can take their stake out.
 const upgradeStep = ['--propose-upgrade', '--finish-upgrade', '--cancel-upgrade'].find(flag)
 if (upgradeStep) {
-  if (!(await client.getCode({ address: ZEPHYR }))) throw new Error('AetherZephyr is not deployed yet: --deploy AetherZephyr')
+  const name = /^Aether/.test(option(upgradeStep) ?? '') ? option(upgradeStep) : 'AetherStratus'
+  const { zephyr: zephyrName, keeps, storage: storageKey } = UPGRADABLE[name] ?? {}
+  if (!zephyrName) throw new Error(`${name} cannot be upgraded this way. Choose from: ${Object.keys(UPGRADABLE).join(', ')}`)
+  const zephyr = FIXED[zephyrName].named
+  if (!(await client.getCode({ address: zephyr }))) throw new Error(`${zephyrName} is not deployed yet: --deploy ${zephyrName}`)
   const record = readRecord()
   const abi = artifactOf('AetherZephyr').abi
-  const read = functionName => client.readContract({ address: ZEPHYR, abi, functionName })
+  const read = functionName => client.readContract({ address: zephyr, abi, functionName })
   const [live, pending, readyAt, delay, owner] = await Promise.all([
     read('implementation'), read('pending'), read('readyAt'), read('delay'),
     client.readContract({ address: DIAMOND, abi: DIAMOND_ABI, functionName: 'owner' }),
   ])
   const when = seconds => new Date(Number(seconds) * 1000).toLocaleString()
-  console.log(`${LF}Staking code named by ${ZEPHYR}${rpcNote} (owner ${owner})`)
+  console.log(`${LF}${name} named by ${zephyr}${rpcNote} (owner ${owner})`)
   console.log(`  live     ${live}`)
   console.log(`  waiting  ${pending === zeroAddress ? '-' : `${pending}, from ${when(readyAt)}`}`)
 
-  const data = creationCodeOf('AetherStratus')
+  const data = creationCodeOf(name)
   const next = create2AddressOf(data)
-  const storage = storageOf('AetherStratus')
+  const storage = storageOf(name)
   if (upgradeStep === '--propose-upgrade') {
-    if (next === live) throw new Error('The AetherStratus of this repo is the code that is live already.')
+    if (next === live) throw new Error(`The ${name} of this repo is the code that is live already.`)
     if (next === pending) throw new Error('It is waiting already: --finish-upgrade, or --cancel-upgrade first.')
-    if (!record?.stakingStorage) throw new Error('The storage of the live code is not on record, so it cannot be compared.')
-    const moves = storageMoves(record.stakingStorage, storage)
-    if (moves.length) throw new Error(`The new code would read the stored stakes wrongly:${LF}  - ${moves.join(`${LF}  - `)}`)
-    const code = artifactOf('AetherStratus').abi
-    const fixedIn = await Promise.all(['aether', 'rewardToken', 'lock'].map(functionName => client.readContract({ address: live, abi: code, functionName })))
-    if (fixedIn.join() !== FIXED.AetherStratus.args.map(address => getAddress(address)).join()) throw new Error(`The live code works with ${fixedIn.join(', ')}, and the new one would with ${FIXED.AetherStratus.args.join(', ')}.`)
+    if (!record?.[storageKey]) throw new Error('The storage of the live code is not on record, so it cannot be compared.')
+    const moves = storageMoves(record[storageKey], storage)
+    if (moves.length) throw new Error(`The new code would read what is stored wrongly:${LF}  - ${moves.join(`${LF}  - `)}`)
+    const code = artifactOf(name).abi
+    const fixedIn = await Promise.all(keeps.map(functionName => client.readContract({ address: live, abi: code, functionName })))
+    if (fixedIn.join() !== FIXED[name].args.map(address => getAddress(address)).join()) throw new Error(`The live code works with ${fixedIn.join(', ')}, and the new one would with ${FIXED[name].args.join(', ')}.`)
     console.log(`  next     ${next}`)
-    console.log(`  Everything stored stays where it is${storage.length > record.stakingStorage.length ? `, and ${storage.slice(record.stakingStorage.length).map(({ name }) => name).join(', ')} comes after it` : ''}. It can take over ${Number(delay) / 60} minutes after this.`)
+    console.log(`  Everything stored stays where it is${storage.length > record[storageKey].length ? `, and ${storage.slice(record[storageKey].length).map(({ name }) => name).join(', ')} comes after it` : ''}. It can take over ${Number(delay) / 60} minutes after this.`)
   } else if (pending === zeroAddress) {
     throw new Error('No code is waiting: --propose-upgrade first.')
   } else if (upgradeStep === '--finish-upgrade') {
-    if (next !== pending) throw new Error(`The code that is waiting is not the AetherStratus of this repo, which comes to ${next}.`)
+    if (next !== pending) throw new Error(`The code that is waiting is not the ${name} of this repo, which comes to ${next}.`)
     const { timestamp } = await client.getBlock()
     if (timestamp < readyAt) throw new Error(`It can take over from ${when(readyAt)}.`)
   }
@@ -693,17 +732,17 @@ if (upgradeStep) {
   }
   if (word === 'propose') {
     if (await client.getCode({ address: next })) console.log('  deployed already')
-    else await deployFixed(wallet, 'AetherStratus', next, data)
+    else await deployFixed(wallet, name, next, data)
   }
   const [functionName, args] = { propose: ['propose', [next]], finish: ['upgrade', []], cancel: ['cancel', []] }[word]
-  const { gasUsed } = await sendWrite(wallet, ZEPHYR, functionName, args, abi)
+  const { gasUsed } = await sendWrite(wallet, zephyr, functionName, args, abi)
   if (word === 'finish') {
     const now = await read('implementation')
-    if (now !== next) throw new Error(`${ZEPHYR} names ${now}, not ${next}.`)
-    if (record) writeRecord({ ...record, fixed: { ...record.fixed, AetherStratus: next }, stakingStorage: storage })
+    if (now !== next) throw new Error(`${zephyr} names ${now}, not ${next}.`)
+    if (record) writeRecord({ ...record, fixed: { ...record.fixed, [name]: next }, [storageKey]: storage })
   }
   console.log(`  ${functionName} ✓ (gas ${gasUsed})${word === 'propose' ? ` — it can take over from ${when(await read('readyAt'))}` : ''}`)
-  if (word === 'propose' && verify) await publishSource('AetherStratus', next, constructorArgsOf('AetherStratus'))
+  if (word === 'propose' && verify) await publishSource(name, next, constructorArgsOf(name))
   await finish()
 }
 
