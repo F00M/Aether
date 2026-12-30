@@ -5,7 +5,7 @@
  * comes in is paid out evenly over a day, a little with every payment.
  *
  * The key used here pays for gas and picks the route. What is swapped can only come back as aUSD, go to
- * the dividends, and not for much less than the last sale brought.
+ * the dividends, and not for much less than the last sale brought, nor than the price an hour before.
  *
  * Server-only.
  */
@@ -16,7 +16,7 @@ import { encodeFunctionData, formatUnits, parseAbi, type Abi, type Hex } from "v
 import { AUSD, TOKENS } from "../config/tokens";
 import { AETHER_AGGREGATOR_ABI, buildAetherParams, quoteCanUseAether } from "../swap/aetherBuilder";
 import { loadFeeShare } from "../swap/aetherDividends";
-import { loadPools } from "../swap/liquidity";
+import { loadPools, type Pool } from "../swap/liquidity";
 import { notDeployed } from "../swap/notDeployed";
 import { findRoutes } from "../swap/pathRouter";
 import { usdcPriceOf, usdcPrices, type UsdcPrices } from "../swap/poolPrices";
@@ -24,6 +24,7 @@ import { USDC_ADDRESS } from "../swap/quoteConfig";
 import { client } from "../swap/quoteProviders";
 import type { Token } from "../swap/types";
 import { reasonOf, type Keeper as Run } from "./keeper";
+import { pastPrices } from "./past-prices";
 
 const FEES_ABI = [
   ...parseAbi([
@@ -51,6 +52,11 @@ const PARTS = [1n, 4n, 16n];
 // What a sale must bring of what it brought when simulated: 0.3% is the swap fee, which comes back to
 // the contract after the check, and the rest is for the price to move until it lands.
 const LEAST_BPS = 9_850n;
+// When a sale takes place is no secret, so a price moved for it must not count: it has to bring all but
+// this much of what the token was worth an hour ago. In a week of prices no more than 1.2% of the hours
+// saw one fall further by itself, and what is not sold then goes with a later run.
+const AN_HOUR_AGO = 300n;
+const MOST_BELOW = 0.1;
 const DEADLINE_S = 600n;
 const ROUTE_RETRY_MS = 1_000;
 
@@ -128,8 +134,8 @@ export const sellFees = (keeper: Run): Promise<void> =>
       }
     }
 
-    /** One sale of a token, as much of it at once as the price allows. */
-    async function sell(token: Token, available: bigint): Promise<boolean> {
+    /** One sale of a token, as much of it at once as the price allows. `was` is its price in USDC an hour ago. */
+    async function sell(token: Token, available: bigint, was: number): Promise<boolean> {
       for (const part of PARTS) {
         const amount = available / part;
         if (amount === 0n) break;
@@ -149,7 +155,12 @@ export const sellFees = (keeper: Run): Promise<void> =>
         const saleFor = (least: bigint) =>
           buildAetherParams({ routes: quote.routes, tokenIn: token, tokenOut: AUSD, totalAmountIn: amount, totalAmountOutMin: least, recipient: fees.address, deadline });
         const { result } = await client.simulateContract({ ...fees, account, functionName: "convert", args: [saleFor(1n)] });
-        const going = await send(token.symbol, "convert", [saleFor(((result as bigint) * LEAST_BPS) / 10_000n)]);
+        const brings = result as bigint;
+        if (Number(formatUnits(brings, AUSD.decimals)) < Number(formatUnits(amount, token.decimals)) * was * (1 - MOST_BELOW)) {
+          run.skipped[token.symbol] = "too far below its price an hour ago";
+          return true;
+        }
+        const going = await send(token.symbol, "convert", [saleFor((brings * LEAST_BPS) / 10_000n)]);
         // Sales in different tokens end in the same few pools, thin ones among them: worked out before
         // this one has landed, the next was seen to bring 43% less than simulated.
         await landed();
@@ -163,8 +174,10 @@ export const sellFees = (keeper: Run): Promise<void> =>
     const fresh = waiting.filter(({ forDividends, isNew }) => isNew && forDividends > 0n);
     if (!fresh.length) return;
     // A run has time for one or two sales, so the most valuable go first. What is left out is worth the
-    // least, and moves up as more comes in. Without prices they go in the order of the list.
-    const prices = await loadPools().then(usdcPrices, (): UsdcPrices => new Map());
+    // least, and moves up as more comes in. Without prices none of them goes.
+    const pools = await loadPools().catch((): Pool[] => []);
+    const prices = usdcPrices(pools);
+    const before = await pastPrices(pools, AN_HOUR_AGO).catch((): UsdcPrices => new Map());
     const toSell = fresh
       .map(({ token, forDividends }) => {
         const price = usdcPriceOf(prices, token);
@@ -179,12 +192,17 @@ export const sellFees = (keeper: Run): Promise<void> =>
         run.skipped[token.symbol] = "too little yet";
         continue;
       }
+      const was = usdcPriceOf(before, token);
+      if (was === undefined) {
+        run.skipped[token.symbol] = "no price from an hour ago";
+        continue;
+      }
       if (!hasTime()) {
         run.skipped[token.symbol] = "no time left";
         continue;
       }
       try {
-        going = await sell(token, forDividends);
+        going = await sell(token, forDividends, was);
       } catch (error) {
         run.skipped[token.symbol] = reasonOf(error, FEES_ABI);
       }

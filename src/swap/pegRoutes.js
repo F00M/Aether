@@ -27,6 +27,9 @@ const ONE = 1_000_000n
 const PROBE = 1_000n * ONE
 const MOST_IMPACT = 0.05
 const NEAR = 0.02
+// Few tokens have enough pools with USDC for the middle one to be a real one whatever is put beside it. So a
+// pool is also held against what the token was worth before (see findRestores), and is out if it is this far off.
+const FAR = 0.1
 // A trade goes this far towards the best amount. The contract refuses one that goes past it, which the
 // best amount itself would do as soon as the price moves a little before it lands.
 const PART_OF_BEST = 97n
@@ -37,7 +40,7 @@ const TICK_SPAN = 3
 const nodeOf = token => (token === ETH_ADDRESS ? WETH_KEY : token)
 // Anyone can open a pool of aUSD and a token of their own, whose transfers can do as they like. Only listed tokens are
 // traded through.
-const LISTED = new Set([WETH_KEY, ...TOKENS.map(({ address }) => nodeOf(address.toLowerCase()))])
+const LISTED = new Map(TOKENS.map(token => [nodeOf(token.address.toLowerCase()), token]))
 const otherNode = (pool, node) => (nodeOf(pool.token0) === node ? nodeOf(pool.token1) : nodeOf(pool.token0))
 
 /** The feed's rows (see poolFeedRows.js) of the pools between `node` and any token `wanted` says yes to. */
@@ -59,17 +62,22 @@ function poolsOf(rows, node, wanted) {
   return pools.filter(({ kind, fee, tickSpacing }) => (kind === 'v4' ? fee < 1_000_000 : tickSpacing !== undefined))
 }
 
-/** The pools of USDC and one other token whose price can be gone by. */
-function trusted(pools) {
+/** The pools of USDC and one other token whose price can be gone by. `was` is what they gave for one USDC before. */
+function trusted(pools, was) {
   const priced = pools.flatMap(pool => {
     const zeroForOne = pool.token0 === USDC_KEY
     const price = spotRate(pool, zeroForOne)
+    // Not so for a token without a price from before: then none of its pools counts.
+    if (!(Math.abs(price / was - 1) <= FAR)) return []
     const { amountOut, remaining } = swapPool(pool, PROBE, zeroForOne)
     return remaining === 0n && Number(amountOut) >= Number(PROBE) * price * (1 - MOST_IMPACT) ? [{ pool, price }] : []
   })
   const middle = priced.map(({ price }) => price).sort((a, b) => a - b)[priced.length >> 1]
   return priced.filter(({ price }) => Math.abs(price / middle - 1) <= NEAR).map(({ pool }) => pool)
 }
+
+/** A price in USDC of a whole token as the pools have it: the token's units for one unit of USDC. */
+const rawPerUsdc = (node, price) => 10 ** LISTED.get(node).decimals / Number(ONE) / price
 
 /** The path as a list of { pool, zeroForOne }, starting from `from`. */
 function walk(pools, from) {
@@ -111,9 +119,11 @@ const hopOf = ({ pool, zeroForOne }) => {
 
 /**
  * The trade that gains most for every pool of aUSD that is off the peg by enough to gain `least`,
- * the largest gain first. `rows` is the pool feed as it is stored. null while prices could not be read.
+ * the largest gain first. `rows` is the pool feed as it is stored, `before` the tokens' prices in USDC some
+ * time ago (see src/lib/past-prices.ts). A token whose pools of aUSD had to be left alone for want of a price
+ * is named in `skipped`. null while prices could not be read.
  */
-export async function findRestores(rows, least) {
+export async function findRestores(rows, least, before, skipped = {}) {
   const own = poolsOf(rows, AUSD_KEY, node => LISTED.has(node))
   const between = new Set(own.map(pool => otherNode(pool, AUSD_KEY)).filter(node => node !== USDC_KEY))
   const onwards = poolsOf(rows, USDC_KEY, node => between.has(node))
@@ -127,15 +137,20 @@ export async function findRestores(rows, least) {
     return state && (pool.kind === 'v2' || ticks) ? [{ ...pool, ...state, ticks }] : []
   })
   const live = priced(own)
-  // Every pool that did not answer is missing from `read`: none did when the network is down.
-  if (own.length && !read.size) return null
+  // Every pool that did not answer is missing from `read`: none did when the network is down. A feed that has not
+  // got as far as aUSD's pools yet has none to ask for.
+  if (!read.size) return null
 
   const byToken = new Map()
   for (const pool of priced(onwards)) {
     const token = otherNode(pool, USDC_KEY)
     byToken.set(token, [...(byToken.get(token) ?? []), pool])
   }
-  for (const [token, pools] of byToken) byToken.set(token, trusted(pools))
+  for (const token of between) {
+    const pools = trusted(byToken.get(token) ?? [], rawPerUsdc(token, before.get(token)))
+    byToken.set(token, pools)
+    if (!pools.length) skipped[LISTED.get(token).symbol] = 'no price to go by'
+  }
 
   const found = []
   for (const pool of live) {

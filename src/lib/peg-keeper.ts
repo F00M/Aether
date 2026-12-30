@@ -12,10 +12,12 @@ import "./server-engine";
 
 import { encodeFunctionData, parseAbi, parseEther } from "viem";
 
+import { loadPools } from "../swap/liquidity";
 import { invalidatePoolStates } from "../swap/poolState";
 import { findRestores } from "../swap/pegRoutes";
 import { client } from "../swap/quoteProviders";
 import { reasonOf, type Keeper } from "./keeper";
+import { pastPrices } from "./past-prices";
 import { poolFeed } from "./pool-snapshot";
 
 // Like aUSD's own, this address follows from the contract's code.
@@ -37,6 +39,8 @@ const PEG_ABI = parseAbi([
 const LEAST_GAIN = 1_000_000n;
 // What a trade must gain of what it gained when simulated. The rest is for the price to move until it lands.
 const LEAST_BPS = 9_000n;
+// A price that is no older than the last run of the schedule could have been made for this one.
+const LAST_RUN = 75n;
 // The same wallet pays for the dividends, so this much is left for them.
 const LEFT_FOR_DIVIDENDS = parseEther("0.01");
 
@@ -45,11 +49,15 @@ export async function restorePeg({ run, account, hasTime, send, landed }: Keeper
     run.status = "not deployed";
     return;
   }
+  // Without them only the pool of aUSD and USDC can be brought back: it needs no other price.
+  const before = await loadPools()
+    .then((pools) => pastPrices(pools, LAST_RUN))
+    .catch(() => new Map<string, number>());
   const leave = new Set<string>();
   // One at a time: the pools share the ones they are traded on through, so each changes what the next one takes.
   while (hasTime()) {
     invalidatePoolStates();
-    const found = await findRestores(await poolFeed(), LEAST_GAIN);
+    const found = await findRestores(await poolFeed(), LEAST_GAIN, before, run.skipped);
     if (!found) {
       run.skipped.pools = "not read in time";
       return;
@@ -77,4 +85,5 @@ export async function restorePeg({ run, account, hasTime, send, landed }: Keeper
       leave.add(next.pool);
     }
   }
+  run.skipped.pools = "no time left";
 }

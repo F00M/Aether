@@ -10,5 +10,13 @@ export type Restore = {
   gain: bigint;
 };
 
-/** `rows` is the pool feed as poolFeedRows.js keeps it. null while prices could not be read. */
-export function findRestores(rows: unknown, least: bigint): Promise<Restore[] | null>;
+/**
+ * `rows` is the pool feed as poolFeedRows.js keeps it. `skipped` gets the reason, by symbol, for each token whose
+ * pools were left alone. null while prices could not be read.
+ */
+export function findRestores(
+  rows: unknown,
+  least: bigint,
+  before: ReadonlyMap<string, number>,
+  skipped?: Record<string, string>,
+): Promise<Restore[] | null>;
