@@ -43,7 +43,8 @@ export function PoolsView() {
   ];
   // All of them, or nothing yet: they are listed by pair, so a later one would land between the rows
   // already on screen. A version that failed for good leaves the others' list up.
-  const loading = reads.some(({ query }) => query.isPending);
+  // Not `isPending`: a read that failed is pending again on every refetch, and the list went with it.
+  const loading = reads.some(({ query }) => !query.isFetched);
   const [pools, prices] = useMemo(() => {
     if (loading || (!v2.data && !v3.data && !v4.data)) return [undefined, NO_PRICES];
     const all = [...(v2.data ?? []), ...(v3.data ?? []), ...(v4.data ?? [])];
@@ -58,7 +59,7 @@ export function PoolsView() {
     staleTime: 60_000,
   });
   const owned = usePositions(address);
-  const missing = reads.filter(({ query }) => query.isError && !query.data);
+  const missing = reads.filter(({ query }) => query.isFetched && !query.data);
 
   return (
     <div className="space-y-5">
