@@ -10,6 +10,15 @@ export function findLocalRoutes(
   options?: { blockedRouteKeys?: string[]; blockedPools?: string[]; resaleCheck?: boolean; quick?: boolean; enough?: bigint; valueOnly?: boolean; wanted?: () => boolean },
 ): Promise<SplitResult | null>;
 
+/** The share of `paidIn` a trade of it for `amountOut` (both raw) loses when the output is sold back; null when there is no telling. */
+export function resaleLoss(
+  tokenIn: Token,
+  tokenOut: Token,
+  paidIn: bigint,
+  amountOut: bigint,
+  options?: { wanted?: () => boolean },
+): Promise<number | null>;
+
 export function tradesTaxedToken(tokenIn: Token, tokenOut: Token): boolean;
 export function taxedTradeError(tokenIn: Token, tokenOut: Token): Error;
 

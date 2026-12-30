@@ -878,6 +878,33 @@ export function taxedTradeError(tokenIn, tokenOut) {
 }
 
 /**
+ * What `amountOut` of tokenOut sells back for in tokenIn, both raw, looking no further than a path
+ * that returns `paidIn`; 0 without an answer in time. What the tokens keep of their transfers, on the
+ * way there and back, is no price impact, so it is added back.
+ */
+async function resaleOf(tokenIn, tokenOut, paidIn, amountOut, wanted) {
+  const resale = await withDeadline(
+    findLocalRoutes(tokenOut, tokenIn, amountOut.toString(), {
+      resaleCheck: false,
+      quick: true,
+      enough: paidIn,
+      valueOnly: true,
+      wanted,
+    }), RESALE_CHECK_MS, null)
+  const kept = ((1 - transferTax(tokenNode(tokenIn))) * (1 - transferTax(tokenNode(tokenOut)))) ** 4
+  return resale ? Number(resale.totalAmountOut) / kept : 0
+}
+
+/**
+ * The share of `paidIn` that a trade of it for `amountOut` loses when the output is sold back, 0 to 1:
+ * the most its price impact can be, whoever makes the trade. Null when there is no telling.
+ */
+export async function resaleLoss(tokenIn, tokenOut, paidIn, amountOut, { wanted } = {}) {
+  const back = await resaleOf(tokenIn, tokenOut, paidIn, amountOut, wanted)
+  return back > 0 ? Math.max(0, 1 - back / Number(paidIn)) : null
+}
+
+/**
  * Best split for tokenIn → tokenOut, priced locally. Returns the same shape as the engine's
  * findSplitRoutes ({ routes, totalAmountOut, priceImpact, splitMode }), or null when no path
  * could be priced (no feed yet, no liquidity) so the caller can fall back. With `enough`, the
@@ -1139,17 +1166,7 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
     priceImpact: referenceAmountOut > 0 ? Math.max(0, 1 - Number(totalAmountOut) / referenceAmountOut) : 0,
   })
   const checkImpact = async () => {
-    const resale = await withDeadline(
-      findLocalRoutes(tokenOut, tokenIn, totalAmountOut.toString(), {
-        resaleCheck: false,
-        quick: true,
-        enough: paidIn,
-        valueOnly: true,
-        wanted,
-      }), RESALE_CHECK_MS, null)
-    // What the tokens keep of their transfers, on the way there and back, is no price impact.
-    const kept = ((1 - transferTax(inNode)) * (1 - transferTax(outNode))) ** 4
-    const back = resale ? Number(resale.totalAmountOut) / kept : 0
+    const back = await resaleOf(tokenIn, tokenOut, paidIn, totalAmountOut, wanted)
     const checked = impactAgainst(back > 0 ? Math.min(spotAmountOut, (Number(totalAmountOut) * Number(paidIn)) / back) : spotAmountOut)
     debug(`resale: ${totalAmountOut} back to ${back || 'none'} (input ${paidIn}), reference ${spotAmountOut} -> ${checked.referenceAmountOut}, ` +
       `impact ${(checked.priceImpact * 100).toFixed(2)}%`)

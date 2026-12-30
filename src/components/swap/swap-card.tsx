@@ -52,7 +52,7 @@ import { autoVenue, worthItsApproval, type VenueExtraTxs } from "@/lib/venue";
 import { RefreshButton } from "@/components/ui/refresh-button";
 import { isAusd, isAusdStep, recheckAusdSwappable } from "@/swap/aetherUsd";
 import { fetchLifiQuote, LIFI_DIAMOND } from "@/swap/lifi";
-import { findRoutes } from "@/swap/pathRouter";
+import { findRoutes, resaleLoss } from "@/swap/pathRouter";
 import { invalidatePoolStates } from "@/swap/poolState";
 import { fetchUniswapApiQuote, fetchUniswapApiSwap } from "@/swap/quoteEngine";
 import type { LifiQuote, Quote, Route, Token, Venue } from "@/swap/types";
@@ -403,9 +403,6 @@ export function SwapCard() {
     const timer = setTimeout(() => setVenueWaitOverRun(quoteRun), VENUE_WAIT_MS);
     return () => clearTimeout(timer);
   }, [venuesAnswering, quoteRun]);
-  // The route the button would send is not settled yet: the swap waits for the final answer
-  // instead of going out on a number that is about to change venue or amount.
-  const settling = refining || (venuesAnswering && venueWaitOverRun !== quoteRun);
   // The quote on screen answers an earlier amount: the field changed and the new quote is still in
   // the typing debounce or on its way. Its routes carry the old amount, so it is shown but never sent.
   const quoteForOtherAmount = Boolean(quote?.amountIn !== undefined && amountIn && quote.amountIn !== amountIn);
@@ -446,22 +443,49 @@ export function SwapCard() {
     return { exact: exactOf(quote.totalAmountOut), out, min: parseFloat(quote.minOutFormatted), rate: rateOf(out), via: isWrap ? null : "Aether" };
   }, [quote, unpriced, lifiActive, lifiQuote, apiWins, amountIn, tokenOut.decimals, isWrap]);
 
+  // What LI.FI or the Uniswap API pays, raw, when it is the one that executes. LI.FI's own fee is
+  // shown on its own row, so it is no part of the price impact.
+  const externalPaid = useMemo(() => {
+    if (lifiActive && lifiQuote) return (BigInt(lifiQuote.amountOut) * 1_000_000n) / BigInt(Math.round((1 - lifiQuote.feePct) * 1_000_000));
+    return apiWins && quote?.apiQuote ? BigInt(quote.apiQuote.amountOut) : null;
+  }, [quote, lifiActive, lifiQuote, apiWins]);
   // Price impact of the venue that executes, as a fraction; null when there is no figure for it.
   // Aether measures its own routes against their pools' current price, bounded by what the output
-  // sells back for. LI.FI and the Uniswap API report none, so theirs is read against
-  // the same reference: what Aether's routes would pay with no impact. A venue paying more than that
-  // reference gets no figure: its pools are ones the reference doesn't cover.
-  const priceImpact = useMemo(() => {
+  // sells back for. LI.FI and the Uniswap API report none, so theirs is read against the same
+  // reference: what Aether's routes would pay with no impact. One that pays at least that has none.
+  const quotedImpact = useMemo(() => {
     if (!quote || quote.provisional || isConversion || !activeOut) return null;
     if (activeVenue === "aether") return quote.impactMeasured || quote.priceImpact > 0 ? quote.priceImpact : null;
-    if (!quote.spotAmountOut) return null;
-    // LI.FI's own fee is shown on its own row; pool fees are already in the reference.
-    const paid = lifiActive && lifiQuote ? activeOut.out / (1 - lifiQuote.feePct) : activeOut.out;
-    const impact = 1 - paid / quote.spotAmountOut;
-    return impact > 0 ? impact : null;
-  }, [quote, isConversion, activeOut, activeVenue, lifiActive, lifiQuote]);
+    if (!quote.spotAmountOut || externalPaid === null) return null;
+    return Math.max(0, 1 - Number(formatUnits(externalPaid, tokenOut.decimals)) / quote.spotAmountOut);
+  }, [quote, isConversion, activeOut, activeVenue, externalPaid, tokenOut.decimals]);
+  // Aether checks that reference only where its own impact is high, so a thin pool on its routes can
+  // still put it above the price everywhere else: 1,000 AETHER sold through LI.FI read 3.99% while the
+  // USDC bought 99.5% of the AETHER back. A high figure of another venue gets the same check here.
+  const checksResale = externalPaid !== null && quotedImpact !== null && quotedImpact * 100 > HIGH_IMPACT_PCT;
+  const resale = useQuery({
+    queryKey: ["aether-resale", tokenIn.address, tokenOut.address, quote?.runId, quote?.amountIn, externalPaid?.toString()],
+    queryFn: ({ signal }) =>
+      resaleLoss(tokenIn, tokenOut, parseUnits(quote?.amountIn ?? amountIn, tokenIn.decimals), externalPaid ?? 0n, {
+        wanted: () => !signal.aborted,
+      }),
+    enabled: checksResale,
+    staleTime: Infinity,
+    gcTime: 0,
+    retry: false,
+  });
+  const impactChecking = checksResale && resale.isPending;
+  const priceImpact =
+    quotedImpact === null || impactChecking ? null : checksResale ? Math.min(quotedImpact, resale.data ?? 1) : quotedImpact;
   const impactPct = priceImpact === null ? 0 : priceImpact * 100;
+  // With no reference to read it against (pools that don't answer), a bad price would go by unsaid.
+  const impactUnknown =
+    externalPaid !== null && quotedImpact === null && Boolean(quote?.final) && !quoteForOtherAmount && !isConversion;
   const impactText = priceImpact === null ? null : impactPct < 0.01 ? "<0.01%" : `-${impactPct.toFixed(2)}%`;
+  // The route the button would send is not settled yet: the swap waits for the final answer
+  // instead of going out on a number that is about to change venue or amount, or before its price
+  // impact is known.
+  const settling = refining || (venuesAnswering && venueWaitOverRun !== quoteRun) || impactChecking;
   const erc20ApprovalSpender = apiWins ? UNISWAP_API_ROUTER : AETHER_AGGREGATOR;
 
   const { data: tokenBalance } = useReadContract({
@@ -1398,11 +1422,8 @@ export function SwapCard() {
     .map(({ symbol, tax }) => ({ symbol, kept: Number((tax * 100).toFixed(2)) }));
 
   // What a details row shows while there is no quote: a pulse while one is on its way, a dash otherwise.
-  const pendingValue = awaitingQuote ? (
-    <span className="skeleton inline-block h-3 w-24 rounded align-middle" aria-label="Loading" />
-  ) : (
-    <span className="text-ink-3">—</span>
-  );
+  const loadingValue = <span className="skeleton inline-block h-3 w-24 rounded align-middle" aria-label="Loading" />;
+  const pendingValue = awaitingQuote ? loadingValue : <span className="text-ink-3">—</span>;
 
   // A quote for an earlier amount is not shown as this amount's answer: its figures wait for the new one.
   const outPending = quoteForOtherAmount || unpriced || (awaitingQuote && !quote);
@@ -1664,6 +1685,8 @@ export function SwapCard() {
                   <dd className="nums text-accent">0.00%</dd>
                 ) : !quote || quote.provisional || quoteForOtherAmount || unpriced ? (
                   <dd className="nums text-ink-2">{pendingValue}</dd>
+                ) : impactChecking ? (
+                  <dd className="nums text-ink-2">{loadingValue}</dd>
                 ) : impactText ? (
                   <dd className={`nums ${impactPct > HIGH_IMPACT_PCT ? "text-neg" : impactPct > 0.1 ? "text-warn" : "text-ink-2"}`}>
                     {impactText}
@@ -1702,6 +1725,10 @@ export function SwapCard() {
 
           {!isConversion && quote && impactPct > HIGH_IMPACT_PCT ? (
             <Notice tone="neg">High price impact: you receive about {impactPct.toFixed(2)}% less than the current rate.</Notice>
+          ) : null}
+
+          {impactUnknown ? (
+            <Notice tone="warn">The price impact through {activeOut?.via} can&apos;t be checked right now. Compare the rate before you swap.</Notice>
           ) : null}
 
           {needsImpactConsent && quote ? (
