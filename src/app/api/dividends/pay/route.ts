@@ -9,7 +9,7 @@ import { keeperRoute } from "@/lib/keeper-route";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-export const GET = keeperRoute("pay", async (keeper) => {
+export const GET = keeperRoute("dividends/pay", async (keeper) => {
   await payDividends(keeper);
   await refreshBoosts(keeper);
 });

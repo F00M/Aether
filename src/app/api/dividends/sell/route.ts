@@ -8,4 +8,4 @@ import { keeperRoute } from "@/lib/keeper-route";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-export const GET = keeperRoute("sell", sellFees);
+export const GET = keeperRoute("dividends/sell", sellFees);

@@ -2,10 +2,13 @@
  * Sends what a schedule has to send, from the keeper's own wallet: simulated first, paid for with a gas
  * limit of its own, and counted in one report. Server-only.
  */
-import { BaseError, ContractFunctionRevertedError, keccak256, type Hex } from "viem";
+import { BaseError, ContractFunctionRevertedError, decodeErrorResult, ExecutionRevertedError, isHex, keccak256, type Abi, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { sepolia } from "viem/chains";
 
+// First of the engine: without it the client below settles for the public endpoint, for every route
+// that shares this process.
+import "./server-engine";
 import { TX_GAS_CAP } from "../swap/aetherBuilder";
 import { client } from "../swap/quoteProviders";
 import { withRoom } from "./gas";
@@ -18,12 +21,20 @@ const RECEIPT_POLL_MS = 2_000;
 type Sent = { what: string; hash: Hex; status: "confirmed" | "failed" | "waiting" };
 export type KeeperRun = { status: "done" | "not deployed" | "not the operator"; sent: Sent[]; skipped: Record<string, string> };
 
+/** Why a call was not sent. `abi` names what a contract refused with once its gas was estimated. */
 // Never the message itself: a client's error can quote the endpoint it asked, key included.
-export const reasonOf = (error: unknown): string => {
-  const revert = error instanceof BaseError ? error.walk((cause) => cause instanceof ContractFunctionRevertedError) : null;
-  if (revert instanceof ContractFunctionRevertedError) return revert.data?.errorName ?? "reverted";
-  return "no answer from the network";
-};
+export function reasonOf(error: unknown, abi: Abi = []): string {
+  const causeThat = (is: (cause: unknown) => boolean) => (error instanceof BaseError ? error.walk(is) : null);
+  const simulated = causeThat((cause) => cause instanceof ContractFunctionRevertedError) as ContractFunctionRevertedError | null;
+  if (simulated) return simulated.data?.errorName ?? "reverted";
+  if (!causeThat((cause) => cause instanceof ExecutionRevertedError)) return "no answer from the network";
+  const answer = causeThat((cause) => isHex((cause as { data?: unknown }).data)) as { data?: Hex } | null;
+  try {
+    return decodeErrorResult({ abi, data: answer?.data ?? "0x" }).errorName;
+  } catch {
+    return "reverted";
+  }
+}
 
 export type Keeper = ReturnType<typeof startRun>;
 
@@ -46,19 +57,32 @@ export function startRun(key: Hex) {
       return true;
     }
     const gas = withRoom(estimate) < TX_GAS_CAP ? withRoom(estimate) : TX_GAS_CAP;
-    const raw = await signer.signTransaction({ chainId: sepolia.id, type: "eip1559", to, data, gas, ...start });
-    try {
-      await client.sendRawTransaction({ serializedTransaction: raw });
-    } catch (error) {
-      // A slow endpoint has a second one asked beside it, which may say it has the transaction already.
-      if (!/already|known/i.test((error as Error).message)) {
-        run.skipped[what] = /insufficient funds/i.test((error as Error).message) ? "no ETH left for gas" : "could not be sent";
-        return false;
+    for (let attempt = 0; ; attempt++) {
+      const raw = await signer.signTransaction({ chainId: sepolia.id, type: "eip1559", to, data, gas, ...start });
+      const hash = keccak256(raw);
+      try {
+        await client.sendRawTransaction({ serializedTransaction: raw });
+      } catch (error) {
+        const { message } = error as Error;
+        // A slow endpoint has a second one asked beside it, which may say it has the transaction already, or
+        // that its nonce is used once it is in a block.
+        const taken = /nonce too low|oldnonce|replacement/i.test(message);
+        const known = taken ? await client.getTransaction({ hash }).catch(() => null) : /already|\bknown/i.test(message);
+        if (taken && !known && attempt === 0) {
+          // Another schedule's run sent with that nonce first: they share this wallet.
+          const pending = await client.getTransactionCount({ address: signer.address, blockTag: "pending" });
+          start.nonce = Math.max(pending, start.nonce + 1);
+          continue;
+        }
+        if (!known) {
+          run.skipped[what] = /insufficient funds/i.test(message) ? "no ETH left for gas" : "could not be sent";
+          return false;
+        }
       }
+      start.nonce++;
+      run.sent.push({ what, hash, status: "waiting" });
+      return true;
     }
-    start.nonce++;
-    run.sent.push({ what, hash: keccak256(raw), status: "waiting" });
-    return true;
   }
 
   /** Waits for what was sent to be in a block, as long as the run has time for it. */

@@ -106,7 +106,7 @@ export const payDividends = (keeper: Run): Promise<void> =>
       await client.simulateContract({ ...fees, account, functionName: "pay" });
       await send("USDC and aUSD", "pay", []);
     } catch (error) {
-      run.skipped["USDC and aUSD"] = reasonOf(error);
+      run.skipped["USDC and aUSD"] = reasonOf(error, FEES_ABI);
     }
   });
 
@@ -186,7 +186,7 @@ export const sellFees = (keeper: Run): Promise<void> =>
       try {
         going = await sell(token, forDividends);
       } catch (error) {
-        run.skipped[token.symbol] = reasonOf(error);
+        run.skipped[token.symbol] = reasonOf(error, FEES_ABI);
       }
     }
   });

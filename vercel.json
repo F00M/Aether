@@ -10,6 +10,11 @@
       "schedule": "30 */6 * * *",
       "path": "/api/dividends/sell",
       "requestMethod": "GET"
+    },
+    "restore-peg": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/peg/restore",
+      "requestMethod": "GET"
     }
   }
 }

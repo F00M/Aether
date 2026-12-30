@@ -32,11 +32,11 @@ export function keeperRoute(name: string, work: (keeper: Keeper) => Promise<void
     try {
       running ??= start(key).finally(() => { running = null; });
       const run = await running;
-      console.info(`[api/dividends/${name}]`, JSON.stringify(run));
+      console.info(`[api/${name}]`, JSON.stringify(run));
       return json(run);
     } catch {
       // Not the error itself: it can quote an endpoint, key included.
-      console.error(`[api/dividends/${name}] the network did not answer`);
+      console.error(`[api/${name}] the network did not answer`);
       return json({ error: "unavailable" }, 503);
     }
   };
