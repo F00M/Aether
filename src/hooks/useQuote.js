@@ -12,7 +12,7 @@ import {
   quoteCanUseAether,
 } from '../swap/aetherBuilder'
 import { aetherFeeBps, aetherFeeDiscountBps, loadAetherFee, netOfAetherFee } from '../swap/aetherFee'
-import { isAusdStep, loadAusdSwappable, recheckAusdSwappable } from '../swap/aetherUsd'
+import { ausdRoute, isAusdStep, loadAusdSwappable, recheckAusdSwappable } from '../swap/aetherUsd'
 import { calibrateLocal, invalidateLocalState, localEstimate } from '../swap/localQuote'
 import { fetchLifiQuote } from '../swap/lifi'
 import { findLocalRoutes, taxedTradeError, tradesTaxedToken } from '../swap/pathRouter'
@@ -38,6 +38,12 @@ const SEARCH_SHARE_MS = 5_000
 // this many repeats the quote says so and the other venues can be used meanwhile.
 const UNREAD_RETRY_MS = [1_500, 3_000, 5_000, 10_000]
 const UNREAD_TELL_AFTER = 1
+// USDC and aUSD change into each other one for one at the aUSD contract, free and at any size. Pools
+// take the trade only when they pay more than this on top after Aether's fee, and get this long to say so.
+const PAR_MIN_GAIN_BPS = 10n
+const PAR_SEARCH_MS = 8_000
+
+const nullAfter = (promise, ms) => Promise.race([promise, new Promise(resolve => setTimeout(resolve, ms, null))])
 
 // Tags a LI.FI quote with how it compares to the Aether total on screen. Unavailable results pass
 // through untouched so the routes panel can say LI.FI had nothing.
@@ -69,9 +75,11 @@ export {
 
 // The minimum the swap accepts, from the raw total. Rounding the output to 6 decimals first cost a
 // small output its digits (0.000103 ETH left a 1% margin instead of 0.5%) and floored a tiny one to 0.
-function minOutFormatted(totalAmountOut, slippage, tokenOut) {
+// `floor` is what the trade gets elsewhere whatever the pools do: no minimum goes under it.
+function minOutFormatted(totalAmountOut, slippage, tokenOut, floor = 0n) {
   const bps = BigInt(Math.round(Number.parseFloat(slippage) * 100))
-  return formatUnits((BigInt(totalAmountOut) * (10000n - bps)) / 10000n, tokenOut.decimals)
+  const min = (BigInt(totalAmountOut) * (10000n - bps)) / 10000n
+  return formatUnits(min > floor ? min : floor, tokenOut.decimals)
 }
 
 // Instant, locally-computed stand-in shown while the real scan runs. Carries
@@ -100,11 +108,11 @@ function buildLocalQuote({ local, tokenIn, tokenOut, amountIn, slippage }) {
   }
 }
 
-function buildConversionQuote({ tokenOut, amountRaw, amountIn }) {
+function buildConversionQuote({ tokenOut, amountRaw, amountIn, routes }) {
   const amountOut = formatUnits(BigInt(amountRaw), tokenOut.decimals)
 
   return {
-    routes: [],
+    routes,
     totalAmountOut: amountRaw,
     amountOutFormatted: amountOut,
     minOutFormatted: amountOut,
@@ -117,11 +125,12 @@ function buildConversionQuote({ tokenOut, amountRaw, amountIn }) {
     isSplit: false,
     hasV4: false,
     isConversion: true,
+    final: true,
     apiQuote: null,
   }
 }
 
-function buildRouteQuote({ split, apiQuote, lifiQuote, tokenIn, tokenOut, amountIn, slippage }) {
+function buildRouteQuote({ split, apiQuote, lifiQuote, tokenIn, tokenOut, amountIn, slippage, atPar }) {
   const apiAmountOut = apiQuote?.amountOut ? BigInt(apiQuote.amountOut) : null
   const apiSanityWarning = !!apiAmountOut &&
     split.totalAmountOut > (apiAmountOut * API_SANITY_MAX_LOCAL_BPS / 10000n)
@@ -154,7 +163,8 @@ function buildRouteQuote({ split, apiQuote, lifiQuote, tokenIn, tokenOut, amount
     routes: split.routes,
     totalAmountOut: split.totalAmountOut.toString(),
     amountOutFormatted: amountOutNum.toFixed(6),
-    minOutFormatted: minOutFormatted(split.totalAmountOut, slippage, tokenOut),
+    minOutFormatted: minOutFormatted(split.totalAmountOut, slippage, tokenOut, BigInt(atPar?.totalAmountOut ?? 0)),
+    ...(atPar ? { atPar } : {}),
     rate: (amountOutNum / parseFloat(amountIn)).toFixed(6),
     amountIn,
     fee: split.routes.length > 0
@@ -397,22 +407,29 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
       setLoading(true)
       setError(null)
       let hadDisplay = false
+      // What the aUSD contract pays for a trade of USDC and aUSD; null for any other pair.
+      let atPar = null
 
       try {
         const amountRaw = parseUnits(amountIn, tokenIn.decimals).toString()
 
-        const isAusdPair = isAusdStep(tokenIn.address, tokenOut.address)
-        if (isAusdPair && !(await loadAusdSwappable())) throw new Error('aUSD cannot be minted or redeemed right now')
-        if (isAusdPair || isEthWethPair(tokenIn, tokenOut)) {
-          if (isCurrentRun()) setQuote(buildConversionQuote({ tokenOut, amountRaw, amountIn }))
+        if (isEthWethPair(tokenIn, tokenOut)) {
+          setQuote(buildConversionQuote({ tokenOut, amountRaw, amountIn, routes: [] }))
           return
+        }
+        if (isAusdStep(tokenIn.address, tokenOut.address)) {
+          if (!(await loadAusdSwappable())) throw new Error('aUSD and USDC cannot be swapped right now')
+          if (!isCurrentRun()) return
+          atPar = { ...buildConversionQuote({ tokenOut, amountRaw, amountIn, routes: [ausdRoute(tokenOut.address, amountRaw)] }), runId: runSeq }
+          // On screen at once, unless this amount already has a quote: a refresh replaces that when it is done.
+          setQuote(current => (current?.amountIn === amountIn ? current : { ...atPar, final: false }))
         }
 
         // Paint a locally-computed number immediately so a keystroke never waits on
         // the network. Pool STATE is cached, so once a pair has been quoted this
         // resolves with zero RPC. It only ever fills the gap before the first real
         // split lands — `hadDisplay` keeps it from overwriting an authoritative one.
-        localEstimate({ tokenIn, tokenOut, amountIn: BigInt(amountRaw) })
+        if (!atPar) localEstimate({ tokenIn, tokenOut, amountIn: BigInt(amountRaw) })
           .then(local => {
             // `calibrated` gates the display: an unlearned direction is ~17% off,
             // and a number that visibly jumps on every scan is worse than a spinner.
@@ -456,7 +473,8 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
               setQuote(current => (current?.runId === runSeq && !current.apiQuote ? { ...current, apiUnavailable: true } : current))
             })
         }
-        requestApiQuote()
+        // Another venue could pay less than the aUSD contract's one for one by the time it is sent.
+        if (!atPar) requestApiQuote()
 
         // LI.FI runs alongside, attaches whenever it lands, and is compared against the Aether
         // number this run has on screen at that moment (and again when each new split lands). It
@@ -475,14 +493,14 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
             })
             .catch(() => { lifiInFlight = false })
         }
-        requestLifiQuote()
+        if (!atPar) requestLifiQuote()
 
         // `final` marks the full scan's result. The fast first paint is routinely well below the
         // final split, so the swap card only lets another venue win against a final number.
         const showSplit = (split, { final = false, incomplete = false } = {}) => {
           displayedQuote = {
             ...buildRouteQuote({
-              split, apiQuote: latestApiQuote, lifiQuote: latestLifiQuote, tokenIn, tokenOut, amountIn, slippage,
+              split, apiQuote: latestApiQuote, lifiQuote: latestLifiQuote, tokenIn, tokenOut, amountIn, slippage, atPar,
             }),
             ...(apiUnavailable && !latestApiQuote ? { apiUnavailable: true } : {}),
             final,
@@ -525,8 +543,10 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         })
         // Pools that didn't answer (the RPC is refusing or down) leave no price worth showing, and the
         // quoter engine would miss them too: the router is asked until it has them all.
+        // Not for USDC and aUSD: the contract's price is there, and pools that don't answer can't beat it.
         const askRouter = async () => {
           let answer = await searchOnce()
+          if (atPar) return answer
           for (let attempt = 0; answer?.incomplete && isCurrentRun(); attempt++) {
             if (attempt === UNREAD_TELL_AFTER) {
               showSplit({ routes: [], totalAmountOut: 0n }, { final: true, incomplete: true })
@@ -543,9 +563,11 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
           }
           return answer
         }
-        let local = await askRouter()
+        const settleAtPar = () => setQuote(atPar)
+        let local = await (atPar ? nullAfter(askRouter(), PAR_SEARCH_MS) : askRouter())
         if (!isCurrentRun()) return
         let usedLocal = Boolean(local?.routes?.length)
+        if (atPar && !usedLocal) return settleAtPar()
         if (!usedLocal && tradesTaxedToken(tokenIn, tokenOut)) throw taxedTradeError(tokenIn, tokenOut)
 
         let fastScanImpact = 0
@@ -616,6 +638,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
         let finalSplit = executedTotal
           ? { ...fullSplit, engineAmountOut, totalAmountOut: executedTotal, executedTotalSimulated: true, ...aetherFeeNow() }
           : netSplit({ ...fullSplit, engineAmountOut })
+        if (atPar && BigInt(finalSplit.totalAmountOut) * 10_000n <= BigInt(amountRaw) * (10_000n + PAR_MIN_GAIN_BPS)) return settleAtPar()
         // The output is settled; only a high price impact is still being checked, which takes 1-2s.
         // The output goes on screen meanwhile, with no impact figure and Swap still waiting.
         if (fullSplit.impactCheck) {
@@ -624,6 +647,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
           if (!isCurrentRun()) return
         }
         showSplit(finalSplit, { final: true })
+        if (atPar) return
         // Teach the local estimator what this direction actually pays, so the next
         // keystroke can be answered instantly instead of waiting for another scan.
         calibrateLocal({
@@ -643,6 +667,7 @@ export function useQuote({ tokenIn, tokenOut, amountIn, slippage, swapper, block
 
       } catch (e) {
         console.error('Quote error:', e)
+        if (atPar && isCurrentRun()) return setQuote(atPar)
         if (runSeq === runSeqRef.current && !cancelRef.current && !hadDisplay) {
           let message = e.message?.includes('revert') ? 'No liquidity pool for this pair' : e.message
           // Discovery counts a pool it cannot read as no pool, so "no pool" can also mean the RPC is

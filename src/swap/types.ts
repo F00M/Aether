@@ -115,8 +115,10 @@ export type Quote = {
   slippageUsed: string;
   isSplit: boolean;
   hasV4: boolean;
-  /** One for one, with no route: ETH and WETH, or USDC and aUSD. */
+  /** One for one and at no pool: ETH and WETH, or USDC and aUSD at the aUSD contract. */
   isConversion?: boolean;
+  /** Only on a quote of USDC and aUSD through pools: the same trade at the aUSD contract, which it beats. */
+  atPar?: Quote;
   splitMode?: string;
   isBalanced?: boolean;
   balancedRejected?: boolean;

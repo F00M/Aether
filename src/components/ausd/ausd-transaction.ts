@@ -1,6 +1,6 @@
 import { formatUnits } from "viem";
 
-import { useTransaction } from "@/components/pools/use-transaction";
+import { useTransaction, type Transaction } from "@/components/pools/use-transaction";
 import { formatAmount } from "@/lib/format";
 import { refreshAfterAusd } from "@/lib/queries";
 import { AUSD, USDC_TERMS, buildAusdMintCall, buildAusdRedeemCall, loadAusdReserve } from "@/swap/aetherUsd";
@@ -12,15 +12,19 @@ const WORDS = {
   redeem: { submitted: "Redeem submitted", confirmed: "Redeemed", failed: "Redeem failed" },
 } as const;
 
-/** Mints or redeems aUSD. */
+/** What the notices say about a transaction. */
+type Notice = Pick<Transaction, "submitted" | "confirmed" | "failed" | "detail">;
+
+/** Mints or redeems aUSD. The notices call it that unless `notice` names it otherwise. */
 export function useAusdTransaction() {
   const { send, ...rest } = useTransaction(refreshAfterAusd);
   return {
     ...rest,
-    send: (mode: AusdMode, amount: bigint) =>
+    send: (mode: AusdMode, amount: bigint, notice?: Notice) =>
       send({
         ...WORDS[mode],
         detail: `${formatAmount(Number(formatUnits(amount, AUSD.decimals)))} ${AUSD.symbol}`,
+        ...notice,
         prepare: async ({ account, allow }) => {
           const reserve = await loadAusdReserve().catch(() => null);
           if (reserve?.paused) throw new Error("USDC is paused by its issuer. aUSD cannot be minted or redeemed until that ends.");

@@ -5,6 +5,7 @@ import { AetherMark } from "@/components/brand";
 import { RouteDisplay, pathRows } from "@/components/swap/route-display";
 import { formatAmount, formatFee } from "@/lib/format";
 import { venueExtraTxs, type VenueExtraTxs } from "@/lib/venue";
+import { isAusdStep } from "@/swap/aetherUsd";
 import type { LifiQuote, Quote, Token, Venue } from "@/swap/types";
 
 type Card = {
@@ -45,7 +46,9 @@ function buildCards(quote: Quote, approvalTxs: VenueExtraTxs): Card[] {
     }),
   );
   const protocols = ["V2", "V3", "V4"].filter((p) => shares.has(p)).join(", ");
-  const pools = protocols ? `Uniswap ${protocols}` : "Uniswap";
+  const atPar = quote.routes.some((route) => route.legs?.every((leg) => leg.protocol === "ausd"));
+  const exchanges = [protocols && `Uniswap ${protocols}`, atPar && "aUSD contract"].filter(Boolean);
+  const pools = exchanges.length ? exchanges.join(", ") : "Uniswap";
 
   if (!quote.incomplete) {
     cards.push({
@@ -140,9 +143,11 @@ export function RoutesPanel({
   const cards = ready && quote ? buildCards(quote, approvalTxs) : [];
   const best = cards.find((card) => executableVenues.includes(card.venue)) ?? cards[0];
   const lifiMissing = ready && quote?.lifiQuote?.unavailable ? quote.lifiQuote : null;
-  const lifiPending = ready && quote && quote.lifiQuote == null;
+  // aUSD and USDC change into each other one for one at Aether's own contract: no other venue is asked.
+  const others = !isAusdStep(tokenIn.address, tokenOut.address);
+  const lifiPending = ready && quote && others && quote.lifiQuote == null;
   const apiMissing = ready && quote && !quote.apiQuote?.amountOut && quote.apiUnavailable;
-  const apiPending = ready && quote && !quote.apiQuote?.amountOut && !quote.apiUnavailable;
+  const apiPending = ready && quote && others && !quote.apiQuote?.amountOut && !quote.apiUnavailable;
 
   return (
     <section className="min-w-0 rounded-card border border-line bg-surface p-4 shadow-card">

@@ -24,6 +24,15 @@ export function venueExtraTxs(venue: Venue, quote: Quote | null, extraTxs: Venue
   return (extraTxs[venue] ?? 0) + (venue === "lifi" ? lifiExtraTxs(quote?.lifiQuote) : 0);
 }
 
+/**
+ * The quote to go by. USDC and aUSD through pools pays more than the aUSD contract, but where the
+ * diamond still needs an approval it has to pay for that transaction too; the contract needs none.
+ */
+export function worthItsApproval(quote: Quote | null, extraTxs: VenueExtraTxs): Quote | null {
+  if (!quote?.atPar) return quote;
+  return handicapped(BigInt(quote.totalAmountOut), extraTxs.aether ?? 0) > BigInt(quote.atPar.totalAmountOut) ? quote : quote.atPar;
+}
+
 type LiveLifi = Extract<LifiQuote, { amountOut: string }>;
 
 /**

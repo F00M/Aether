@@ -5,7 +5,7 @@ import { notDeployed } from "./notDeployed";
 import type { PermitTerms, PermitWithDeadline } from "./permit";
 import { AETHER_AGGREGATOR } from "./quoteConfig";
 import { client } from "./quoteProviders";
-import type { Token } from "./types";
+import type { Route, Token } from "./types";
 
 /**
  * aUSD, Aether's dollar: minted by paying in USDC and burned to take the USDC out again, one for one
@@ -113,6 +113,17 @@ export const isAusd = (token: { address: string }) => same(token.address, AUSD_A
 /** Whether going from one address to the other is a mint or a redemption of aUSD. */
 export const isAusdStep = (from: string, to: string) =>
   (same(from, AUSD_ADDRESS) && same(to, PAID_IN)) || (same(from, PAID_IN) && same(to, AUSD_ADDRESS));
+
+/** Swapping aUSD and USDC for each other as a route: one step, at the aUSD contract. */
+export const ausdRoute = (to: string, amount: string): Route => ({
+  type: "path",
+  percent: 100,
+  fee: 0,
+  hops: 1,
+  legs: [{ protocol: "ausd", fee: 0, node: to.toLowerCase() }],
+  amountIn: amount,
+  amountOut: amount,
+});
 
 export async function loadAusdHoldings(account: `0x${string}`): Promise<AusdHoldings> {
   const [usdc, ausd] = await client.multicall({

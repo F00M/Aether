@@ -15,7 +15,7 @@ import { AUSD, USDC, type AusdHoldings, type AusdReserve } from "@/swap/aetherUs
 const REFRESH_MS = 30_000;
 
 /** Both are dollars with the same decimals, so one reading serves either. */
-const dollars = (amount: bigint) => formatAmount(Number(formatUnits(amount, AUSD.decimals)));
+const dollars = (amount: bigint) => formatAmount(Number(formatUnits(amount, AUSD.decimals)), { roundDown: true });
 
 export function AusdView() {
   const { address } = useAccount();
