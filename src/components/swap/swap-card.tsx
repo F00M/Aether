@@ -424,24 +424,26 @@ export function SwapCard() {
 
   // What the wallet receives on the venue that will execute — the output field, rate and minimum
   // follow the selection so the number on screen is never another venue's. Amounts come from the
-  // raw totals: the 6-decimal strings dropped digits from small outputs.
+  // raw totals: the 6-decimal strings dropped digits from small outputs. `exact` is every digit of
+  // it, for the switch button: 0.000000458 UNI became "0.000000" there.
   const activeOut = useMemo(() => {
     if (!quote || unpriced) return null;
     // The quote's own amount: while a new amount is being quoted, the previous quote is still on
     // screen, and dividing its output by the new input showed a rate that never existed.
     const amountInNum = parseFloat(quote.amountIn ?? amountIn);
-    const fromRaw = (raw: string) => Number(formatUnits(BigInt(raw), tokenOut.decimals));
+    const exactOf = (raw: string) => formatUnits(BigInt(raw), tokenOut.decimals);
+    const fromRaw = (raw: string) => Number(exactOf(raw));
     const rateOf = (out: number) => (amountInNum > 0 ? out / amountInNum : 0);
     if (lifiActive && lifiQuote) {
       const out = fromRaw(lifiQuote.amountOut);
-      return { formatted: lifiQuote.amountOutFormatted, out, min: fromRaw(lifiQuote.amountOutMin), rate: rateOf(out), via: "LI.FI" };
+      return { exact: exactOf(lifiQuote.amountOut), out, min: fromRaw(lifiQuote.amountOutMin), rate: rateOf(out), via: "LI.FI" };
     }
     if (apiWins && quote.apiQuote) {
       const out = fromRaw(quote.apiQuote.amountOut);
-      return { formatted: quote.apiQuote.amountOutFormatted, out, min: out * (1 - parseFloat(activeSlippage) / 100), rate: rateOf(out), via: "Uniswap" };
+      return { exact: exactOf(quote.apiQuote.amountOut), out, min: out * (1 - parseFloat(activeSlippage) / 100), rate: rateOf(out), via: "Uniswap" };
     }
     const out = fromRaw(quote.totalAmountOut);
-    return { formatted: quote.amountOutFormatted, out, min: parseFloat(quote.minOutFormatted), rate: rateOf(out), via: isWrap ? null : "Aether" };
+    return { exact: exactOf(quote.totalAmountOut), out, min: parseFloat(quote.minOutFormatted), rate: rateOf(out), via: isWrap ? null : "Aether" };
   }, [quote, unpriced, lifiActive, lifiQuote, apiWins, amountIn, tokenOut.decimals, isWrap]);
 
   // Price impact of the venue that executes, as a fraction; null when there is no figure for it.
@@ -590,7 +592,7 @@ export function SwapCard() {
   const handleFlip = () => {
     setTokenIn(tokenOut);
     setTokenOut(tokenIn);
-    setAmountIn(activeOut?.formatted || "");
+    setAmountIn(activeOut?.exact ?? "");
     setApprovalStep("idle");
     setSwapAfterApproval(false);
     setBlockedRouteKeys([]);
@@ -669,6 +671,8 @@ export function SwapCard() {
     }
   };
 
+  const outText = (raw: string) => `${formatAmount(Number(formatUnits(BigInt(raw), tokenOut.decimals)))} ${tokenOut.symbol}`;
+
   const handleSwap = async () => {
     if (!quote || !address) return;
     setPreflightError(null);
@@ -741,12 +745,12 @@ export function SwapCard() {
           });
           setVenueNote(
             apiPaysMore
-              ? `The Uniswap API route pays more right now (${held.amountOutFormatted} ${tokenOut.symbol}), so the swap was sent through it.`
-              : `Sent through the Uniswap API${pinnedVenue === "api" ? " as selected" : ""} (${held.amountOutFormatted} ${tokenOut.symbol}).`,
+              ? `The Uniswap API route pays more right now (${outText(held.amountOut)}), so the swap was sent through it.`
+              : `Sent through the Uniswap API${pinnedVenue === "api" ? " as selected" : ""} (${outText(held.amountOut)}).`,
           );
         } else {
           setPriceMovedNote(
-            `Uniswap's price moved below the minimum shown (now about ${freshApi.amountOutFormatted} ${tokenOut.symbol}). The quote was updated — check the new price, then press Swap again.`,
+            `Uniswap's price moved below the minimum shown (now about ${outText(freshApi.amountOut)}). The quote was updated — check the new price, then press Swap again.`,
           );
           refresh({ keepCache: true });
           return;
@@ -1003,7 +1007,6 @@ export function SwapCard() {
     let wrapped = false;
     const fetchFresh = (slippage: string) =>
       fetchLifiQuote({ tokenIn, tokenOut, amountRaw: amountInWei.toString(), slippage, fromAddress: address });
-    const outText = (raw: string) => `${formatAmount(Number(formatUnits(BigInt(raw), tokenOut.decimals)))} ${tokenOut.symbol}`;
     // The minimum on screen when Swap was pressed. LI.FI's calldata carries its own minimum, from
     // whatever it quotes at click time, and one below this let a swap pay out under the "Min
     // received" the user saw. A fresh quote with a lower minimum is asked again with the slippage
