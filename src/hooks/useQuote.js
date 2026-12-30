@@ -7,6 +7,7 @@ import {
   AETHER_AGGREGATOR,
   AETHER_AGGREGATOR_ABI,
   AETHER_GAS_BUDGET,
+  ERC20_ABI,
   buildAetherParams,
   classifyFailingRoutes,
   quoteCanUseAether,
@@ -236,10 +237,26 @@ function netSplit(split) {
 
 // A revert that says "this wallet can't fund the swap yet" (no approval, balance short) rather than
 // "a route in this set is dead". The click flow handles funding; screening routes for it is waste.
-function isFundingRevert(error) {
+// A token that refuses a transfer halfway down a route reverts the same way as an unfunded wallet,
+// so the wallet's own balance and allowance tell them apart. Taken for funding, that route stayed in
+// the quote: the output counted what it could never pay, and Swap needed a second click.
+async function isFundingRevert(error, { publicClient, swapper, tokenIn, amountIn }) {
+  const message = error?.shortMessage ?? error?.message ?? ''
+  // The second wording is viem's own for a wallet with less ETH than the call sends.
+  if (/insufficient funds|exceeds the balance/i.test(message)) return true
   const reverted = error?.walk?.(e => e?.data?.errorName)
-  if (reverted?.data?.errorName === 'TransferFailed') return true
-  return /insufficient funds|exceeds balance|exceeds allowance/i.test(error?.shortMessage ?? error?.message ?? '')
+  if (reverted?.data?.errorName !== 'TransferFailed' && !/exceeds balance|exceeds allowance/i.test(message)) return false
+  if (tokenIn.address === 'ETH') return false
+  const read = (functionName, args) => publicClient.readContract({ address: tokenIn.address, abi: ERC20_ABI, functionName, args })
+  try {
+    const [balance, allowance] = await Promise.all([
+      read('balanceOf', [swapper]),
+      read('allowance', [swapper, AETHER_AGGREGATOR]),
+    ])
+    return balance < amountIn || allowance < amountIn
+  } catch {
+    return true
+  }
 }
 
 // `total` is the contract's real payout for the set (null when it couldn't be measured).
@@ -275,7 +292,8 @@ async function simulateExecutedTotal({ publicClient, swapper, split, tokenIn, to
     })
     return { total: result != null && BigInt(result) > 0n ? BigInt(result) : null }
   } catch (error) {
-    return { total: null, routeRevert: !isFundingRevert(error) }
+    const funding = await isFundingRevert(error, { publicClient, swapper, tokenIn, amountIn: splitAmountIn(split) })
+    return { total: null, routeRevert: !funding }
   }
 }
 

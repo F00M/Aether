@@ -944,7 +944,7 @@ export async function findLocalRoutes(tokenIn, tokenOut, amountRaw, { blockedRou
   const heldBy = (token, { desc }) => ({ token, holder: String(desc.address ?? '').toLowerCase(), v4: desc.kind === 'v4' })
   await probeTransferTax([inNode, outNode].filter(node => !appTokens.has(node)).flatMap(node => {
     const deepest = (graph.adjacency.get(node) ?? []).reduce((best, edge) => (!best || depthOf(edge) > depthOf(best) ? edge : best), null)
-    return deepest ? [heldBy(node, deepest)] : []
+    return deepest ? [{ ...heldBy(node, deepest), end: true }] : []
   }), TAX_PROBE_TIMEOUT_MS)
   const amountIn = afterTransfers(paidIn, inNode)
   if (amountIn <= 0n) return null
