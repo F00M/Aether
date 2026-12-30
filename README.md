@@ -49,6 +49,12 @@ owner can replace.
 Liquidity is provided to Uniswap V2, V3 and V4 pools directly. A position belongs to the wallet that
 opened it and does not pass through Aether's contract.
 
+## aUSD
+
+aUSD is minted and redeemed one for one with USDC by its own contract, whatever a pool says it is
+worth. Its price in a pool can be moved within a single transaction, so no contract should read it
+from there.
+
 ## Statistics
 
 Swap counts, volume and fees are read from the events the contract emits. There is no separate
