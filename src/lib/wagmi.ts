@@ -46,8 +46,55 @@ const browserWallet = (): Wallet => ({
   hidden: () => typeof window === "undefined" || !(window as { ethereum?: unknown }).ethereum,
 });
 
+// RainbowKit puts what this wallet's QR code is made of beside `qrCode` instead of in it, so on a computer
+// without the extension its dialog stayed at "Opening SafePal Wallet" with nothing to scan.
+const safepal = (options: Parameters<typeof safepalWallet>[0]): Wallet => {
+  const { getUri, instructions, ...wallet } = safepalWallet(options) as Wallet & Partial<NonNullable<Wallet["qrCode"]>>;
+  return getUri ? { ...wallet, qrCode: { getUri, instructions } } : wallet;
+};
+
 const APP_NAME = "Aether";
 const APP_DESCRIPTION = "DEX aggregator on Sepolia.";
+
+/** The parts of the WalletConnect provider used below. */
+type WalletConnectProvider = {
+  on: (event: "display_uri", listener: (uri: string) => void) => void;
+  signer: {
+    logger: { error: (...args: unknown[]) => void };
+    client: {
+      proposal: { getAll: () => { id: number; pairingTopic: string; expiryTimestamp: number }[] };
+      events: { emit: (event: "proposal_expire", args: { id: number }) => void };
+    };
+  };
+};
+
+const quieted = new WeakSet<WalletConnectProvider>();
+
+/**
+ * A QR code nobody scans expires after five minutes. `connect` fails with that and RainbowKit handles it, but the
+ * SDK's timer also rejects a second promise that no caller can reach, and the failure is logged as an error, so
+ * closing the wallet dialog without scanning ended in two errors. Announcing the expiry when it is due fails
+ * `connect` the same way and stops that timer. Every other WalletConnect error is still logged.
+ */
+const quietExpiry = (provider: WalletConnectProvider) => {
+  // Wallets share a provider, and each of their connectors gets here.
+  if (quieted.has(provider)) return;
+  quieted.add(provider);
+
+  const { signer } = provider;
+  const report = signer.logger.error.bind(signer.logger);
+  signer.logger.error = (...args) => {
+    if ((args[0] as Error | undefined)?.message !== "Proposal expired") report(...args);
+  };
+
+  provider.on("display_uri", (uri) => {
+    const proposal = signer.client.proposal.getAll().find(({ pairingTopic }) => uri.startsWith(`wc:${pairingTopic}@`));
+    if (!proposal) return;
+    // The SDK's timer starts after this, for the full five minutes, so it is always the later one.
+    const left = proposal.expiryTimestamp * 1000 - Date.now();
+    setTimeout(() => signer.client.events.emit("proposal_expire", { id: proposal.id }), left);
+  });
+};
 
 /**
  * wagmi runs every connector's `setup()` the moment the config is created, and WalletConnect's
@@ -64,7 +111,11 @@ const deferSetup =
 
     const setup = connector.setup.bind(connector);
     let started: Promise<void> | undefined;
-    const start = () => (started ??= setup());
+    const start = () =>
+      (started ??= setup().then(async () => {
+        const provider = await connector.getProvider().catch(() => null);
+        if (provider) quietExpiry(provider as WalletConnectProvider);
+      }));
 
     return {
       ...connector,
@@ -91,7 +142,7 @@ const connectors = connectorsForWallets(
     },
     {
       groupName: "More",
-      wallets: [safepalWallet, tokenPocketWallet, rainbowWallet, baseAccount, safeWallet, browserWallet, walletConnectWallet],
+      wallets: [safepal, tokenPocketWallet, rainbowWallet, baseAccount, safeWallet, browserWallet, walletConnectWallet],
     },
   ],
   {
