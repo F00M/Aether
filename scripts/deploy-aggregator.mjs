@@ -170,12 +170,12 @@ if (FORGE) {
     execFileSync(FORGE, ['build'], { cwd: CONTRACTS_DIR, stdio: 'pipe' })
   } catch (error) {
     console.error(String(error.stdout ?? ''), String(error.stderr ?? ''))
-    throw new Error('Compile kontrak gagal (forge build).')
+    throw new Error('Compiling the contracts failed (forge build).')
   }
 } else if (!existsSync(resolve(CONTRACTS_DIR, 'out/Aether.sol/Aether.json'))) {
-  throw new Error('forge (Foundry) tidak ditemukan dan kontrak belum pernah di-compile. Install Foundry atau set FORGE_BIN.')
+  throw new Error('forge (Foundry) was not found and the contracts have never been compiled. Install Foundry or set FORGE_BIN.')
 } else {
-  console.log('  (forge tidak ditemukan — memakai hasil compile yang ada; verifikasi source dilewati.)')
+  console.log('  (forge was not found: using what was compiled before, and the sources will not be verified.)')
 }
 
 const artifactOf = name => JSON.parse(readFileSync(resolve(CONTRACTS_DIR, `out/${name}.sol/${name}.json`), 'utf8'))
@@ -306,7 +306,7 @@ async function finish(code = 0) {
 }
 
 async function readHidden(prompt) {
-  if (!process.stdin.isTTY) throw new Error('Tidak ada terminal interaktif: set DEPLOYER_PRIVATE_KEY di environment.')
+  if (!process.stdin.isTTY) throw new Error('No interactive terminal: set DEPLOYER_PRIVATE_KEY in the environment.')
   process.stdout.write(prompt)
   const stdin = process.stdin
   stdin.setRawMode(true)
@@ -359,7 +359,7 @@ function deployEnv(name) {
 
 async function signer(prompt) {
   const fromFile = deployEnv('DEPLOYER_PRIVATE_KEY')
-  if (fromFile) console.log(`${LF}  Key owner dibaca dari ${process.env.DEPLOYER_PRIVATE_KEY ? 'environment' : '.env.deploy'}.`)
+  if (fromFile) console.log(`${LF}  Owner key read from ${process.env.DEPLOYER_PRIVATE_KEY ? 'the environment' : '.env.deploy'}.`)
   const key = fromFile || (await readHidden(prompt))
   const account = privateKeyToAccount(key.startsWith('0x') ? key : `0x${key}`)
   return { account, wallet: createWalletClient({ account, chain: sepolia, transport: http(rpcUrl, { timeout: 60_000 }) }) }
@@ -383,7 +383,7 @@ async function sendTracked(account, send) {
     } catch (error) {
       const text = String(error?.details ?? error?.shortMessage ?? error?.message ?? '')
       if (attempt >= 2 || !/nonce|underpriced|already known/i.test(text)) throw error
-      console.log(`  (nonce bentrok di RPC — mengambil ulang nonce dan mencoba lagi)`)
+      console.log(`  (the RPC says the nonce is taken: reading it again and retrying)`)
       nextNonce = null
       await new Promise(done => setTimeout(done, 4_000))
     }
@@ -395,7 +395,7 @@ async function deployContract(wallet, name, args = []) {
   const data = encodeDeployData({ abi: artifact.abi, bytecode: artifact.bytecode.object, args })
   const hash = await sendTracked(wallet.account, nonce => wallet.sendTransaction({ data, nonce }))
   const receipt = await client.waitForTransactionReceipt({ hash })
-  if (receipt.status !== 'success' || !receipt.contractAddress) throw new Error(`Deploy ${name} gagal: ${hash}`)
+  if (receipt.status !== 'success' || !receipt.contractAddress) throw new Error(`Deploying ${name} failed: ${hash}`)
   console.log(`  ${name.padEnd(20)} ${receipt.contractAddress}  (gas ${receipt.gasUsed})`)
   return { address: getAddress(receipt.contractAddress), hash, gasUsed: receipt.gasUsed }
 }
@@ -404,7 +404,7 @@ async function sendWrite(wallet, address, functionName, args, abi = DIAMOND_ABI)
   const hash = await sendTracked(wallet.account, nonce =>
     wallet.writeContract({ address, abi, functionName, args, nonce }))
   const receipt = await client.waitForTransactionReceipt({ hash })
-  if (receipt.status !== 'success') throw new Error(`${functionName} gagal: ${hash}`)
+  if (receipt.status !== 'success') throw new Error(`${functionName} failed: ${hash}`)
   return receipt
 }
 
@@ -418,9 +418,9 @@ async function facetForUpgrade(wallet, name) {
   const stripMetadata = code => code.toLowerCase().slice(0, code.length - (parseInt(code.slice(-4), 16) + 2) * 2)
   const local = artifactOf(name).deployedBytecode.object
   if (!onchain || stripMetadata(onchain) !== stripMetadata(local)) {
-    throw new Error(`Bytecode di ${address} bukan hasil build ${name} yang sekarang — deploy ulang saja (tanpa --facet-address).`)
+    throw new Error(`The code at ${address} is not this build of ${name}: deploy it again, without --facet-address.`)
   }
-  console.log(`  ${name.padEnd(20)} ${address}  (dipakai ulang, bytecode cocok)`)
+  console.log(`  ${name.padEnd(20)} ${address}  (reused, its code matches)`)
   return { address, hash: null, gasUsed: 0n }
 }
 
@@ -480,7 +480,7 @@ async function applyWrites(wallet, address, writes) {
     console.log(`  ${describeWrite([functionName, args])} ✓`)
   }
   const left = await missingWrites(address)
-  console.log(`  Konfigurasi: ${left.length ? `MASIH KURANG ${left.length}` : 'lengkap ✓'}`)
+  console.log(`  Configuration: ${left.length ? `${left.length} STILL MISSING` : 'complete ✓'}`)
 }
 
 // Publishes one contract's source on one explorer. An explorer needs a moment to index a fresh contract
@@ -891,28 +891,28 @@ if (configureAddress) {
   const read = functionName => client.readContract({ address, abi: DIAMOND_ABI, functionName })
   const [owner, version] = await Promise.all([read('owner'), read('VERSION').catch(() => '?')])
   const writes = await missingWrites(address)
-  console.log(`${LF}Konfigurasi ${address}${rpcNote} — VERSION ${version}, owner ${owner}`)
+  console.log(`${LF}Configuration of ${address}${rpcNote}: VERSION ${version}, owner ${owner}`)
   // Before 3.2.0 execute() checked minAmountOut against the output BEFORE taking the fee, so with a
   // fee on a swap could pay the recipient less than the minimum they signed.
   if (CONFIG.feeBps > 0 && !versionAtLeast(version, FEE_SAFE_VERSION)) {
-    throw new Error(`Fee tidak boleh dinyalakan di VERSION ${version}. Upgrade dulu: npm run deploy:aggregator -- --upgrade AetherSwapFacet`)
+    throw new Error(`The fee must stay off on VERSION ${version}. Upgrade first: npm run deploy:aggregator -- --upgrade AetherSwapFacet`)
   }
   if (!writes.length) {
-    console.log('  Konfigurasinya sudah lengkap. Tidak ada yang perlu dikirim.')
+    console.log('  Already configured. Nothing to send.')
     await finish()
   }
-  console.log(`  Yang belum diatur:`)
+  console.log('  Not set yet:')
   for (const write of writes) console.log(`    - ${describeWrite(write)}`)
   if (dryRun) {
-    console.log('[dry-run] Tidak ada transaksi yang dikirim.')
+    console.log('[dry-run] No transaction was sent.')
     await finish()
   }
-  const { account, wallet } = await signer(`${LF}Private key owner ${owner} (tidak ditampilkan): `)
+  const { account, wallet } = await signer(`${LF}Private key of the owner ${owner} (hidden): `)
   if (account.address.toLowerCase() !== owner.toLowerCase()) {
-    throw new Error(`Key ini milik ${account.address}, bukan owner ${owner}. Hanya owner yang bisa mengatur.`)
+    throw new Error(`This key belongs to ${account.address}, not to the owner ${owner}. Only the owner can do this.`)
   }
-  if ((await confirm(`  Ketik 'configure' untuk mengirim ${writes.length} transaksi: `)) !== 'configure') {
-    console.log('Dibatalkan. Tidak ada transaksi yang dikirim.')
+  if ((await confirm(`  Type 'configure' to send ${writes.length} ${writes.length === 1 ? 'transaction' : 'transactions'}: `)) !== 'configure') {
+    console.log('Cancelled. No transaction was sent.')
     await finish()
   }
   await applyWrites(wallet, address, writes)
@@ -924,11 +924,11 @@ if (configureAddress) {
 const upgradeFacet = option('--upgrade')
 if (upgradeFacet) {
   if (![...FACETS, 'DiamondCutFacet'].includes(upgradeFacet)) {
-    throw new Error(`Facet tidak dikenal: ${upgradeFacet}. Pilihan: ${[...FACETS, 'DiamondCutFacet'].join(', ')}`)
+    throw new Error(`Unknown facet: ${upgradeFacet}. Choose from: ${[...FACETS, 'DiamondCutFacet'].join(', ')}`)
   }
   const record = readRecord()
   const diamond = getAddress(option('--diamond') ?? record?.diamond ?? zeroAddress)
-  if (diamond === zeroAddress) throw new Error('Alamat diamond tidak diketahui: pakai --diamond <address>.')
+  if (diamond === zeroAddress) throw new Error('The address of the diamond is not known: pass --diamond <address>.')
   const read = functionName => client.readContract({ address: diamond, abi: DIAMOND_ABI, functionName })
   const [owner, facets] = await Promise.all([read('owner'), read('facets')])
   const servedBy = new Map(facets.flatMap(facet => facet.functionSelectors.map(selector => [selector, facet.facetAddress])))
@@ -939,20 +939,20 @@ if (upgradeFacet) {
   const replace = next.filter(selector => servedBy.has(selector))
   const remove = oldSelectors.filter(selector => !next.includes(selector))
 
-  console.log(`${LF}Upgrade ${upgradeFacet} di diamond ${diamond}${rpcNote} (owner ${owner})`)
-  console.log(`  facet lama: ${[...oldFacets].join(', ') || '-'}`)
-  console.log(`  tambah ${add.length} · ganti ${replace.length} · hapus ${remove.length} fungsi`)
+  console.log(`${LF}Upgrade of ${upgradeFacet} in the diamond ${diamond}${rpcNote} (owner ${owner})`)
+  console.log(`  old facet: ${[...oldFacets].join(', ') || '-'}`)
+  console.log(`  functions: ${add.length} added · ${replace.length} replaced · ${remove.length} removed`)
   if (dryRun) {
     const gas = await client.estimateGas({ account: owner, data: artifactOf(upgradeFacet).bytecode.object })
-    console.log(`[dry-run] Deploy facet baru ~${gas} gas, lalu satu diamondCut. Tidak ada transaksi yang dikirim.`)
+    console.log(`[dry-run] ~${gas} gas for the new facet, then one diamondCut. No transaction was sent.`)
     await finish()
   }
-  const { account, wallet } = await signer(`${LF}Private key owner ${owner} (tidak ditampilkan): `)
+  const { account, wallet } = await signer(`${LF}Private key of the owner ${owner} (hidden): `)
   if (account.address.toLowerCase() !== owner.toLowerCase()) {
-    throw new Error(`Key ini milik ${account.address}, bukan owner ${owner}. Hanya owner yang bisa upgrade.`)
+    throw new Error(`This key belongs to ${account.address}, not to the owner ${owner}. Only the owner can upgrade.`)
   }
-  if ((await confirm("  Ketik 'upgrade' untuk lanjut: ")) !== 'upgrade') {
-    console.log('Dibatalkan. Tidak ada transaksi yang dikirim.')
+  if ((await confirm("  Type 'upgrade' to go on: ")) !== 'upgrade') {
+    console.log('Cancelled. No transaction was sent.')
     await finish()
   }
   const deployed = await facetForUpgrade(wallet, upgradeFacet)
@@ -963,7 +963,7 @@ if (upgradeFacet) {
   ].filter(Boolean)
   await sendWrite(wallet, diamond, 'diamondCut', [cut, zeroAddress, '0x'])
   const now = await client.readContract({ address: diamond, abi: DIAMOND_ABI, functionName: 'facetAddress', args: [next[0]] })
-  console.log(`  diamondCut ✓ — ${upgradeFacet} sekarang dilayani ${now}`)
+  console.log(`  diamondCut ✓ — ${upgradeFacet} is now served by ${now}`)
   if (record?.diamond && getAddress(record.diamond) === diamond) {
     record.history = [...(record.history ?? []), { facet: upgradeFacet, from: [...oldFacets], to: deployed.address, at: new Date().toISOString() }]
     record.facets[upgradeFacet] = deployed.address
@@ -976,15 +976,15 @@ if (upgradeFacet) {
 
 // Default: deploy the whole diamond.
 const initArgs = [CONFIG.weth, CONFIG.v3Router, CONFIG.permit2, CONFIG.universalRouter, CONFIG.externalTargets]
-console.log(`${LF}Aether Diamond (EIP-2535) — deploy ke Sepolia${rpcNote}`)
-console.log(`  Facet: DiamondCutFacet, ${FACETS.join(', ')} + AetherInit`)
-console.log(`  Konfigurasi:`)
+console.log(`${LF}Aether Diamond (EIP-2535), deploy to Sepolia${rpcNote}`)
+console.log(`  Facets: DiamondCutFacet, ${FACETS.join(', ')} + AetherInit`)
+console.log('  Configuration:')
 console.log(`    weth ${CONFIG.weth}`)
 console.log(`    v3Router ${CONFIG.v3Router}`)
 console.log(`    permit2 ${CONFIG.permit2}`)
 console.log(`    universalRouter ${CONFIG.universalRouter}`)
-console.log(`    target eksternal tambahan: ${CONFIG.externalTargets.join(', ') || '-'}`)
-console.log(`    fee ${CONFIG.feeBps} bps, strictTokenList ${CONFIG.strictTokenList}, token diizinkan ${CONFIG.allowedTokens.length}, paused ${CONFIG.paused}`)
+console.log(`    more external targets: ${CONFIG.externalTargets.join(', ') || '-'}`)
+console.log(`    fee ${CONFIG.feeBps} bps, strictTokenList ${CONFIG.strictTokenList}, allowed tokens ${CONFIG.allowedTokens.length}, paused ${CONFIG.paused}`)
 
 const creations = ['DiamondCutFacet', ...FACETS, 'AetherInit']
 if (dryRun) {
@@ -995,17 +995,17 @@ if (dryRun) {
     total += gas
     console.log(`  ${name.padEnd(20)} ~${gas} gas`)
   }
-  console.log(`${LF}[dry-run] ${creations.length} kontrak ~${total} gas (~${formatEther(total * gasPrice)} ETH di gas price sekarang),`)
-  console.log('[dry-run] ditambah kontrak Aether (diamond) + satu diamondCut. Tidak ada transaksi yang dikirim.')
+  console.log(`${LF}[dry-run] ${creations.length} contracts, ~${total} gas (~${formatEther(total * gasPrice)} ETH at the gas price now),`)
+  console.log('[dry-run] plus the Aether contract (the diamond) and one diamondCut. No transaction was sent.')
   await finish()
 }
 
-const { account, wallet } = await signer(`${LF}Private key deployer (tidak ditampilkan): `)
+const { account, wallet } = await signer(`${LF}Deployer private key (hidden): `)
 const balance = await client.getBalance({ address: account.address })
-console.log(`${LF}  Deployer = owner diamond: ${account.address} (saldo ${formatEther(balance)} ETH)`)
-console.log(`  ${creations.length + 2} transaksi: ${creations.length} kontrak, Aether (diamond), lalu diamondCut + init.`)
-if ((await confirm("  Ketik 'deploy' untuk lanjut: ")) !== 'deploy') {
-  console.log('Dibatalkan. Tidak ada transaksi yang dikirim.')
+console.log(`${LF}  Deployer, and owner of the diamond: ${account.address} (holds ${formatEther(balance)} ETH)`)
+console.log(`  ${creations.length + 2} transactions: ${creations.length} contracts, Aether (the diamond), then diamondCut + init.`)
+if ((await confirm("  Type 'deploy' to go on: ")) !== 'deploy') {
+  console.log('Cancelled. No transaction was sent.')
   await finish()
 }
 
@@ -1023,7 +1023,7 @@ const previousLock = readRecord()?.lock
 await applyWrites(wallet, diamond, await missingWrites(diamond))
 const readDiamond = functionName => client.readContract({ address: diamond, abi: DIAMOND_ABI, functionName })
 const [version, owner, facets] = await Promise.all([readDiamond('VERSION'), readDiamond('owner'), readDiamond('facets')])
-console.log(`  Cek: VERSION ${version}, owner ${owner}, ${facets.length} facet terpasang`)
+console.log(`  Check: VERSION ${version}, owner ${owner}, ${facets.length} facets in place`)
 
 writeRecord({
   type: 'EIP-2535 diamond',
@@ -1043,6 +1043,6 @@ if (verify) {
   await publishSource('Aether', diamond, aetherArgs(account.address, deployed.DiamondCutFacet.address))
 }
 
-console.log(`${LF}Selesai. Alamat aggregator (diamond): ${diamond}`)
-console.log(`Set di .env.local lalu restart dev server:${LF}  NEXT_PUBLIC_AETHER_AGGREGATOR_ADDRESS=${diamond}${LF}`)
+console.log(`${LF}Done. Address of the aggregator (diamond): ${diamond}`)
+console.log(`Put it in .env.local, then restart the dev server:${LF}  NEXT_PUBLIC_AETHER_AGGREGATOR_ADDRESS=${diamond}${LF}`)
 await finish()
