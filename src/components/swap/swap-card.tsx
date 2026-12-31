@@ -160,6 +160,8 @@ export function SwapCard() {
   // Set by a click on "Approve & Swap": once the grants are on chain and read back, the swap is
   // sent without a second click. Cleared when it is sent, given up, or the form changes.
   const [swapAfterApproval, setSwapAfterApproval] = useState(false);
+  // The swap that click was for, and whether it goes to the aUSD contract, which has an approval of its own.
+  const pressedSwap = useRef({ key: "", mint: false });
   // Re-reads of the allowance after the last grant confirmed, while the node still shows the old one.
   const [allowanceRechecks, setAllowanceRechecks] = useState(0);
   // The quote run whose wait for the outside venues ran out (VENUE_WAIT_MS).
@@ -228,7 +230,8 @@ export function SwapCard() {
   // `swapStarting`, so the button never shows "Swap" between the two.
   const [sentSwapHash, setSentSwapHash] = useState<`0x${string}`>();
   const { status: sentSwapStatus } = useWaitForTransactionReceipt({ hash: sentSwapHash });
-  // aUSD and USDC are swapped at the aUSD contract, by the same steps as on its page.
+  // aUSD and USDC are swapped at the aUSD contract, as on its page. USDC is approved once here, like
+  // every token on this card, where that page has each amount signed for.
   const ausd = useAusdTransaction();
   // Read ahead of the token list, which names aUSD only while it can be swapped.
   useQuery(ausdSwappableQuery());
@@ -310,11 +313,25 @@ export function SwapCard() {
     args: isETH ? undefined : [address, UNISWAP_API_ROUTER],
     query: { enabled: allowanceReadsOn },
   });
+  // The aUSD contract takes USDC itself.
+  const mintReadOn = allowanceReadsOn && ausdPair === "mint";
+  const {
+    data: mintAllowance,
+    isError: mintAllowanceFailed,
+    refetch: refetchMintAllowance,
+  } = useReadContract({
+    address: tokenIn.address as `0x${string}`,
+    abi: ERC20_ABI,
+    functionName: "allowance",
+    args: [address, tokenOut.address],
+    query: { enabled: mintReadOn },
+  });
   // Re-reads the allowances the venues pull through, after an approval or a swap moved them.
   const refetchAllowances = useEffectEvent(() => {
     if (!allowanceReadsOn) return;
     refetchApiRouterAllowance();
     refetchAetherAllowance();
+    if (mintReadOn) refetchMintAllowance();
   });
 
   /**
@@ -324,7 +341,7 @@ export function SwapCard() {
    * missing, so the user can still grant it.
    */
   const venueGrants = useMemo(() => {
-    const none = { aether: NO_GRANTS, api: NO_GRANTS };
+    const none = { aether: NO_GRANTS, api: NO_GRANTS, mint: NO_GRANTS };
     if (!allowanceReadsOn || !amountIn) return none;
     let amountInWei: bigint;
     try {
@@ -340,6 +357,7 @@ export function SwapCard() {
     return {
       aether: below(aetherAllowance, aetherAllowanceFailed),
       api: below(apiRouterAllowance, apiRouterAllowanceFailed),
+      mint: mintReadOn ? below(mintAllowance, mintAllowanceFailed) : NO_GRANTS,
     };
   }, [
     allowanceReadsOn,
@@ -349,6 +367,9 @@ export function SwapCard() {
     aetherAllowanceFailed,
     apiRouterAllowance,
     apiRouterAllowanceFailed,
+    mintReadOn,
+    mintAllowance,
+    mintAllowanceFailed,
   ]);
   // Approvals each venue still needs before its swap, for the auto-pick and the routes panel.
   const approvalTxs = useMemo<VenueExtraTxs>(
@@ -358,7 +379,8 @@ export function SwapCard() {
     }),
     [venueGrants],
   );
-  const quote = worthItsApproval(found, approvalTxs);
+  const mintApprovalTxs = Number(venueGrants.mint.missing);
+  const quote = worthItsApproval(found, approvalTxs, mintApprovalTxs);
   // One for one, sent to the contract that does it: always for ETH and WETH, and for USDC and aUSD
   // unless the pools have been found to pay more.
   const isConversion = isWrap || (ausdPair !== null && (!quote || Boolean(quote.isConversion)));
@@ -486,7 +508,7 @@ export function SwapCard() {
   // instead of going out on a number that is about to change venue or amount, or before its price
   // impact is known.
   const settling = refining || (venuesAnswering && venueWaitOverRun !== quoteRun) || impactChecking;
-  const erc20ApprovalSpender = apiWins ? UNISWAP_API_ROUTER : AETHER_AGGREGATOR;
+  const erc20ApprovalSpender = ausdMode ? tokenOut.address : apiWins ? UNISWAP_API_ROUTER : AETHER_AGGREGATOR;
 
   const { data: tokenBalance } = useReadContract({
     address: tokenAddress,
@@ -520,9 +542,9 @@ export function SwapCard() {
 
   // Grants the venue that executes still needs. LI.FI grants its own exact-amount allowance to
   // its Diamond as one of its steps.
-  const grant = isConversion || lifiActive ? NO_GRANTS : apiWins ? venueGrants.api : venueGrants.aether;
+  const grant = isConversion ? venueGrants.mint : lifiActive ? NO_GRANTS : apiWins ? venueGrants.api : venueGrants.aether;
   const needsApproval = grant.missing;
-  const allowanceUnknown = !isConversion && (grant.unknown || grantsPending);
+  const allowanceUnknown = grant.unknown || (!isConversion && grantsPending);
 
   const forgetAusdError = useEffectEvent(() => ausd.reset());
   useEffect(() => {
@@ -638,7 +660,7 @@ export function SwapCard() {
     }
   };
 
-  /** Grants the allowance the executing venue pulls through: the diamond's or the API proxy's. */
+  /** Grants the allowance the swap pulls through: the diamond's, the API proxy's or the aUSD contract's. */
   const handleApprove = () => {
     if (isETH || !grant.missing) return;
     setApprovalStep("erc20");
@@ -1199,18 +1221,19 @@ export function SwapCard() {
 
   const swapAusd = async (mode: AusdMode) => {
     const notice = { submitted: "Swap submitted", confirmed: "Swap confirmed", failed: "Swap failed", detail: `${amountIn} ${tokenIn.symbol} → ${tokenOut.symbol}` };
-    if (await ausd.send(mode, parseUnits(amountIn, tokenIn.decimals), notice)) setAmountIn((current) => (current === amountIn ? "" : current));
+    if (await ausd.send(mode, parseUnits(amountIn, tokenIn.decimals), notice, true)) setAmountIn((current) => (current === amountIn ? "" : current));
   };
 
+  const swapKey = [address, tokenIn.address, tokenOut.address, amountIn].join();
   const handleSwapOrApprove = () => {
     if (!address || !quote || swapLock.current || awaitingQuote) return;
-    if (ausdMode) return void swapAusd(ausdMode);
-    if (lifiActive) void startSwap(handleLifiSwap);
-    else if (needsApproval) {
+    if (needsApproval) {
       setSwapAfterApproval(true);
+      pressedSwap.current = { key: swapKey, mint: ausdMode !== null };
       setAllowanceRechecks(0);
       handleApprove();
-    } else void startSwap(handleSwap);
+    } else if (ausdMode) void swapAusd(ausdMode);
+    else void startSwap(lifiActive ? handleLifiSwap : handleSwap);
   };
 
   const isApproving = approvalStep !== "idle";
@@ -1239,6 +1262,7 @@ export function SwapCard() {
       Promise.allSettled([
         refetchBalances(),
         ...(allowanceReadsOn ? [refetchAetherAllowance(), refetchApiRouterAllowance()] : []),
+        ...(mintReadOn ? [refetchMintAllowance()] : []),
       ]),
       new Promise((resolve) => setTimeout(resolve, REFRESH_WAIT_MS)),
     ]);
@@ -1356,17 +1380,27 @@ export function SwapCard() {
     setAllowanceRechecks((count) => count + 1);
   });
   const sendSwapAfterApproval = useEffectEvent(() => {
-    // The aUSD contract needs no approval, so a quote that goes there by now is not the one pressed.
-    if (ausdMode) return setPriceMovedNote("The pools no longer pay more than one for one. The quote was updated — check the new price, then press Swap.");
-    void startSwap(lifiActive ? handleLifiSwap : handleSwap);
+    if (ausdMode) void swapAusd(ausdMode);
+    else void startSwap(lifiActive ? handleLifiSwap : handleSwap);
   });
   useEffect(() => {
     if (!swapAfterApproval || isApproving) return;
-    if (insufficientBalance || wrongNetwork || (needsImpactConsent && !impactAccepted)) {
+    // An amount, token or account changed while the approval confirmed is another swap, not pressed yet.
+    if (pressedSwap.current.key !== swapKey || insufficientBalance || wrongNetwork || (needsImpactConsent && !impactAccepted)) {
       setSwapAfterApproval(false);
       return;
     }
     if (allowanceUnknown) return;
+    // By now the quote may go to the pools instead of the aUSD contract, or the other way around: that
+    // is not the one pressed, and it needs an approval of its own.
+    if (ausdPair !== null && !quote) return;
+    if (ausdPair !== null && (ausdMode !== null) !== pressedSwap.current.mint) {
+      setSwapAfterApproval(false);
+      setPriceMovedNote(
+        `The pools ${ausdMode ? "no longer" : "now"} pay more than one for one. The quote was updated — check the new price, then press Swap.`,
+      );
+      return;
+    }
     if (needsApproval) {
       if (allowanceRechecks >= MAX_ALLOWANCE_RECHECKS) {
         setSwapAfterApproval(false);
@@ -1382,10 +1416,13 @@ export function SwapCard() {
   }, [
     swapAfterApproval,
     isApproving,
+    swapKey,
     insufficientBalance,
     wrongNetwork,
     needsImpactConsent,
     impactAccepted,
+    ausdPair,
+    ausdMode,
     allowanceUnknown,
     needsApproval,
     allowanceRechecks,
@@ -1767,7 +1804,7 @@ export function SwapCard() {
             autoVenue={bestVenue}
             pinnedVenue={pinnedVenue && venueOuts[pinnedVenue] !== undefined ? pinnedVenue : null}
             executableVenues={executableVenues}
-            approvalTxs={isConversion ? {} : approvalTxs}
+            approvalTxs={isConversion ? { aether: mintApprovalTxs } : approvalTxs}
             failed={Boolean(quoteError) && !quote && !quoteLoading}
             onSelectVenue={(venue) => {
               setPinnedVenue(venue);
